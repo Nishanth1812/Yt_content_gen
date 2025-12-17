@@ -1,0 +1,126 @@
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Optional
+
+
+class Scheduler:
+    def __init__(self, queue_manager, config_file: str = "backend/scheduler_config.json"):
+        self.queue_manager = queue_manager
+        self.config_file = Path(config_file)
+        self.config = self._load_config()
+    
+    def _load_config(self) -> dict:
+        if self.config_file.exists():
+            with open(self.config_file, 'r') as f:
+                return json.load(f)
+        
+        default_config = {
+            'max_uploads_per_day': 3,
+            'posting_window_start': 10,
+            'posting_window_end': 22,
+            'minimum_gap_hours': 4,
+            'paused': False
+        }
+        self._save_config(default_config)
+        return default_config
+    
+    def _save_config(self, config: dict = None):
+        if config is None:
+            config = self.config
+        self.config_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.config_file, 'w') as f:
+            json.dump(config, f, indent=2)
+    
+    def schedule_next_slot(self, short: dict) -> str:
+        scheduled_shorts = self.queue_manager.get_scheduled_shorts()
+        
+        if scheduled_shorts:
+            last_upload = max(
+                scheduled_shorts,
+                key=lambda x: x.get('scheduled_upload_time', '')
+            )
+            last_time = datetime.fromisoformat(last_upload['scheduled_upload_time'])
+            next_time = last_time + timedelta(hours=self.config['minimum_gap_hours'])
+        else:
+            now = datetime.now()
+            start_hour = self.config['posting_window_start']
+            next_time = now.replace(hour=start_hour, minute=0, second=0, microsecond=0)
+            if next_time <= now:
+                next_time += timedelta(days=1)
+        
+        if next_time.hour < self.config['posting_window_start']:
+            next_time = next_time.replace(hour=self.config['posting_window_start'])
+        elif next_time.hour >= self.config['posting_window_end']:
+            next_time += timedelta(days=1)
+            next_time = next_time.replace(hour=self.config['posting_window_start'])
+        
+        uploads_on_day = self._count_uploads_on_day(next_time.date())
+        if uploads_on_day >= self.config['max_uploads_per_day']:
+            next_time += timedelta(days=1)
+            next_time = next_time.replace(hour=self.config['posting_window_start'])
+        
+        return next_time.isoformat()
+    
+    def _count_uploads_on_day(self, target_date) -> int:
+        scheduled_shorts = self.queue_manager.get_scheduled_shorts()
+        count = 0
+        for short in scheduled_shorts:
+            upload_time = datetime.fromisoformat(short.get('scheduled_upload_time', '')).date()
+            if upload_time == target_date:
+                count += 1
+        return count
+    
+    def process_pending_uploads(self):
+        scheduled_shorts = self.queue_manager.get_scheduled_shorts()
+        now = datetime.now()
+        
+        for short in scheduled_shorts:
+            if short['status'] != 'scheduled':
+                continue
+            
+            upload_time = datetime.fromisoformat(short['scheduled_upload_time'])
+            if upload_time <= now:
+                self._upload_short(short)
+    
+    def _upload_short(self, short: dict):
+        from backend.youtube_uploader import upload_to_youtube
+        
+        try:
+            success = upload_to_youtube(short)
+            if success:
+                self.queue_manager.update_short_status(
+                    short['id'],
+                    'uploaded',
+                    uploaded_at=datetime.now().isoformat()
+                )
+            else:
+                self.queue_manager.update_short_status(
+                    short['id'],
+                    'failed',
+                    error='Upload failed'
+                )
+        except Exception as e:
+            self.queue_manager.update_short_status(
+                short['id'],
+                'failed',
+                error=str(e)
+            )
+    
+    def pause_uploads(self):
+        self.config['paused'] = True
+        self._save_config()
+    
+    def resume_uploads(self):
+        self.config['paused'] = False
+        self._save_config()
+    
+    def is_paused(self) -> bool:
+        return self.config.get('paused', False)
+    
+    def get_upload_status(self) -> dict:
+        return {
+            'paused': self.is_paused(),
+            'max_uploads_per_day': self.config['max_uploads_per_day'],
+            'posting_window': f"{self.config['posting_window_start']}:00-{self.config['posting_window_end']}:00"
+        }
