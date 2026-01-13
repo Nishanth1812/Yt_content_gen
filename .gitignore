@@ -205,3 +205,30 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+output/ 
+assets/
+# Node.js / npm
+node_modules/
+npm-debug.log
+yarn-error.log
+package-lock.json
+yarn.lock
+.next/
+.npmrc
+
+# Sensitive configuration files
+client_secrets.json
+scheduler_config.json
+config.json
+*.secrets.json
+
+# Backend state and queue files
+backend/queue_state.json
+backend/*.db
+
+# Debug and temporary files
+debug_*.py
+debug_*.txt
+debug_*.png
+debug_*.mp4
