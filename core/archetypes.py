@@ -6,57 +6,90 @@ class StoryArchetype:
     name: str
     description: str
     preferred_visual: str
+    content_category: str = "mystery"
+    mood: str = "cinematic"
+    music_mood: str = "tense"
 
 
 ARCHETYPES = [
     StoryArchetype(
-        name="The Watcher",
-        description="Someone realizes they are being observed from the darkness",
-        preferred_visual="forest",
+        name="Unsettling Mystery",
+        description="A dark, curiosity-driven reveal built around a missing clue or impossible detail",
+        preferred_visual="atmospheric",
+        content_category="mystery",
+        mood="dark_cinematic",
+        music_mood="tense",
     ),
     StoryArchetype(
-        name="The Loop",
-        description="Events repeat with subtle wrongness each time",
-        preferred_visual="hallway",
-    ),
-    StoryArchetype(
-        name="The Door",
-        description="A door that should not exist appears where it never was",
-        preferred_visual="interior",
-    ),
-    StoryArchetype(
-        name="The Mirror",
-        description="The reflection does something the person did not do",
-        preferred_visual="mirror",
-    ),
-    StoryArchetype(
-        name="The Message",
-        description="A cryptic message appears with no sender",
-        preferred_visual="desk",
-    ),
-    StoryArchetype(
-        name="The Visitor",
-        description="Something arrives that was not invited",
-        preferred_visual="doorway",
-    ),
-    StoryArchetype(
-        name="The Sound",
-        description="An impossible sound comes from somewhere it should not",
+        name="Reddit Confession",
+        description="A first-person confession that escalates fast and ends with a chilling or jaw-dropping twist",
         preferred_visual="room",
+        content_category="reddit_story",
+        mood="confessional",
+        music_mood="brooding",
     ),
     StoryArchetype(
-        name="The Memory",
-        description="A memory reveals itself to be something else entirely",
-        preferred_visual="window",
+        name="Dark Psychology",
+        description="A psychologically sticky insight about human behavior, obsession, manipulation, or self-sabotage",
+        preferred_visual="figure",
+        content_category="psychology",
+        mood="brooding",
+        music_mood="brooding",
     ),
     StoryArchetype(
-        name="The Empty Room",
-        description="A room that feels occupied despite being empty",
-        preferred_visual="empty_room",
+        name="Shocking Reveal",
+        description="A hook-first short built around a twist, hidden pattern, or outrageous escalation",
+        preferred_visual="figure",
+        content_category="shock",
+        mood="urgent",
+        music_mood="high_energy",
     ),
     StoryArchetype(
-        name="The Following",
-        description="Footsteps match perfectly but no one is there",
-        preferred_visual="path",
+        name="Controversial Take",
+        description="A bold opinion or taboo observation framed to trigger discussion, disagreement, and comments",
+        preferred_visual="hallway",
+        content_category="controversy",
+        mood="provocative",
+        music_mood="high_energy",
+    ),
+    StoryArchetype(
+        name="Social Commentary",
+        description="A sharp observation about modern culture, status, loneliness, or attention that feels uncomfortably true",
+        preferred_visual="outdoor",
+        content_category="social_commentary",
+        mood="dark_cinematic",
+        music_mood="brooding",
+    ),
+    StoryArchetype(
+        name="Motivational Switch",
+        description="An emotionally charged comeback or mindset flip that starts hard and ends empowering",
+        preferred_visual="outdoor",
+        content_category="motivation",
+        mood="uplifting",
+        music_mood="uplifting",
+    ),
+    StoryArchetype(
+        name="You Won't Believe This",
+        description="A story engineered around disbelief, escalation, and a final detail viewers will want to rewatch",
+        preferred_visual="room",
+        content_category="unbelievable",
+        mood="urgent",
+        music_mood="high_energy",
+    ),
+    StoryArchetype(
+        name="Conspiracy Spiral",
+        description="A paranoia-heavy narrative about patterns, surveillance, hidden systems, or unsettling coincidences",
+        preferred_visual="hallway",
+        content_category="conspiracy",
+        mood="paranoid",
+        music_mood="tense",
+    ),
+    StoryArchetype(
+        name="Creepy Personal Story",
+        description="An intimate, unsettling personal anecdote with strong sensory detail and a dark final beat",
+        preferred_visual="mirror",
+        content_category="creepy_story",
+        mood="dark_cinematic",
+        music_mood="tense",
     ),
 ]

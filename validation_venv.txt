@@ -1,0 +1,61 @@
+======================================================================
+PIPELINE VALIDATION - Checking for errors...
+======================================================================
+
+Checking Python Version... Done
+Checking Dependencies... Done
+Checking Environment Variables... Done
+Checking Directories... Done
+Checking Video Assets... Done
+Checking Music Assets... Done
+Checking ImageMagick... Done
+Checking Core Modules... Done
+Checking Configuration... Done
+Checking Output Permissions... Done
+
+======================================================================
+VALIDATION RESULTS
+======================================================================
+
+[PASSED] 25 checks
+----------------------------------------------------------------------
+   Python version: 3.11.13
+   moviepy installed
+   PIL installed
+   numpy installed
+   dotenv installed
+   google.generativeai installed
+   groq installed
+   pydub installed
+   GEMINI_API_KEY configured
+   GROQ_API_KEY configured
+   Directory exists: visuals
+   Directory exists: audio
+   Directory exists: music
+   Directory exists: content
+   Directory exists: long form
+   Video assets: 30 files available
+   Module: core.config
+   Module: core.constraints
+   Module: core.longform_constraints
+   Module: pipeline.ai_story_generator
+   Module: pipeline.longform_assembler
+   Module: pipeline.engagement_generator
+   Module: pipeline.background_music_mixer
+   Configuration classes valid
+   Output directory writable
+
+[WARNING] 2 items
+----------------------------------------------------------------------
+  ! No background music found (optional - videos will have voiceover only)
+  ! ImageMagick not found (subtitles will be disabled)
+
+======================================================================
+RESULT: VALIDATION PASSED
+======================================================================
+
+Note: Warnings are non-critical. Pipeline will work but with reduced features.
+
+You can now run the pipeline:
+  python run_pipeline.py --mode long
+

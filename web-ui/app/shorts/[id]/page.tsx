@@ -86,6 +86,18 @@ export default function ShortReview() {
                     <span className="text-slate-400">Archetype</span>
                     <span className="font-medium text-indigo-400">{short.archetype}</span>
                   </div>
+                  {short.content_category && (
+                    <div className="flex justify-between border-b border-white/5 pb-2">
+                      <span className="text-slate-400">Category</span>
+                      <span className="font-medium text-slate-200">{short.content_category.replace(/_/g, ' ')}</span>
+                    </div>
+                  )}
+                  {short.mood && (
+                    <div className="flex justify-between border-b border-white/5 pb-2">
+                      <span className="text-slate-400">Mood</span>
+                      <span className="font-medium text-slate-200">{short.mood.replace(/_/g, ' ')}</span>
+                    </div>
+                  )}
                   <div className="flex justify-between">
                     <span className="text-slate-400">Created</span>
                     <span className="text-slate-200">{new Date(short.created_at).toLocaleDateString()}</span>

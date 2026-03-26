@@ -116,7 +116,9 @@ export default function Dashboard() {
                   </div>
 
                   <div className="absolute bottom-0 left-0 right-0 p-6 transform translate-y-2 group-hover:translate-y-0 transition-transform duration-500">
-                    <p className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-2">{short.archetype}</p>
+                    <p className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-2">
+                      {short.content_category?.replace(/_/g, ' ') || short.archetype}
+                    </p>
                     <h3 className="text-xl font-bold text-white leading-tight mb-3 group-hover:text-slate-200">
                       {short.titles[0]}
                     </h3>

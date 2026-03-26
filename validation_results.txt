@@ -1,0 +1,33 @@
+======================================================================
+Traceback (most recent call last):
+PIPELINE VALIDATION - Checking for errors...
+======================================================================
+
+Checking Python Version... Done
+Checking Dependencies... Done
+Checking Environment Variables... Done
+Checking Directories... Done
+Checking Video Assets... Done
+Checking Music Assets... Done
+Checking ImageMagick... Done
+Checking Core Modules... Done
+Checking Configuration... Done
+Checking Output Permissions... Done
+
+======================================================================
+VALIDATION RESULTS
+======================================================================
+
+[PASSED] 20 checks
+----------------------------------------------------------------------
+  File "H:\Personal\Yt videos\Yt_content_gen\validate_pipeline.py", line 250, in <module>
+    success = validator.run_all_checks()
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "H:\Personal\Yt videos\Yt_content_gen\validate_pipeline.py", line 199, in run_all_checks
+    self.print_results()
+  File "H:\Personal\Yt videos\Yt_content_gen\validate_pipeline.py", line 212, in print_results
+    print(f"  {item}")
+  File "C:\Users\Devab\AppData\Local\Programs\Python\Python312\Lib\encodings\cp1252.py", line 19, in encode
+    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+UnicodeEncodeError: 'charmap' codec can't encode character '\u2713' in position 2: character maps to <undefined>

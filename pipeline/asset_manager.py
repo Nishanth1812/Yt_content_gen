@@ -18,6 +18,9 @@ class VisualAsset:
 
 
 class AssetManager:
+    # Minimum videos before an asset can be reused (reduced for small pools)
+    COOLDOWN_VIDEOS = 5
+    
     def __init__(self, assets_dir: str = "assets/visuals"):
         self.assets_dir = Path(assets_dir)
         self.index_path = self.assets_dir / "index.json"
@@ -26,8 +29,12 @@ class AssetManager:
     def _load_index(self) -> dict:
         if self.index_path.exists():
             with open(self.index_path, 'r') as f:
-                return json.load(f)
-        return {"videos": []}
+                data = json.load(f)
+                # Ensure usage_history exists
+                if 'usage_history' not in data:
+                    data['usage_history'] = []
+                return data
+        return {"videos": [], "usage_history": []}
     
     def _save_index(self):
         self.index_path.parent.mkdir(parents=True, exist_ok=True)
@@ -53,88 +60,274 @@ class AssetManager:
         self._save_index()
     
     def _categorize_visual(self, filename: str) -> str:
-        filename_lower = filename.lower()
+        """Enhanced categorization with comprehensive horror-themed keyword detection."""
+        filename_lower = filename.lower().replace('-', ' ').replace('_', ' ')
         
-        if any(word in filename_lower for word in ['hallway', 'corridor', 'hall']):
-            return 'hallway'
-        elif any(word in filename_lower for word in ['room', 'bedroom', 'living']):
-            return 'room'
-        elif any(word in filename_lower for word in ['office', 'desk', 'workspace']):
-            return 'office'
-        elif any(word in filename_lower for word in ['mirror', 'reflection']):
-            return 'mirror'
-        elif any(word in filename_lower for word in ['outdoor', 'forest', 'path', 'street']):
-            return 'outdoor'
-        else:
-            return 'abstract'
-    
-    def _archetype_to_theme(self, archetype_name: str) -> str:
-        mapping = {
-            'The Watcher': 'outdoor',
-            'The Loop': 'hallway',
-            'The Door': 'hallway',
-            'The Mirror': 'mirror',
-            'The Message': 'office',
-            'The Visitor': 'room',
-            'The Sound': 'room',
-            'The Memory': 'room',
-            'The Empty Room': 'room',
-            'The Following': 'outdoor',
+        # Priority-ordered theme detection (most specific first)
+        theme_keywords = {
+            'horror_creature': {
+                'keywords': ['zombie', 'clown', 'ghost', 'monster', 'creature', 'demon', 'witch'],
+                'theme': 'horror'
+            },
+            'hallway': {
+                'keywords': ['hallway', 'corridor', 'hall', 'passage', 'tunnel'],
+                'theme': 'hallway'
+            },
+            'mirror': {
+                'keywords': ['mirror', 'reflection', 'glass'],
+                'theme': 'mirror'
+            },
+            'room_interior': {
+                'keywords': ['room', 'bedroom', 'living', 'dark room', 'empty room', 'abandoned', 'building'],
+                'theme': 'room'
+            },
+            'doorway': {
+                'keywords': ['door', 'doorway', 'entrance', 'exit', 'threshold'],
+                'theme': 'doorway'
+            },
+            'forest_outdoor': {
+                'keywords': ['forest', 'woods', 'tree', 'path', 'walking', 'street', 'outdoor', 'outside'],
+                'theme': 'outdoor'
+            },
+            'atmospheric': {
+                'keywords': ['rain', 'night', 'moon', 'sky', 'cloud', 'fog', 'mist', 'dark', 'shadow'],
+                'theme': 'atmospheric'
+            },
+            'fire_light': {
+                'keywords': ['fire', 'flame', 'candle', 'light', 'burning', 'glow'],
+                'theme': 'atmospheric'
+            },
+            'human_subject': {
+                'keywords': ['person', 'woman', 'man', 'girl', 'boy', 'silhouette', 'figure', 'hand'],
+                'theme': 'figure'
+            },
+            'creepy_vibe': {
+                'keywords': ['creepy', 'scary', 'horror', 'eerie', 'spooky', 'weird', 'strange'],
+                'theme': 'horror'
+            },
         }
-        return mapping.get(archetype_name, 'abstract')
+        
+        # Score each theme based on keyword matches
+        scores = {}
+        for category, data in theme_keywords.items():
+            score = sum(1 for kw in data['keywords'] if kw in filename_lower)
+            if score > 0:
+                theme = data['theme']
+                scores[theme] = scores.get(theme, 0) + score
+        
+        # Return highest scoring theme, or 'atmospheric' as fallback (better than 'abstract')
+        if scores:
+            return max(scores, key=scores.get)
+        
+        # Fallback based on any remaining patterns
+        if any(word in filename_lower for word in ['cave', 'water', 'river', 'mountain']):
+            return 'outdoor'
+        
+        return 'atmospheric'  # Better default than 'abstract'
     
-    def select_visual_for_script(self, script_text: str, archetype_name: str) -> str:
-        """Selects the best visual based on script keywords and archetype."""
+    def _archetype_to_theme(self, archetype_name: str) -> list:
+        """Map archetypes to primary visual themes (returns list for flexibility)."""
+        mapping = {
+            'Unsettling Mystery': ['atmospheric', 'hallway', 'room'],
+            'Reddit Confession': ['room', 'figure', 'atmospheric'],
+            'Dark Psychology': ['figure', 'mirror', 'room'],
+            'Shocking Reveal': ['figure', 'horror', 'atmospheric'],
+            'Controversial Take': ['hallway', 'figure', 'atmospheric'],
+            'Social Commentary': ['outdoor', 'figure', 'atmospheric'],
+            'Motivational Switch': ['outdoor', 'figure', 'atmospheric'],
+            'You Won\'t Believe This': ['room', 'figure', 'atmospheric'],
+            'Conspiracy Spiral': ['hallway', 'atmospheric', 'outdoor'],
+            'Creepy Personal Story': ['mirror', 'room', 'figure'],
+        }
+        return mapping.get(archetype_name, ['atmospheric', 'room', 'outdoor'])
+    
+    def _analyze_script_mood(self, script_text: str) -> dict:
+        """Analyze script for emotional mood to guide visual selection."""
         script_lower = script_text.lower()
         
-        # Keyword mapping to themes
+        # Mood indicators with associated visual preferences
+        mood_keywords = {
+            'tension': {
+                'keywords': ['watching', 'following', 'closer', 'behind', 'waiting', 'listening', 'stalking'],
+                'themes': ['outdoor', 'figure', 'atmospheric'],
+            },
+            'dread': {
+                'keywords': ['dark', 'shadow', 'empty', 'alone', 'silent', 'cold', 'wrong', 'fear'],
+                'themes': ['atmospheric', 'room', 'hallway'],
+            },
+            'revelation': {
+                'keywords': ['realized', 'saw', 'face', 'eyes', 'found', 'discovered', 'truth', 'revealed'],
+                'themes': ['figure', 'mirror', 'horror'],
+            },
+            'disorientation': {
+                'keywords': ['loop', 'repeat', 'again', 'same', 'glitch', 'wrong', 'different', 'stuck'],
+                'themes': ['hallway', 'atmospheric', 'room'],
+            },
+            'supernatural': {
+                'keywords': ['ghost', 'spirit', 'dead', 'haunted', 'paranormal', 'creature'],
+                'themes': ['horror', 'atmospheric', 'figure'],
+            },
+        }
+        
+        mood_scores = {}
+        for mood, data in mood_keywords.items():
+            score = sum(1 for word in data['keywords'] if word in script_lower)
+            if score > 0:
+                mood_scores[mood] = {'score': score, 'themes': data['themes']}
+        
+        return mood_scores
+    
+    def _calculate_usage_decay(self, video: dict) -> float:
+        """Calculate a decay penalty based on recent usage."""
+        usage_count = video.get('usage_count', 0)
+        last_used = video.get('last_used')
+        filename = video.get('filename', '')
+        
+        # Check if video is in cooldown (used in last 10 videos)
+        usage_history = self.index.get('usage_history', [])
+        if filename in usage_history[-self.COOLDOWN_VIDEOS:]:
+            return 1000.0  # Effectively block this video
+        
+        # Base penalty from usage count (exponential decay)
+        usage_penalty = usage_count * 2.0
+        
+        # Additional penalty if used recently (time-based)
+        if last_used:
+            try:
+                last_used_dt = datetime.fromisoformat(last_used)
+                hours_since = (datetime.now() - last_used_dt).total_seconds() / 3600
+                if hours_since < 24:
+                    usage_penalty += (24 - hours_since) * 0.5
+            except:
+                pass
+        
+        return usage_penalty
+    
+    def _record_usage(self, filename: str):
+        """Record video usage in history for cooldown tracking."""
+        if 'usage_history' not in self.index:
+            self.index['usage_history'] = []
+        
+        self.index['usage_history'].append(filename)
+        
+        # Keep only last 50 entries to prevent bloat
+        if len(self.index['usage_history']) > 50:
+            self.index['usage_history'] = self.index['usage_history'][-50:]
+    
+    def select_visual_for_script(self, script_text: str, archetype_name: str) -> str:
+        """Selects the best visual based on script content, mood, archetype, with usage decay."""
+        script_lower = script_text.lower()
+        
+        # Enhanced keyword mapping matching new theme categories
         keywords = {
-            'hallway': ['hall', 'corridor', 'door', 'walking', 'endless'],
-            'room': ['room', 'wall', 'corner', 'window', 'bed', 'sleep'],
-            'office': ['desk', 'computer', 'screen', 'work', 'file'],
-            'mirror': ['mirror', 'reflection', 'face', 'look', 'myself'],
-            'outdoor': ['tree', 'forest', 'sky', 'outside', 'rain', 'darkness', 'road'],
+            'hallway': {
+                'terms': ['hall', 'corridor', 'door', 'walking', 'endless', 'passage', 'exit', 'entrance'],
+                'weight': 1.5,
+            },
+            'room': {
+                'terms': ['room', 'wall', 'corner', 'window', 'bed', 'sleep', 'ceiling', 'floor', 'furniture', 'inside'],
+                'weight': 1.0,
+            },
+            'doorway': {
+                'terms': ['door', 'doorway', 'threshold', 'entrance', 'knock', 'opened', 'closed'],
+                'weight': 1.5,
+            },
+            'mirror': {
+                'terms': ['mirror', 'reflection', 'face', 'glass', 'stare', 'myself', 'looking'],
+                'weight': 2.0,
+            },
+            'outdoor': {
+                'terms': ['tree', 'forest', 'sky', 'outside', 'road', 'street', 'path', 'woods', 'nature'],
+                'weight': 1.0,
+            },
+            'atmospheric': {
+                'terms': ['dark', 'shadow', 'night', 'fog', 'rain', 'cold', 'empty', 'silence', 'alone'],
+                'weight': 1.0,
+            },
+            'figure': {
+                'terms': ['person', 'figure', 'someone', 'standing', 'watching', 'shadow', 'silhouette', 'face', 'eyes'],
+                'weight': 1.2,
+            },
+            'horror': {
+                'terms': ['creature', 'monster', 'ghost', 'dead', 'blood', 'scream', 'fear', 'terror'],
+                'weight': 1.5,
+            },
         }
         
         # Score themes based on script content
-        scores = {theme: 0 for theme in keywords}
-        for theme, words in keywords.items():
-            for word in words:
-                if word in script_lower:
-                    scores[theme] += 1
+        scores = {theme: 0.0 for theme in keywords}
+        for theme, data in keywords.items():
+            for term in data['terms']:
+                if term in script_lower:
+                    scores[theme] += data['weight']
         
-        # Boost the archetype's preferred theme
-        archetype_theme = self._archetype_to_theme(archetype_name)
-        if archetype_theme in scores:
-            scores[archetype_theme] += 2
-            
+        # Analyze mood and boost relevant themes
+        mood_scores = self._analyze_script_mood(script_text)
+        for mood, mood_data in mood_scores.items():
+            for theme in mood_data.get('themes', []):
+                if theme in scores:
+                    scores[theme] += mood_data['score'] * 0.5
+        
+        # Boost the archetype's preferred themes (now a list)
+        archetype_themes = self._archetype_to_theme(archetype_name)
+        for i, theme in enumerate(archetype_themes):
+            if theme in scores:
+                scores[theme] += 3 - i  # Primary = +3, secondary = +2, tertiary = +1
+        
         # Select best theme
         best_theme = max(scores, key=scores.get)
         if scores[best_theme] == 0:
-            best_theme = archetype_theme # Fallback
+            best_theme = archetype_themes[0] if archetype_themes else 'atmospheric'
+        
+        print(f"      Visual Selection: Theme='{best_theme}' (Score: {scores[best_theme]:.1f})")
+        
+        # Find matching videos with usage decay scoring
+        video_scores = []
+        for video in self.index['videos']:
+            theme_match = 0
+            if video['theme'] == best_theme:
+                theme_match = 10  # Primary match
+            elif video['theme'] in archetype_themes:
+                theme_match = 5  # Secondary match
+            elif video['theme'] in ['atmospheric', 'figure', 'horror']:
+                theme_match = 2  # Fallback horror-appropriate
             
-        print(f"      Visual Selection: Theme='{best_theme}' (Score: {scores[best_theme]})")
+            if theme_match > 0:
+                decay_penalty = self._calculate_usage_decay(video)
+                final_score = theme_match - decay_penalty + random.uniform(0, 5)  # Higher randomness for variety
+                video_scores.append((video, final_score))
         
-        # Find videos with this theme
-        sorted_videos = sorted(
-            self.index['videos'],
-            key=lambda v: (v['usage_count'], v['last_used'] or '')
-        )
+        # Sort by score (higher is better)
+        video_scores.sort(key=lambda x: x[1], reverse=True)
         
-        theme_matches = [v for v in sorted_videos if v['theme'] == best_theme]
-        if not theme_matches:
-            theme_matches = sorted_videos
+        # Fallback: if no matches, use all videos sorted by decay
+        if not video_scores:
+            print(f"      Fallback: No theme matches, using decay-sorted pool")
+            for video in self.index['videos']:
+                decay_penalty = self._calculate_usage_decay(video)
+                final_score = -decay_penalty + random.uniform(0, 6)  # Strong randomness for fallback
+                video_scores.append((video, final_score))
+            video_scores.sort(key=lambda x: x[1], reverse=True)
         
-        if theme_matches:
-            selected = theme_matches[0]
-        else:
+        if not video_scores:
             if not self.index['videos']:
-                 raise FileNotFoundError("No visual assets found. Please run asset_manager.py to download assets.")
+                raise FileNotFoundError("No visual assets found. Please run asset_manager.py to download assets.")
+            # Ultimate fallback
             selected = random.choice(self.index['videos'])
+        else:
+            # Pick from top 3 candidates for variety
+            top_candidates = video_scores[:3] if len(video_scores) >= 3 else video_scores
+            selected = random.choice(top_candidates)[0]  # [0] = video dict
         
         selected['usage_count'] += 1
         selected['last_used'] = datetime.now().isoformat()
+        self._record_usage(selected['filename'])  # Record for cooldown tracking
         self._save_index()
+        
+        # Show cooldown info
+        usage_history = self.index.get('usage_history', [])
+        cooldown_remaining = max(0, self.COOLDOWN_VIDEOS - 1)  # -1 because just added
+        print(f"      Selected: {selected['filename']} (cooldown: {cooldown_remaining} videos)")
         
         return str(self.assets_dir / selected['filename'])
     
@@ -151,10 +344,33 @@ class AssetManager:
             'most_used': max(self.index['videos'], key=lambda v: v['usage_count']) if total > 0 else None,
             'least_used': min(self.index['videos'], key=lambda v: v['usage_count']) if total > 0 else None
         }
+    
+    def rebuild_index(self, reset_usage: bool = True):
+        """Rebuild the index with updated categorization for all videos."""
+        print("Rebuilding video index with enhanced categorization...")
+        for video in self.index['videos']:
+            old_theme = video['theme']
+            new_theme = self._categorize_visual(video['filename'])
+            video['theme'] = new_theme
+            if reset_usage:
+                video['usage_count'] = 0
+                video['last_used'] = None
+            if old_theme != new_theme:
+                print(f"  {video['filename']}: '{old_theme}' -> '{new_theme}'")
+        self._save_index()
+        print(f"Index rebuilt. {len(self.index['videos'])} videos categorized.")
+        return self.get_stats()
+    
     def download_stock_videos(self, api_key: str, count: int = 10):
         import requests
         
-        queries = ["horror", "scary", "dark forest", "liminal space", "creepy hallway", "abandoned building"]
+        # v6.0: Horror-aligned queries for PlotFlicks channel theme
+        queries = [
+            "dark corridor", "shadow figure", "creepy hallway", "abandoned room", 
+            "liminal space", "foggy forest", "mysterious doorway", "empty building night",
+            "dark silhouette", "eerie atmosphere", "haunted house", "scary shadow",
+            "night window", "dark basement", "creepy stairs", "foggy path"
+        ]
         headers = {"Authorization": api_key}
         
         self.assets_dir.mkdir(parents=True, exist_ok=True)
