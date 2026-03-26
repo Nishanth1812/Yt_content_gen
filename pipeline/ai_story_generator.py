@@ -35,7 +35,7 @@ class AIConfig:
 
 
 # System prompt for hook-first viral short-form scripts.
-HORROR_STORY_SYSTEM_PROMPT = """You are an ELITE SHORT-FORM VIDEO WRITER.
+VIRAL_SHORTS_SYSTEM_PROMPT = """You are an ELITE SHORT-FORM VIDEO WRITER.
 You create dark, cinematic, high-retention scripts for vertical videos that feel
 immediate, modern, and impossible to scroll past.
 
@@ -143,6 +143,52 @@ The last line must hit with one of these:
 - Over 95 words total"""
 
 
+def _category_specific_requirements(archetype: StoryArchetype) -> str:
+    """Return category-specific retention guidance for the LLM."""
+    guidance = {
+        "mystery": "Center the script on a hidden clue, missing context, or reveal people need to replay to catch.",
+        "reddit_story": "Use a first-person confession with escalating social or emotional stakes and a final implication viewers will debate.",
+        "psychology": "Expose a human behavior pattern, manipulation tactic, or mindset trap that feels painfully recognizable.",
+        "shock": "Escalate fast toward a specific detail or reveal that sounds almost unbelievable but still concrete.",
+        "controversy": "Make the core claim bold enough to trigger comments, but grounded enough that people will argue seriously.",
+        "social_commentary": "Target a modern-life tension like status, loneliness, attention, money, image, or dating with one sharp insight.",
+        "motivation": "Open on pain, failure, or self-doubt, then pivot into a hard-earned reversal instead of generic inspiration.",
+        "unbelievable": "Make it feel impossible at first, then justify the story with one concrete timestamp, quote, or visual detail.",
+        "conspiracy": "Create a pattern-recognition spiral using coincidence, surveillance, repetition, or a detail that feels too precise.",
+        "creepy_story": "Tell it like a personal memory with a normal opening that turns increasingly wrong.",
+    }
+    return guidance.get(archetype.content_category, "Write for high-retention vertical video with a dark cinematic edge.")
+
+
+def _build_generation_prompt(archetype: StoryArchetype, constraints: ContentConstraints) -> str:
+    """Build a compact but strong user prompt for viral shorts."""
+    archetype_context = _get_archetype_context(archetype)
+    return f"""Generate a viral short-form script for TikTok, Reels, and Shorts.
+
+ARCHETYPE: {archetype.name}
+THEME HINTS: {archetype_context}
+DESCRIPTION: {archetype.description}
+
+RETENTION STRUCTURE:
+- Sentence 1: a brutal hook that creates immediate curiosity
+- Early lines: escalate with a concrete detail, contradiction, or discomfort
+- Middle: raise the stakes quickly with no filler
+- Final line: land on a quote-worthy twist, implication, or reframe
+
+CATEGORY-SPECIFIC GOAL:
+{_category_specific_requirements(archetype)}
+
+REQUIREMENTS:
+- {constraints.min_word_count}-{constraints.max_word_count} words
+- First sentence: {min(4, constraints.opening_hook_max_words)}-{constraints.opening_hook_max_words} words
+- 6-10 spoken sentences
+- Include at least one memorable concrete detail
+- Create at least one comment-bait moment
+- Sound natural when spoken aloud
+
+Write ONLY the story, with no labels, titles, or explanations."""
+
+
 def _get_archetype_context(archetype: StoryArchetype) -> str:
     """Get context string for the archetype."""
     category_hints = {
@@ -200,22 +246,7 @@ class GeminiGenerator:
             return None
             
         try:
-            archetype_context = _get_archetype_context(archetype)
-            
-            prompt = f"""Generate a viral vertical-video script.
-
-ARCHETYPE: {archetype.name}
-THEME HINTS: {archetype_context}
-DESCRIPTION: {archetype.description}
-
-REQUIREMENTS:
-- {constraints.min_word_count}-{constraints.max_word_count} words
-- Hook in the first sentence
-- Build for {archetype.content_category}
-- Use the POV that fits best for the idea
-- End with a sharp twist, implication, or emotional reframe
-
-Write ONLY the story, no titles or explanations."""
+            prompt = _build_generation_prompt(archetype, constraints)
 
             response = self.client.generate_content(
                 prompt,
@@ -268,22 +299,7 @@ class GroqGenerator:
             
         try:
             archetype_context = _get_archetype_context(archetype)
-            
-            user_prompt = f"""Generate a viral short-form script for TikTok, Reels, and Shorts.
-
-ARCHETYPE: {archetype.name}
-THEME HINTS: {archetype_context}
-DESCRIPTION: {archetype.description}
-
-CRITICAL REQUIREMENTS:
-- {constraints.min_word_count}-{constraints.max_word_count} words
-- First sentence: {min(4, constraints.opening_hook_max_words)}-{constraints.opening_hook_max_words} words
-- Category fit: {archetype.content_category}
-- Mood: {archetype.mood}
-- Use at least one concrete, memorable detail
-- End with a line people will quote, debate, or replay
-
-Write ONLY the story, no titles, labels, or explanations."""
+            user_prompt = _build_generation_prompt(archetype, constraints)
 
             # ═══════════════════════════════════════════════════════════════════════
             # STEP 1: GENERATE INITIAL DRAFT
@@ -296,7 +312,7 @@ Write ONLY the story, no titles, labels, or explanations."""
                     response = self.client.chat.completions.create(
                         model=model,
                         messages=[
-                            {"role": "system", "content": HORROR_STORY_SYSTEM_PROMPT},
+                            {"role": "system", "content": VIRAL_SHORTS_SYSTEM_PROMPT},
                             {"role": "user", "content": user_prompt}
                         ],
                         temperature=self.config.temperature,
@@ -320,7 +336,12 @@ Write ONLY the story, no titles, labels, or explanations."""
             # ═══════════════════════════════════════════════════════════════════════
             print(f"      Draft generated, refining for Hollywood quality...")
             
-            refined_story = self._refine_story(draft, archetype_context, num_passes=4)
+            refined_story = self._refine_story(
+                draft,
+                archetype_context,
+                archetype.content_category,
+                num_passes=4,
+            )
             
             return refined_story if refined_story else draft
             
@@ -328,7 +349,13 @@ Write ONLY the story, no titles, labels, or explanations."""
             print(f"      Groq generation error: {e}")
             return None
     
-    def _refine_story(self, story: str, archetype_context: str, num_passes: int = 4) -> Optional[str]:
+    def _refine_story(
+        self,
+        story: str,
+        archetype_context: str,
+        category: str,
+        num_passes: int = 4,
+    ) -> Optional[str]:
         """
         AGGRESSIVE viral refinement through 4 passes - v5.0 HOLLYWOOD QUALITY.
         
@@ -355,6 +382,7 @@ BAD: "When I realized what was happening it was already too late." (12 words)
 GOOD: "I realized too late. It was already happening." (8 words split into 2)
 
 First sentence should feel like a real hook, not a summary.
+One of the first two sentences should create an information gap.
 
 REWRITE any overly long sentences while preserving meaning.
 OUTPUT ONLY THE STORY.""",
@@ -374,6 +402,7 @@ It can be:
 - a motivational reframe
 
 If the current ending is weak, generic, or flat, rewrite it.
+The last line should feel like the line people quote in comments.
 OUTPUT ONLY THE STORY.""",
 
             # PASS 3: EMOTIONAL ENGINEERING + SENSORY DETAIL (NEW)
@@ -383,6 +412,7 @@ STORY:
 {story}
 
 Your story needs ONE dominant emotional trigger and ONE specific memorable detail.
+CATEGORY: {category}
 
 EMOTIONAL TRIGGERS (ensure one is present):
 - SHOCK
@@ -401,6 +431,7 @@ SPECIFIC DETAILS (add if missing):
 - a vivid setting clue
 
 If story lacks emotional punch or memorable texture, add ONE detail.
+If the story feels generic, make one line more specific and slightly more provocative.
 Keep under 95 words. Keep it sharp.
 OUTPUT ONLY THE STORY.""",
 
@@ -415,8 +446,9 @@ FINAL VALIDATION:
 2. Opening line hooks instantly
 3. Has one concrete, memorable detail
 4. Has one dominant emotional engine
-5. Final sentence lands hard
-6. Sounds like spoken narration, not essay writing
+5. Includes a debate-worthy or replay-worthy moment
+6. Final sentence lands hard
+7. Sounds like spoken narration, not essay writing
 
 The story should flow naturally while staying punchy and replayable.
 
@@ -432,7 +464,7 @@ OUTPUT ONLY THE STORY."""
                     model=self.config.groq_model,
                     messages=[
                         {"role": "system", "content": "You are a ruthless short-form story editor. Make every script feel immediate, modern, and impossible to scroll past."},
-                        {"role": "user", "content": prompt.format(story=current_story)}
+                        {"role": "user", "content": prompt.format(story=current_story, category=category)}
                     ],
                     temperature=0.7,
                     max_tokens=300,
@@ -478,9 +510,10 @@ STORY: {story_text[:200]}
 ARCHETYPE: {archetype_name}
 
 RULES:
-- Max 50 characters
+- Max 55 characters
 - Make it intriguing, polarizing, or replayable
-- Use patterns like: "Wait for 0:08...", "I can't unsee this", "Nobody talks about this", "The part people miss"
+- Favor strong hooks like: "Nobody talks about this", "The part people miss", "This is where it gets weird", "Wait for the last line"
+- Avoid generic horror wording unless the story actually needs it
 - No emojis
 - Must create curiosity
 

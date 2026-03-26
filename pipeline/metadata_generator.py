@@ -6,6 +6,7 @@ motivation, mystery, and commentary categories.
 from dataclasses import dataclass
 from typing import List
 import random
+import re
 from pipeline.story_generator import StoryOutput
 
 
@@ -18,63 +19,66 @@ class Metadata:
     category: str = "Entertainment"
 
 
-# Title templates organized by style for variety
-# DOPAMINE-OPTIMIZED v4.0 - 1-word titles at 40% priority!
-TITLE_TEMPLATES = {
-    # NEW: 1-WORD TITLES - MAXIMUM MYSTERY (40% priority)
-    "one_word": [
-        "No.",
-        "Wait.",
-        "Run.",
-        "Gone.",
-        "Three.",
-        "Behind.",
-        "Look.",
-        "Listen.",
-        "Wrong.",
-        "Again.",
-        "Count.",
-        "Mirror.",
-        "Door.",
-        "Shadow.",
+TITLE_PATTERNS = {
+    "mystery": [
+        "The part people miss",
+        "Watch the last line",
+        "This is where it gets weird",
+        "The clue changes everything",
     ],
-    # 2-WORD MYSTERY (30% priority)
-    "two_word": [
-        "It moved.",
-        "Behind you.",
-        "Count them.",
-        "Don't blink.",
-        "Look closer.",
-        "Watch again.",
-        "Wrong number.",
-        "Three shadows.",
-        "Still smiling.",
-        "It's you.",
+    "reddit_story": [
+        "I should not have replied",
+        "This text ruined everything",
+        "I knew that was a mistake",
+        "The comments would be brutal",
     ],
-    # Timestamp (15% priority)
-    "timestamp": [
-        "0:05.",
-        "0:08.",
-        "0:10.",
-        "0:12.",
+    "psychology": [
+        "Nobody warns you about this",
+        "This is how they trap you",
+        "The trick works because of this",
+        "Most people miss the pattern",
     ],
-    # Commands that create curiosity (15% priority)
-    "command": [
-        "Rewatch this.",
-        "Pause here.",
-        "Check 0:07.",
-        "Watch twice.",
-        "Don't scroll.",
+    "shock": [
+        "This should not be possible",
+        "Wait for the reveal",
+        "The last detail is insane",
+        "It gets worse fast",
     ],
-    # NEW: Clickbait engagement (for increased likes/subs)
-    "clickbait_engagement": [
-        "99% miss this 👀",
-        "LIKE if you see it",
-        "Comment what you saw",
-        "Don't scroll yet...",
-        "Wait for 0:09 😱",
-        "Subscribe or else 🔔",
-        "Follow for more 👁️",
+    "controversy": [
+        "People hate hearing this",
+        "This opinion ruins rooms",
+        "Say it out loud",
+        "Nobody wants to admit this",
+    ],
+    "social_commentary": [
+        "This says too much about us",
+        "Modern life in one clip",
+        "This is why people feel empty",
+        "Everyone acts like this is normal",
+    ],
+    "motivation": [
+        "The part nobody tells you",
+        "This changes when you do",
+        "Read this again",
+        "This is where people quit",
+    ],
+    "unbelievable": [
+        "You will think this is fake",
+        "This detail makes it real",
+        "I wish this was made up",
+        "This escalates way too fast",
+    ],
+    "conspiracy": [
+        "Tell me this is random",
+        "The pattern is the scary part",
+        "This coincidence is not normal",
+        "I noticed it too late",
+    ],
+    "creepy_story": [
+        "I still hate this memory",
+        "This should not have happened",
+        "I knew something was wrong",
+        "I should have left sooner",
     ],
 }
 
@@ -116,33 +120,91 @@ CATEGORY_DESCRIPTION_LINES = {
     "creepy_story": "It gets darker the longer you sit with it.",
 }
 
+COMMENT_CTA_LINES = {
+    "mystery": "Comment the frame or line that changed it for you.",
+    "reddit_story": "Comment whether you would have replied.",
+    "psychology": "Comment the pattern you recognized first.",
+    "shock": "Comment the detail that made you rewind.",
+    "controversy": "Comment if you agree or disagree.",
+    "social_commentary": "Comment the line that felt too real.",
+    "motivation": "Comment the line you needed to hear.",
+    "unbelievable": "Comment the moment you stopped doubting it.",
+    "conspiracy": "Comment if this feels random to you.",
+    "creepy_story": "Comment the part that bothered you most.",
+}
 
-def _select_title_style(archetype_name: str, script: str) -> str:
-    """
-    Select title style with weighted probability.
-    v5.0: Added clickbait engagement for subscriber/like growth.
-    """
-    roll = random.random()
-    
-    # 30% one-word titles - mystery
-    if roll < 0.30:
-        return "one_word"
-    
-    # 25% two-word titles
-    elif roll < 0.55:
-        return "two_word"
-    
-    # 15% timestamp
-    elif roll < 0.70:
-        return "timestamp"
-    
-    # 15% command titles
-    elif roll < 0.85:
-        return "command"
-    
-    # 15% NEW: clickbait engagement (for likes/subs)
-    else:
-        return "clickbait_engagement"
+
+def _clean_phrase(text: str) -> str:
+    """Normalize a phrase for title/description use."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    return cleaned.strip(' "\'')
+
+
+def _extract_best_script_phrase(script: str) -> str:
+    """Pull a strong short phrase from the generated script."""
+    sentences = [
+        _clean_phrase(sentence)
+        for sentence in re.split(r"(?<=[.!?])\s+", script or "")
+        if _clean_phrase(sentence)
+    ]
+    if not sentences:
+        return "Watch this twice"
+
+    ranked = sorted(
+        sentences[:4],
+        key=lambda s: (
+            any(token in s.lower() for token in ["never", "worst", "nobody", "wrong", "text", "saw", "realized"]),
+            min(len(s.split()), 10),
+            -abs(len(s) - 32),
+        ),
+        reverse=True,
+    )
+    phrase = ranked[0]
+    words = phrase.split()
+    if len(words) > 7:
+        phrase = " ".join(words[:7])
+    return phrase.rstrip(".!?")
+
+
+def _build_title_candidates(story_output: StoryOutput, archetype_name: str) -> List[str]:
+    """Build contextual title candidates from hook, script, and category."""
+    category = getattr(story_output, "content_category", "mystery")
+    hook = _clean_phrase(getattr(story_output, "hook_line", ""))
+    phrase = _extract_best_script_phrase(getattr(story_output, "voice_script", ""))
+    patterns = TITLE_PATTERNS.get(category, TITLE_PATTERNS["mystery"])
+
+    candidates = [
+        hook.rstrip(".!?"),
+        phrase,
+        random.choice(patterns),
+        f"{random.choice(patterns)}...",
+        f"{phrase}...",
+    ]
+
+    if category in {"mystery", "shock", "unbelievable", "conspiracy", "creepy_story"}:
+        candidates.extend([
+            f"Watch the end twice",
+            f"The last line changes it",
+        ])
+    elif category in {"controversy", "social_commentary", "psychology"}:
+        candidates.extend([
+            "Nobody wants to admit this",
+            "This is why people argue",
+        ])
+    elif category == "motivation":
+        candidates.extend([
+            "This is where people quit",
+            "The part nobody tells you",
+        ])
+
+    unique = []
+    seen = set()
+    for candidate in candidates:
+        cleaned = _clean_phrase(candidate)[:55]
+        if cleaned and cleaned.lower() not in seen:
+            unique.append(cleaned)
+            seen.add(cleaned.lower())
+    return unique
 
 
 def generate_metadata(story_output: StoryOutput, archetype_name: str) -> Metadata:
@@ -159,11 +221,9 @@ def generate_metadata(story_output: StoryOutput, archetype_name: str) -> Metadat
     """
     category = getattr(story_output, "content_category", "mystery")
 
-    # 1. Generate Title (with safeguard for missing keys)
-    style = _select_title_style(archetype_name, story_output.voice_script)
-    if style not in TITLE_TEMPLATES:
-        style = "one_word"  # Fallback to safe default
-    title = random.choice(TITLE_TEMPLATES[style])
+    # 1. Generate contextual title from script/hook/category
+    title_candidates = _build_title_candidates(story_output, archetype_name)
+    title = title_candidates[0] if title_candidates else "Watch this twice"
     
     # 2. Build Tags - FEWER BUT POWERFUL (max 12)
     archetype_tags = TAGS_BY_ARCHETYPE.get(archetype_name, [category, "storytime"])
@@ -192,8 +252,11 @@ def generate_metadata(story_output: StoryOutput, archetype_name: str) -> Metadat
     
     # Clean tag-focused description
     description_line = CATEGORY_DESCRIPTION_LINES.get(category, "Dark, cinematic, and built for the replay.")
-    description = f"""{description_line}
-Comment the part that hit hardest.
+    hook_line = _clean_phrase(getattr(story_output, "hook_line", "")) or title
+    cta_line = COMMENT_CTA_LINES.get(category, "Comment the part that hit hardest.")
+    description = f"""{hook_line}
+{description_line}
+{cta_line}
 
 {hashtags}
 
@@ -251,6 +314,8 @@ def generate_metadata_with_llm(story_output: StoryOutput, archetype_name: str) -
         genai.configure(api_key=api_key)
         model = genai.GenerativeModel('gemini-2.0-flash')
         
+        category = getattr(story_output, "content_category", "mystery")
+
         # Craft prompt for viral title generation
         prompt = f'''Generate viral YouTube Shorts metadata for this hook-first vertical video.
 
@@ -258,6 +323,7 @@ STORY CONTENT:
 Hook: {story_output.hook_line}
 Script: {story_output.voice_script[:300]}...
 Archetype: {archetype_name}
+Category: {category}
 
 REQUIREMENTS:
 1. TITLE (max 50 chars): Use ONE of these proven viral patterns:
@@ -268,12 +334,12 @@ REQUIREMENTS:
    - Incomplete: "Right before I realized—" / "When the lights—"
 
 2. DESCRIPTION (3-4 lines):
-   - First line: Expand on hook with mystery
-   - Keep the tone cinematic and modern
+   - First line: Expand on the strongest hook or tension point
+   - Keep the tone cinematic, modern, and category-appropriate
    - End with engagement CTA
    - Include @PlotFlicks mention
 
-3. HASHTAGS: 10 relevant horror/viral hashtags
+3. HASHTAGS: 10 relevant viral hashtags for the category
 
 Respond in this EXACT format:
 TITLE: [your title]

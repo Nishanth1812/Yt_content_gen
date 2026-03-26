@@ -377,7 +377,7 @@ class AudioSFXMixer:
             return voiceover_path
         
         # Build amix filter
-        mix_inputs = ["[0]"]  # Voiceover is always first
+        mix_inputs = ["[0:a]"]  # Voiceover is always first
         if 'impact' in str(filter_parts):
             mix_inputs.append("[impact]")
         if 'riser' in str(filter_parts):
@@ -408,9 +408,17 @@ class AudioSFXMixer:
                 return output_path
             else:
                 print(f"      SFX mixing failed: {result.stderr[:200]}")
+                python_mix = self._mix_sfx_python(voiceover_path, output_path, total_duration)
+                if python_mix:
+                    print("      SFX mixed with Python fallback")
+                    return python_mix
                 return voiceover_path
         except Exception as e:
             print(f"      SFX mixing error: {e}")
+            python_mix = self._mix_sfx_python(voiceover_path, output_path, total_duration)
+            if python_mix:
+                print("      SFX mixed with Python fallback")
+                return python_mix
             return voiceover_path
 
 

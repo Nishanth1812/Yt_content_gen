@@ -26,7 +26,7 @@ app = Flask(__name__)
 app.secret_key = os.getenv('FLASK_SECRET_KEY', 'dev_key_do_not_use_in_prod')
 
 # Security: Strict CORS
-CORS(app, resources={r"/api/*": {"origins": os.getenv('CORS_ORIGINS', 'http://localhost:3000').split(',')}})
+CORS(app, resources={r"/api/*": {"origins": os.getenv('CORS_ORIGINS', 'http://localhost:5000').split(',')}})
 
 # Security: HTTP Headers (HSTS, Content Security Policy, etc.)
 # Force HTTPS is disabled for local dev (content_security_policy=None for API mode flexibility)

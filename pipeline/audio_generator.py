@@ -4,6 +4,7 @@ Generates professional voiceovers for YouTube Shorts.
 """
 import asyncio
 import edge_tts
+import shutil
 from pathlib import Path
 from typing import Optional
 
@@ -175,8 +176,9 @@ def apply_audio_processing(input_path: str, output_path: str) -> str:
                 'acompressor=threshold=-20dB:ratio=3:attack=5:release=100,'  # Gentle compression
                 'loudnorm=I=-14:LRA=7:TP=-2'  # YouTube loudness standard
             ),
-            '-acodec', 'aac',
-            '-b:a', '192k',
+            '-ar', '48000',
+            '-ac', '2',
+            '-acodec', 'pcm_s16le',
             output_path
         ]
         
@@ -191,11 +193,15 @@ def apply_audio_processing(input_path: str, output_path: str) -> str:
             return output_path
         else:
             print(f"      Warning: Audio processing failed, using original")
-            return input_path
+            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(input_path, output_path)
+            return output_path
             
     except Exception as e:
         print(f"      Warning: Could not process audio ({e}), using original")
-        return input_path
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(input_path, output_path)
+        return output_path
 
 
 def generate_enhanced_audio(
@@ -222,14 +228,11 @@ def generate_enhanced_audio(
         duration = generate_audio(text, archetype_name, temp_path)
         
         # Apply processing
-        processed_path = apply_audio_processing(temp_path, output_path)
-        
-        # Clean up temp if different
-        if processed_path != temp_path:
-            try:
-                Path(temp_path).unlink(missing_ok=True)
-            except:
-                pass
+        apply_audio_processing(temp_path, output_path)
+        try:
+            Path(temp_path).unlink(missing_ok=True)
+        except Exception:
+            pass
         
         return duration
     else:

@@ -208,6 +208,20 @@ __marimo__/
 
 output/ 
 assets/
+
+# Generated local media / validation artifacts
+*.tempTEMP_MPY_*
+*.temp.mp3
+*.temp.wav
+*.temp.mp4
+/validation_output.txt
+/validation_results.txt
+/validation_venv.txt
+/VALIDATION_RESULTS.md
+/LONGFORM_README.md
+/Did you catch it.mp4
+/I_wish_I_could_unsee_this.tempTEMP_MPY_wvf_snd.mp3
+
 # Node.js / npm
 node_modules/
 npm-debug.log

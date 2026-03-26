@@ -3,17 +3,38 @@ Chatterbox TTS Audio Generator - High-quality voice synthesis with CPU support.
 Uses Chatterbox Turbo TTS model with automatic fallback to edge-tts.
 """
 import asyncio
+import contextlib
+import io
+import logging
 import os
+import shutil
 import warnings
 from pathlib import Path
 from typing import Optional, Tuple
 import tempfile
+
+os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("TQDM_DISABLE", "1")
 
 # Suppress deprecation warnings from torch/transformers (these are from Chatterbox dependencies)
 warnings.filterwarnings("ignore", message=".*torch.backends.cuda.sdp_kernel.*")
 warnings.filterwarnings("ignore", message=".*past_key_values.*tuple of tuples.*")
 warnings.filterwarnings("ignore", message=".*scaled_dot_product_attention.*")
 warnings.filterwarnings("ignore", category=FutureWarning, module="torch")
+warnings.filterwarnings("ignore", category=UserWarning, module="transformers")
+warnings.filterwarnings("ignore", category=FutureWarning, module="transformers")
+
+logging.getLogger("transformers").setLevel(logging.ERROR)
+logging.getLogger("torch").setLevel(logging.ERROR)
+
+
+@contextlib.contextmanager
+def _quiet_third_party_output():
+    """Silence noisy library stdout/stderr while keeping our own status prints."""
+    sink = io.StringIO()
+    with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+        yield
 
 
 # Voice profiles mapping archetypes to voice characteristics
@@ -64,6 +85,12 @@ class ChatterboxAudioGenerator:
         try:
             import torch
             from chatterbox.tts import ChatterboxTTS
+            try:
+                from transformers.utils import logging as transformers_logging
+                transformers_logging.set_verbosity_error()
+                transformers_logging.disable_progress_bar()
+            except Exception:
+                pass
             
             print(f"      Loading Chatterbox TTS on {self.device}...")
             
@@ -71,9 +98,16 @@ class ChatterboxAudioGenerator:
             if self.device == "cpu":
                 torch.set_default_device("cpu")
             
-            self.model = ChatterboxTTS.from_pretrained(device=self.device)
+            with _quiet_third_party_output():
+                try:
+                    self.model = ChatterboxTTS.from_pretrained(
+                        device=self.device,
+                        attn_implementation="eager",
+                    )
+                except TypeError:
+                    self.model = ChatterboxTTS.from_pretrained(device=self.device)
             self.model_loaded = True
-            print("      Chatterbox TTS loaded successfully ✓")
+            print("      Chatterbox TTS loaded successfully")
             return True
             
         except ImportError as e:
@@ -200,19 +234,20 @@ class ChatterboxAudioGenerator:
             
             # Generate audio
             with torch.no_grad():
-                if audio_prompt_path and os.path.exists(audio_prompt_path):
-                    wav = self.model.generate(
-                        processed_text,
-                        audio_prompt_path=audio_prompt_path,
-                        exaggeration=profile['exaggeration'],
-                        cfg_weight=profile['cfg_weight'],
-                    )
-                else:
-                    wav = self.model.generate(
-                        processed_text,
-                        exaggeration=profile['exaggeration'],
-                        cfg_weight=profile['cfg_weight'],
-                    )
+                with _quiet_third_party_output():
+                    if audio_prompt_path and os.path.exists(audio_prompt_path):
+                        wav = self.model.generate(
+                            processed_text,
+                            audio_prompt_path=audio_prompt_path,
+                            exaggeration=profile['exaggeration'],
+                            cfg_weight=profile['cfg_weight'],
+                        )
+                    else:
+                        wav = self.model.generate(
+                            processed_text,
+                            exaggeration=profile['exaggeration'],
+                            cfg_weight=profile['cfg_weight'],
+                        )
             
             # Ensure output directory exists
             Path(output_path).parent.mkdir(parents=True, exist_ok=True)
@@ -329,64 +364,64 @@ def apply_audio_post_processing(input_path: str, output_path: str) -> str:
     """
     import subprocess
     
-    try:
-        # v6.0 BROADCAST MASTERING CHAIN
-        # Professional voice processing for maximum mobile impact
+    def run_chain(filter_chain: str, success_message: str) -> bool:
         cmd = [
             'ffmpeg', '-y', '-i', input_path,
-            '-af', (
-                # === STAGE 1: CLEANUP ===
-                'highpass=f=80,'  # Remove rumble
-                'lowpass=f=12000,'  # Remove harshness
-                
-                # === STAGE 2: VOCAL EQ (3-band) ===
-                'equalizer=f=100:t=q:w=1:g=4,'   # Bass warmth (+4dB at 100Hz)
-                'equalizer=f=250:t=q:w=1:g=-2,'  # Cut mud (-2dB at 250Hz)
-                'equalizer=f=2500:t=q:w=1:g=3,'  # Presence (+3dB at 2.5kHz)
-                'equalizer=f=5000:t=q:w=1:g=2,'  # Clarity (+2dB at 5kHz)
-                'equalizer=f=8000:t=q:w=1:g=1,'  # Air (+1dB at 8kHz)
-                
-                # === STAGE 3: DE-ESSER ===
-                'highshelf=f=6000:g=-3,'  # Tame sibilants
-                
-                # === STAGE 4: COMPRESSION ===
-                # Tight compression for punch and consistency
-                'acompressor=threshold=-20dB:ratio=5:attack=3:release=50:knee=4:makeup=3,'
-                
-                # === STAGE 5: HARMONIC EXCITER ===
-                # Add subtle harmonics for clarity/presence
-                'aexciter=harmonics=3:blend=0.15,'
-                
-                # === STAGE 6: LOUDNESS MAXIMIZATION ===
-                # Broadcast loudness with -11 LUFS (louder than typical -14)
-                'loudnorm=I=-11:LRA=4:TP=-1,'
-                
-                # === STAGE 7: LIMITER ===
-                # Final peak protection
-                'alimiter=limit=0.95:attack=0.5:release=50'
-            ),
-            '-acodec', 'libmp3lame',
-            '-b:a', '320k',  # Maximum MP3 quality
+            '-af', filter_chain,
+            '-ar', '48000',
+            '-ac', '2',
+            '-acodec', 'pcm_s16le',
             output_path
         ]
-        
         result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
             timeout=180
         )
-        
         if result.returncode == 0:
-            print(f"      ✓ Broadcast mastering applied")
+            print(success_message)
+            return True
+        return False
+
+    try:
+        premium_chain = (
+            'highpass=f=80,'
+            'lowpass=f=12000,'
+            'equalizer=f=100:t=q:w=1:g=4,'
+            'equalizer=f=250:t=q:w=1:g=-2,'
+            'equalizer=f=2500:t=q:w=1:g=3,'
+            'equalizer=f=5000:t=q:w=1:g=2,'
+            'equalizer=f=8000:t=q:w=1:g=1,'
+            'highshelf=f=6000:g=-3,'
+            'acompressor=threshold=-20dB:ratio=5:attack=3:release=50:knee=4:makeup=3,'
+            'aexciter=harmonics=3:blend=0.15,'
+            'loudnorm=I=-11:LRA=4:TP=-1,'
+            'alimiter=limit=0.95:attack=0.5:release=50'
+        )
+        if run_chain(premium_chain, "      Broadcast mastering applied"):
             return output_path
-        else:
-            print(f"      Warning: Mastering failed, using original")
-            return input_path
-            
+
+        fallback_chain = (
+            'highpass=f=80,'
+            'lowpass=f=12000,'
+            'equalizer=f=2500:t=q:w=1:g=2,'
+            'acompressor=threshold=-20dB:ratio=4:attack=5:release=70,'
+            'loudnorm=I=-12:LRA=5:TP=-1.5'
+        )
+        if run_chain(fallback_chain, "      Fallback mastering applied"):
+            return output_path
+
+        print(f"      Warning: Mastering failed, using original")
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(input_path, output_path)
+        return output_path
+
     except Exception as e:
         print(f"      Warning: Could not master audio ({e}), using original")
-        return input_path
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(input_path, output_path)
+        return output_path
 
 
 def generate_enhanced_chatterbox_audio(
@@ -417,14 +452,11 @@ def generate_enhanced_chatterbox_audio(
         )
         
         # Apply processing
-        processed_path = apply_audio_post_processing(temp_path, output_path)
-        
-        # Clean up temp if different
-        if processed_path != temp_path:
-            try:
-                Path(temp_path).unlink(missing_ok=True)
-            except:
-                pass
+        apply_audio_post_processing(temp_path, output_path)
+        try:
+            Path(temp_path).unlink(missing_ok=True)
+        except Exception:
+            pass
         
         return duration
     else:

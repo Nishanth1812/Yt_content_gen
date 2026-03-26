@@ -278,6 +278,10 @@ class BackgroundMusicMixer:
         fade_out: float = 1.2,
         duck_during_speech: bool = True,
     ) -> str:
+        if not Path(voice_path).exists():
+            print(f"      Warning: Voice track missing for music mix: {voice_path}")
+            return output_path
+
         try:
             from moviepy.audio.io.AudioFileClip import AudioFileClip
 

@@ -199,7 +199,7 @@ def assemble_video(story_output: StoryOutput, visual_path: str, output_path: str
         audio_codec='aac',
         audio_bitrate='320k',
         bitrate='30000k',
-        logger='bar',
+        logger=None,
     )
     
     # Re-encode with ffmpeg to ensure yuv420p and proper compatibility

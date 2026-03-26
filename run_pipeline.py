@@ -124,11 +124,11 @@ def main():
     
     # Step 4: Generate metadata (with AI enhancement)
     print("\n[4/7] 🏷️ Generating viral metadata...")
-    from pipeline.metadata_generator import generate_metadata
-    metadata = generate_metadata(story, archetype.name)
-    
-    # Try to get AI-enhanced title
-    if config.use_ai_stories:
+    from pipeline.metadata_generator import get_metadata
+    metadata = get_metadata(story, archetype.name, use_llm=config.use_ai_stories)
+
+    # Optional title-only retry if template metadata won and AI is available.
+    if config.use_ai_stories and not metadata.title:
         try:
             from pipeline.ai_story_generator import AIMetadataGenerator, AIConfig
             ai_meta = AIMetadataGenerator(AIConfig(provider=config.ai_provider))
@@ -136,7 +136,7 @@ def main():
             if ai_title:
                 metadata.title = ai_title
                 print(f"      ✓ AI-enhanced title")
-        except:
+        except Exception:
             pass
     
     print(f"      Title: \"{metadata.title}\"")

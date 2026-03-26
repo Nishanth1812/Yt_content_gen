@@ -366,7 +366,7 @@ def apply_vignette(frame: np.ndarray, strength: float = 0.35) -> np.ndarray:
 
 
 def apply_cinematic_grade(frame: np.ndarray) -> np.ndarray:
-    """Apply teal-orange color grading."""
+    """Apply a strong but clean high-contrast cinematic grade."""
     result = frame.astype(np.float32)
     
     # Lift blacks slightly
@@ -388,6 +388,25 @@ def apply_cinematic_grade(frame: np.ndarray) -> np.ndarray:
     # Highlights: add warmth
     result[:, :, 0] = np.clip(result[:, :, 0] + highlight_mask[:, :, 0] * 6, 0, 255)
     
+    return result.astype(np.uint8)
+
+
+def apply_final_polish(frame: np.ndarray) -> np.ndarray:
+    """Finish frames with extra clarity and contrast for short-form viewing."""
+    result = frame.astype(np.float32)
+
+    # Small saturation lift for more vivid mobile viewing.
+    mean_channel = np.mean(result, axis=2, keepdims=True)
+    result = mean_channel + (result - mean_channel) * 1.08
+
+    # Unsharp-mask style polish for perceived crispness.
+    blurred = cv2.GaussianBlur(result, (0, 0), 1.2) if _HAS_CV2 else np.array(
+        Image.fromarray(result.astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=1.2))
+    ).astype(np.float32)
+    result = np.clip(result * 1.18 - blurred * 0.18, 0, 255)
+
+    # Gentle S-curve style contrast boost.
+    result = np.clip((result - 127.0) * 1.06 + 127.0, 0, 255)
     return result.astype(np.uint8)
 
 
@@ -755,33 +774,33 @@ def calculate_viral_pacing(total_duration: float, num_clips: int) -> List[float]
     return durations
 
 
-def create_hook_text_overlay(archetype_name: str, size: tuple) -> Optional[np.ndarray]:
+def create_hook_text_overlay(story_output, archetype_name: str, size: tuple) -> Optional[np.ndarray]:
     """
-    Create SCROLL-STOPPING mystery hook text for first 1.5 seconds.
-    Uses high-impact phrases that demand attention.
+    Create a scroll-stopping hook card based on the generated story.
     """
-    # v6.0: More aggressive mystery hooks
-    mystery_hooks = [
-        "WAIT FOR IT...",
-        "CAN YOU SEE IT? 👁️",
-        "WATCH CLOSELY...",
-        "DON'T BLINK",
-        "LOOK AGAIN 👀",
-        "99% MISS THIS",
-        "KEEP WATCHING...",
-    ]
-    
-    # Archetype-specific if available
-    archetype_hooks = {
-        'The Watcher': 'SOMETHING IS WATCHING 👁️',
-        'The Loop': 'THIS KEEPS HAPPENING...',
-        'The Mirror': 'LOOK AT THE REFLECTION',
-        'The Door': "DON'T OPEN IT",
-        'The Message': 'READ THE MESSAGE 📱',
-        'The Shadow': "IT'S BEHIND YOU",
+    category = getattr(story_output, "content_category", "mystery")
+    hook_line = getattr(story_output, "hook_line", "").strip()
+
+    category_hooks = {
+        "mystery": "WATCH THIS TWICE",
+        "reddit_story": "THIS ESCALATES FAST",
+        "psychology": "NOBODY TALKS ABOUT THIS",
+        "shock": "WAIT FOR THE REVEAL",
+        "controversy": "PEOPLE ARGUE ABOUT THIS",
+        "social_commentary": "THIS FEELS TOO REAL",
+        "motivation": "READ THIS AGAIN",
+        "unbelievable": "THIS SOUNDS FAKE",
+        "conspiracy": "TELL ME THIS IS RANDOM",
+        "creepy_story": "THIS SHOULD NOT HAPPEN",
     }
-    
-    text = archetype_hooks.get(archetype_name, random.choice(mystery_hooks))
+
+    if hook_line:
+        text = " ".join(hook_line.upper().split()[:5]).strip(" .!?")
+    else:
+        text = category_hooks.get(category, archetype_name.upper())
+
+    if len(text) < 8:
+        text = category_hooks.get(category, archetype_name.upper())
     
     width, height = size
     img = Image.new('RGBA', (width, 200), (0, 0, 0, 0))
@@ -817,7 +836,7 @@ def create_hook_text_overlay(archetype_name: str, size: tuple) -> Optional[np.nd
                 draw.text((x + ox, y + oy), text, font=font, fill=glow_color)
     
     # Main text in bright yellow/white
-    draw.text((x, y), text, font=font, fill=(255, 255, 100, 255))
+    draw.text((x, y), text, font=font, fill=(255, 231, 122, 255))
     
     return np.array(img)
 
@@ -1110,8 +1129,22 @@ def blend_rgba_overlay(frame: np.ndarray, overlay: np.ndarray) -> np.ndarray:
     Returns:
         Blended RGB frame
     """
-    if overlay.shape[2] != 4:
+    if overlay.ndim != 3 or overlay.shape[2] != 4:
         return frame
+
+    frame_h, frame_w = frame.shape[:2]
+    overlay_h, overlay_w = overlay.shape[:2]
+
+    if overlay_h != frame_h or overlay_w != frame_w:
+        canvas = np.zeros((frame_h, frame_w, 4), dtype=overlay.dtype)
+        copy_h = min(frame_h, overlay_h)
+        copy_w = min(frame_w, overlay_w)
+        offset_y = max(0, (frame_h - copy_h) // 2)
+        offset_x = max(0, (frame_w - copy_w) // 2)
+        src_y = max(0, (overlay_h - copy_h) // 2)
+        src_x = max(0, (overlay_w - copy_w) // 2)
+        canvas[offset_y:offset_y + copy_h, offset_x:offset_x + copy_w] = overlay[src_y:src_y + copy_h, src_x:src_x + copy_w]
+        overlay = canvas
     
     # Extract alpha channel
     alpha = overlay[:, :, 3:4].astype(float) / 255.0
@@ -1583,7 +1616,7 @@ def assemble_advanced_video(
     # Determine zoom drift direction for variety
     zoom_in_direction = random.choice([True, False])
     clip_duration = duration
-    hook_overlay = create_hook_text_overlay(archetype_name, (target_width, target_height))
+    hook_overlay = create_hook_text_overlay(story_output, archetype_name, (target_width, target_height))
     interrupt_times = []
     if VIRAL_CONFIG.get("pattern_interrupt_enabled"):
         for base_time in VIRAL_CONFIG["pattern_interrupt_base_times"]:
@@ -1625,8 +1658,9 @@ def assemble_advanced_video(
         # Apply continuous zoom drift (Ken Burns effect)
         frame = apply_zoom_drift(frame, t, clip_duration, zoom_in=zoom_in_direction)
         
-        # Apply cinematic color grading
+        # Apply cinematic color grading and final mobile-viewing polish.
         result = apply_cinematic_grade(frame)
+        result = apply_final_polish(result)
         
         # Add film grain for texture
         grain = create_film_grain((frame.shape[1], frame.shape[0]), intensity=10)
@@ -1704,7 +1738,7 @@ def assemble_advanced_video(
         audio_codec='aac',
         audio_bitrate='320k',
         bitrate='30000k',
-        logger='bar',
+        logger=None,
     )
     
     # Re-encode for compatibility with ULTRA QUALITY
