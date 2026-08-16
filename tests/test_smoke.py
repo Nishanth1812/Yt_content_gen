@@ -1,0 +1,92 @@
+"""Smoke tests for the pipeline helper modules.
+
+Run from the project root:
+    .venv/Scripts/python.exe -m unittest discover -s tests -v
+"""
+
+import unittest
+import sys
+import os
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from core.constraints import ContentConstraints
+from pipeline.title_ctr import select_best_title, score_title
+from pipeline.hooks_config import get_hook_config
+from pipeline.pacing_config import get_pacing_preset
+from pipeline.viral_strategy import grade_score
+
+
+class TestTitleCtr(unittest.TestCase):
+    def test_select_best_title_returns_tuple(self):
+        titles = [
+            "Part 1 of the story",
+            "I lied about my terminal illness",
+        ]
+        result = select_best_title(titles, "mystery")
+        self.assertIsInstance(result, tuple)
+        best_title, score_data = result
+        self.assertIn(best_title, titles)
+        self.assertIn("score", score_data)
+        self.assertGreaterEqual(score_data["score"], 0.0)
+
+    def test_score_title_returns_float(self):
+        score = score_title("I lied about my terminal illness", "mystery")
+        self.assertGreaterEqual(score["score"], 0.0)
+        self.assertLessEqual(score["score"], 100.0)
+
+    def test_select_best_title_empty(self):
+        best_title, score_data = select_best_title([], "mystery")
+        self.assertEqual(best_title, "Watch this twice")
+
+
+class TestHooksConfig(unittest.TestCase):
+    def test_get_hook_config_known_archetype(self):
+        cfg = get_hook_config("Shocking Reveal")
+        self.assertIn("hook_duration", cfg)
+        self.assertEqual(cfg["hook_duration"], 0.3)
+
+    def test_get_hook_config_unknown_archetype(self):
+        cfg = get_hook_config("Nonexistent Archetype")
+        self.assertIn("hook_duration", cfg)
+        self.assertEqual(cfg["hook_duration"], 0.5)
+
+
+class TestPacingConfig(unittest.TestCase):
+    def test_get_pacing_preset_known_category(self):
+        cfg = get_pacing_preset("mystery")
+        self.assertIn("pattern_interrupt_base_times", cfg)
+
+    def test_get_pacing_preset_unknown_category(self):
+        cfg = get_pacing_preset("does-not-exist")
+        self.assertIn("pattern_interrupt_base_times", cfg)
+
+
+class TestViralScoring(unittest.TestCase):
+    def test_grade_thresholds(self):
+        self.assertEqual(grade_score(89.0), "A")
+        self.assertEqual(grade_score(80.0), "B")
+        self.assertEqual(grade_score(70.0), "C")
+        self.assertEqual(grade_score(55.0), "F")
+
+    def test_retention_duration_cap(self):
+        # 100-word story at 10s is >4.5 wps -> should flag rushed pacing.
+        risks = []
+        strengths = []
+        constraints = ContentConstraints()
+        from pipeline.viral_strategy import _score_retention, split_sentences
+        text = "word " * 100
+        score = _score_retention(
+            text,
+            split_sentences(text),
+            constraints,
+            risks,
+            strengths,
+            duration=10.0,
+        )
+        self.assertLessEqual(score, 12)
+        self.assertTrue(any("rushed" in r for r in risks))
+
+
+if __name__ == "__main__":
+    unittest.main()

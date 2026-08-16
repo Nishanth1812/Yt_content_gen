@@ -23,7 +23,7 @@ STRONG_HOOK_WORDS = {
     "shock", "truth", "exposed", "secret", "trick"
 }
 
-CURIOUSITY_WORDS = {
+CURIOSITY_WORDS = {
     "what", "why", "how", "when", "who", "which",
     "discover", "reveal", "unlock", "decode"
 }
@@ -78,7 +78,7 @@ def score_title(title: str, category: str = "mystery") -> Dict[str, any]:
     number_bonus = 15 if has_number else 0
     
     # Factor 4: Curiosity gap words
-    curiosity_matches = [w for w in words if w in CURIOUSITY_WORDS]
+    curiosity_matches = [w for w in words if w in CURIOSITY_WORDS]
     curiosity_score = min(len(curiosity_matches) * 10, 20)
     
     # Factor 5: Emotional triggers
