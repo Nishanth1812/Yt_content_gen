@@ -15,6 +15,13 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+# Story generation cache: key = (archetype_name, min_words, max_words, provider)
+# value = (generated_stories, timestamp)
+_story_cache: dict[tuple[str, int, int, str], tuple[list, float]] = {}
+
+# Cache TTL in seconds (24 hours)
+_CACHE_TTL: int = 86400
+
 from core.constraints import ContentConstraints
 from core.archetypes import StoryArchetype
 from pipeline.story_generator import StoryOutput, StoryBlueprint
@@ -647,8 +654,22 @@ def batch_generate_stories(
     count: int = 3,
 ) -> list[StoryOutput]:
     """Generate N story candidates in a single API call."""
+    
+    # Check cache first
+    cache_key = (archetype.name, constraints.min_word_count, constraints.max_word_count, provider)
+    now = time.time()
+    
+    if cache_key in _story_cache:
+        cached_stories, cached_timestamp = _story_cache[cache_key]
+        if now - cached_timestamp < _CACHE_TTL:
+            print(f"      Cache hit: returning {len(cached_stories)} cached story variants")
+            return cached_stories
+        else:
+            # Cache expired, remove it
+            del _story_cache[cache_key]
+    
     config = AIConfig(provider=provider)
-
+    
     if trending_topics is None:
         try:
             from pipeline.trending_searcher import search_trending_topics
@@ -660,25 +681,39 @@ def batch_generate_stories(
                     print(f"        #{i} {t}")
         except Exception:
             trending_topics = []
-
+    
     user_prompt = _build_generation_prompt(archetype, constraints, trending_topics)
     combined = f"{VIRAL_SHORTS_SYSTEM_PROMPT}\n\n{user_prompt}"
-
+    
     if count <= 1:
         prompt = combined + "\n\nWrite ONLY the 6 stage-marked lines, nothing else."
     else:
         prompt = combined + BATCH_PROMPT_SUFFIX
-
+    
     raw_text = _call_llm(prompt, provider, config)
-
+    
     if not raw_text:
         print("      Falling back to template generation...")
         from pipeline.dynamic_story_generator import generate_dynamic_story
-        return [generate_dynamic_story(archetype, constraints)]
-
+        stories = [generate_dynamic_story(archetype, constraints)]
+        # Cache the template fallback
+        _story_cache[cache_key] = (stories, now)
+        return stories
+    
     variants = _split_batch_response(raw_text, count)
     stories = [_raw_to_story(v, archetype, constraints) for v in variants]
     print(f"      Batch: {len(stories)} story variants generated")
+    
+    # Cache the results
+    _story_cache[cache_key] = (stories, now)
+    
+    # Enforce cache size limit (keep last 20 entries)
+    if len(_story_cache) > 20:
+        # Remove oldest entries
+        sorted_keys = sorted(_story_cache.keys(), key=lambda k: _story_cache[k][1])
+        for key in sorted_keys[:5]:
+            del _story_cache[key]
+    
     return stories
 
 
