@@ -51,6 +51,7 @@ def index():
         'service': 'PlotFlicks Backend API',
         'endpoints': [
             '/api/shorts',
+            '/api/stats',
             '/api/schedule'
         ]
     })
@@ -61,6 +62,11 @@ def list_shorts():
     status_filter = request.args.get('status')
     shorts = queue_manager.get_all_shorts(status_filter)
     return jsonify(shorts)
+
+
+@app.route('/api/stats', methods=['GET'])
+def get_stats():
+    return jsonify(queue_manager.get_stats())
 
 
 @app.route('/api/shorts/<short_id>', methods=['GET'])

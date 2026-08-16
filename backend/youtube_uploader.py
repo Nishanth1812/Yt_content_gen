@@ -14,7 +14,7 @@ def upload_to_youtube(short: dict) -> bool:
     3. Replace this function with actual upload logic
     """
     
-    log_dir = Path("backend/upload_logs")
+    log_dir = Path(__file__).parent / "upload_logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     
     log_entry = {
