@@ -310,31 +310,30 @@ def main():
     print(f"      Title: \"{metadata.title}\"")
     print(f"      Tags: {len(metadata.tags)} tags generated")
     
-    # Step 6: Generate audio (premium TTS + mastering + music + SFX)
+# Step 6: Generate audio (premium TTS + mastering + music + SFX)
     print("\n[6/8] 🎙️ Generating premium audio...")
-    audio_path = Path(__file__).parent / "output" / "temp" / f"audio_{datetime.now().strftime('%Y%m%d_%H%M%S')}.wav"
-    audio_path.parent.mkdir(parents=True, exist_ok=True)
     
     try:
-        if config.use_chatterbox:
-            print("      Using Chatterbox TTS (CPU mode)...")
-            from pipeline.chatterbox_audio_generator import generate_enhanced_chatterbox_audio
-            audio_duration = generate_enhanced_chatterbox_audio(
-                story.voice_script, 
-                archetype.name, 
-                str(audio_path),
-                apply_processing=True,
-            )
-        else:
-            from pipeline.audio_generator import generate_enhanced_audio
-            audio_duration = generate_enhanced_audio(
-                story.voice_script,
-                archetype.name,
-                str(audio_path),
-                apply_processing=True,
-            )
-        
+        from pipeline.audio.processor import process_audio
+        tts_engine = "chatterbox" if config.use_chatterbox else "edge-tts"
+        print(f"      Using unified audio pipeline ({tts_engine})...")
+        audio_path_str, audio_duration, audio_stages = process_audio(
+            story.voice_script,
+            archetype.name,
+            story.duration_seconds,
+            config=config,
+            music_mood=getattr(story, "music_mood", getattr(archetype, "music_mood", "tense")),
+        )
+        if not audio_path_str:
+            raise RuntimeError("Audio generation produced no output file")
+
+        audio_path = Path(audio_path_str)
         print(f"      Audio: {audio_path.name} ({audio_duration:.1f}s)")
+        print(
+            "      Stages: " + ", ".join(
+                f"{k}={'on' if v else 'off'}" for k, v in audio_stages.items()
+            )
+        )
         
         # ═══════════════════════════════════════════════════════════════════════
         # CRITICAL FIX: Rescale subtitle timings to match actual audio duration
@@ -351,44 +350,6 @@ def main():
                 print(f"      Rescaled subtitles: {old_duration:.1f}s → {audio_duration:.1f}s (factor: {scale_factor:.2f})")
         
         story.duration_seconds = audio_duration
-
-        # Mood-matched background music for both shorts and long-form videos.
-        if getattr(config, "use_background_music", False):
-            try:
-                from pipeline.background_music_mixer import add_background_music
-
-                music_audio_path = audio_path.with_suffix(".music.wav")
-                mixed_path = add_background_music(
-                    str(audio_path),
-                    str(music_audio_path),
-                    archetype.name,
-                    music_volume=getattr(config, "background_music_volume", 0.18),
-                    fade_in=getattr(config, "music_fade_in", 0.5),
-                    fade_out=getattr(config, "music_fade_out", 1.2),
-                    music_mood=getattr(story, "music_mood", getattr(archetype, "music_mood", "tense")),
-                )
-                if mixed_path and mixed_path != str(audio_path):
-                    audio_path = Path(mixed_path)
-            except Exception as music_error:
-                print(f"      Warning: Background music skipped: {music_error}")
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # AUDIO SFX MIXING (impact at start, tension riser before reveal)
-        # ═══════════════════════════════════════════════════════════════════════
-        try:
-            from pipeline.audio_sfx_mixer import mix_audio_for_video
-            mixed_audio_path = audio_path.with_suffix('.mixed.wav')
-            result_path = mix_audio_for_video(
-                str(audio_path),
-                str(mixed_audio_path),
-                audio_duration,
-                archetype.name
-            )
-            if result_path != str(audio_path):
-                audio_path = Path(result_path)
-                print(f"      Final mix: {audio_path.name}")
-        except Exception as sfx_error:
-            print(f"      Warning: SFX mixing skipped: {sfx_error}")
         
     except Exception as e:
         print(f"      ❌ ERROR: Failed to generate audio: {e}")

@@ -1931,11 +1931,12 @@ def assemble_advanced_video(
         final = final.without_audio()
     
     print_progress("Encoding video", 6)
-    print("      Encode phase 1/2: MoviePy temp render starting...")
+    print("      Encode: MoviePy render starting (single pass, final quality)...")
     
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     
-    # Write to temp then re-encode with ULTRA QUALITY settings
+    # Write directly with the final ULTRA QUALITY settings — yuv420p, faststart,
+    # and near-lossless CRF baked into the first (and only) encode pass.
     temp_output = str(Path(output_path).with_suffix('.temp.mp4'))
     
     final.write_videofile(
@@ -1945,29 +1946,26 @@ def assemble_advanced_video(
         preset='slow',
         audio_codec='aac',
         audio_bitrate='320k',
-        bitrate='30000k',
+        ffmpeg_params=[
+            '-profile:v', 'high',      # High profile for better quality
+            '-level', '5.1',           # Higher level for HD+
+            '-pix_fmt', 'yuv420p',     # Required for browser playback
+            '-crf', '10',              # Near-lossless quality
+            '-maxrate', '36M',
+            '-bufsize', '48M',
+            '-movflags', '+faststart', # Enable progressive download
+        ],
         logger=TerminalEncodingLogger("MoviePy render").impl,
     )
-    print("      Encode phase 1/2 complete")
+    print("      Encode complete")
 
-    # Re-encode for compatibility with ULTRA QUALITY
-    print("      Encode phase 2/2: FFmpeg compatibility pass starting...")
-
+    # Stream-copy remux only (no re-encode) to guarantee faststart moov placement.
+    # This takes seconds instead of a full second encode.
+    print("      Remux pass: FFmpeg stream-copy (faststart)...")
     ffmpeg_cmd = [
         'ffmpeg', '-y',
         '-i', temp_output,
-        '-c:v', 'libx264',
-        '-profile:v', 'high',  # High profile for better quality
-        '-level', '5.1',  # Higher level for HD+
-        '-pix_fmt', 'yuv420p',
-        '-crf', '10',  # Near-lossless quality (was 15)
-        '-preset', 'slow',
-        '-b:v', '30M',
-        '-maxrate', '36M',
-        '-bufsize', '48M',
-        '-r', str(target_fps),
-        '-c:a', 'aac',
-        '-b:a', '320k',  # CD-quality audio
+        '-c', 'copy',
         '-movflags', '+faststart',
         output_path
     ]
@@ -1976,17 +1974,17 @@ def assemble_advanced_video(
         result_code = run_ffmpeg_with_progress(
             ffmpeg_cmd,
             duration=duration,
-            label="FFmpeg pass",
-            timeout=1800,
+            label="FFmpeg remux",
+            timeout=600,
         )
         if result_code == 0:
             os.remove(temp_output)
-            print("      Re-encoding complete")
+            print("      Remux complete")
         else:
-            print("      Warning: FFmpeg pass failed, keeping MoviePy temp output")
+            print("      Warning: Remux failed, keeping MoviePy output")
             os.replace(temp_output, output_path)
     except Exception as e:
-        print(f"      Warning: FFmpeg compatibility pass failed: {e}")
+        print(f"      Warning: FFmpeg remux failed: {e}")
         if os.path.exists(temp_output):
             os.replace(temp_output, output_path)
     

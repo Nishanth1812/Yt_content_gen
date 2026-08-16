@@ -142,9 +142,10 @@ def assemble_video(story_output: StoryOutput, visual_path: str, output_path: str
     
     print_progress(start_time, "Encoding video", total_steps, 6)
     print(f"      Writing to: {Path(output_path).name}", flush=True)
-    print("      Encode phase 1/2: MoviePy temp render starting...", flush=True)
+    print("      Encode: MoviePy render starting (single pass, final quality)...", flush=True)
     
-    # Write to temp file first
+    # Write directly with the final quality settings — yuv420p and faststart
+    # baked into the first (and only) encode pass.
     temp_output = str(Path(output_path).with_suffix('.temp.mp4'))
     
     final.write_videofile(
@@ -154,27 +155,25 @@ def assemble_video(story_output: StoryOutput, visual_path: str, output_path: str
         preset='slow',
         audio_codec='aac',
         audio_bitrate='320k',
-        bitrate='30000k',
+        ffmpeg_params=[
+            '-profile:v', 'baseline',  # Maximum compatibility
+            '-level', '5.1',
+            '-pix_fmt', 'yuv420p',     # Required for browser playback
+            '-crf', '10',
+            '-movflags', '+faststart', # Enable progressive download
+        ],
         logger=TerminalEncodingLogger("MoviePy render").impl,
     )
-    print("      Encode phase 1/2 complete", flush=True)
+    print("      Encode complete", flush=True)
     
-    # Re-encode with ffmpeg to ensure yuv420p and proper compatibility
-    print("      Encode phase 2/2: FFmpeg compatibility pass starting...", flush=True)
+    # Stream-copy remux only (no re-encode) to guarantee faststart moov placement.
+    print("      Remux pass: FFmpeg stream-copy (faststart)...", flush=True)
     
     ffmpeg_cmd = [
         'ffmpeg', '-y',
         '-i', temp_output,
-        '-c:v', 'libx264',
-        '-profile:v', 'baseline',  # Maximum compatibility
-        '-level', '5.1',
-        '-pix_fmt', 'yuv420p',     # Required for browser playback
-        '-crf', '10',
-        '-preset', 'slow',
-        '-r', str(target_fps),
-        '-c:a', 'aac',
-        '-b:a', '320k',
-        '-movflags', '+faststart', # Enable progressive download
+        '-c', 'copy',
+        '-movflags', '+faststart',
         output_path
     ]
     
@@ -182,19 +181,17 @@ def assemble_video(story_output: StoryOutput, visual_path: str, output_path: str
         result_code = run_ffmpeg_with_progress(
             ffmpeg_cmd,
             duration=duration,
-            label="FFmpeg pass",
-            timeout=1800,
+            label="FFmpeg remux",
+            timeout=600,
         )
         if result_code == 0:
-            # Remove temp file
             try:
                 os.remove(temp_output)
             except:
                 pass
-            print("      Re-encoding complete", flush=True)
+            print("      Remux complete", flush=True)
         else:
-            print(f"      Warning: Re-encoding failed, using original")
-            # Use original temp file
+            print(f"      Warning: Remux failed, using original")
             if os.path.exists(temp_output):
                 os.rename(temp_output, output_path)
     except Exception as e:

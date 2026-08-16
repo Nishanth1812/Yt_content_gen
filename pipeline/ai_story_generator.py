@@ -9,18 +9,70 @@ import os
 import re
 import random
 import time
+import json
+import hashlib
 from dataclasses import dataclass
 from typing import List, Tuple, Optional
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-# Story generation cache: key = (archetype_name, min_words, max_words, provider)
-# value = (generated_stories, timestamp)
-_story_cache: dict[tuple[str, int, int, str], tuple[list, float]] = {}
+# Story generation cache: key = (archetype_name, min_words, max_words, provider, trending_hash)
+# value = (raw_llm_text, timestamp)
+_story_cache: dict[tuple[str, int, int, str, str], tuple[str, float]] = {}
 
 # Cache TTL in seconds (24 hours)
 _CACHE_TTL: int = 86400
+
+# Disk cache file for cross-run persistence
+_CACHE_DIR: Path = Path(__file__).parent.parent / "output" / "cache"
+_CACHE_FILE: Path = _CACHE_DIR / "story_cache.json"
+
+
+def _load_story_cache() -> None:
+    """Load the persisted story cache from disk on startup."""
+    global _story_cache
+    try:
+        if _CACHE_FILE.exists():
+            with open(_CACHE_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            _story_cache = {
+                (entry["archetype"], entry["min_words"], entry["max_words"],
+                 entry["provider"], entry["trending_hash"]): (entry["raw"], entry["ts"])
+                for entry in raw
+            }
+    except Exception:
+        _story_cache = {}
+
+
+def _save_story_cache() -> None:
+    """Persist the story cache to disk."""
+    try:
+        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        payload = [
+            {
+                "archetype": key[0], "min_words": key[1], "max_words": key[2],
+                "provider": key[3], "trending_hash": key[4],
+                "raw": value[0], "ts": value[1],
+            }
+            for key, value in _story_cache.items()
+        ]
+        with open(_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+    except Exception:
+        pass
+
+
+def _trending_hash(trending_topics: Optional[list[str]]) -> str:
+    """Hash trending topics so cache varies with trending context."""
+    if not trending_topics:
+        return "none"
+    joined = "|".join(sorted(trending_topics))
+    return hashlib.sha1(joined.encode("utf-8")).hexdigest()[:12]
+
+
+load_dotenv(dotenv_path=Path(__file__).parent.parent / '.env')
+_load_story_cache()
 
 from core.constraints import ContentConstraints
 from core.archetypes import StoryArchetype
@@ -656,14 +708,21 @@ def batch_generate_stories(
     """Generate N story candidates in a single API call."""
     
     # Check cache first
-    cache_key = (archetype.name, constraints.min_word_count, constraints.max_word_count, provider)
+    cache_key = (archetype.name, constraints.min_word_count, constraints.max_word_count,
+                 provider, _trending_hash(trending_topics))
     now = time.time()
     
     if cache_key in _story_cache:
-        cached_stories, cached_timestamp = _story_cache[cache_key]
+        cached_raw, cached_timestamp = _story_cache[cache_key]
         if now - cached_timestamp < _CACHE_TTL:
-            print(f"      Cache hit: returning {len(cached_stories)} cached story variants")
-            return cached_stories
+            if cached_raw == "__template_fallback__":
+                from pipeline.dynamic_story_generator import generate_dynamic_story
+                print(f"      Cache hit: template fallback (no LLM raw text)")
+                return [generate_dynamic_story(archetype, constraints)]
+            print(f"      Cache hit: reusing cached story variants")
+            variants = _split_batch_response(cached_raw, count)
+            stories = [_raw_to_story(v, archetype, constraints) for v in variants]
+            return stories
         else:
             # Cache expired, remove it
             del _story_cache[cache_key]
@@ -696,16 +755,18 @@ def batch_generate_stories(
         print("      Falling back to template generation...")
         from pipeline.dynamic_story_generator import generate_dynamic_story
         stories = [generate_dynamic_story(archetype, constraints)]
-        # Cache the template fallback
-        _story_cache[cache_key] = (stories, now)
+        # Cache the template fallback raw marker
+        _story_cache[cache_key] = ("__template_fallback__", now)
+        _save_story_cache()
         return stories
     
     variants = _split_batch_response(raw_text, count)
     stories = [_raw_to_story(v, archetype, constraints) for v in variants]
     print(f"      Batch: {len(stories)} story variants generated")
     
-    # Cache the results
-    _story_cache[cache_key] = (stories, now)
+    # Cache the raw text and persist
+    _story_cache[cache_key] = (raw_text, now)
+    _save_story_cache()
     
     # Enforce cache size limit (keep last 20 entries)
     if len(_story_cache) > 20:
@@ -713,6 +774,7 @@ def batch_generate_stories(
         sorted_keys = sorted(_story_cache.keys(), key=lambda k: _story_cache[k][1])
         for key in sorted_keys[:5]:
             del _story_cache[key]
+        _save_story_cache()
     
     return stories
 
