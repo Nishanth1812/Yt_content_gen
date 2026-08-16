@@ -9,6 +9,8 @@ import random
 import os
 import argparse
 import json
+import threading
+from concurrent.futures import Future
 from datetime import datetime
 from pathlib import Path
 
@@ -290,6 +292,22 @@ def main():
         if blueprint.emotional_hook_type:
             print(f"        🧠 Emotional hook: {blueprint.emotional_hook_type}")
     
+# Kick off visual asset download in the background while metadata and
+    # audio render — both steps are independent of the (network-bound) fetch.
+    visual_future: Future = None
+    if config.use_multi_asset_editing:
+        from concurrent.futures import ThreadPoolExecutor
+        visual_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="visual-fetch")
+        visual_future = visual_pool.submit(
+            get_visual_clips,
+            archetype.name,
+            story.voice_script,
+            story.duration_seconds,
+            config.use_multi_asset_editing,
+            story,
+        )
+        print("      Visual asset download started in background...")
+
     # Step 5: Generate metadata (with AI enhancement)
     print("\n[5/8] 🏷️ Generating viral metadata...")
     from pipeline.metadata_generator import get_metadata
@@ -360,14 +378,18 @@ def main():
     # Step 7: Assemble video (with advanced multi-asset editing)
     print("\n[7/8] 🎬 Assembling cinematic video...")
     try:
-        # Get visual assets
-        visual_result, is_multi_asset = get_visual_clips(
-            archetype.name, 
-            story.voice_script,
-            story.duration_seconds,
-            use_multi_asset=config.use_multi_asset_editing,
-            story=story,
-        )
+        # Get visual assets (join the background fetch if it was started)
+        if visual_future is not None:
+            visual_result, is_multi_asset = visual_future.result()
+            visual_pool.shutdown(wait=True)
+        else:
+            visual_result, is_multi_asset = get_visual_clips(
+                archetype.name, 
+                story.voice_script,
+                story.duration_seconds,
+                use_multi_asset=config.use_multi_asset_editing,
+                story=story,
+            )
         
         # Create output paths
         safe_title = "".join(c for c in metadata.title if c.isalnum() or c in (' ', '-', '_')).strip()

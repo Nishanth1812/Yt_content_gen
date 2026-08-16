@@ -375,6 +375,7 @@ class AssetManager:
             Number of new videos downloaded
         """
         import requests
+        from concurrent.futures import ThreadPoolExecutor, as_completed
         
         headers = {"Authorization": api_key}
         self.assets_dir.mkdir(parents=True, exist_ok=True)
@@ -387,9 +388,10 @@ class AssetManager:
             if len(parts) == 2 and parts[-1].isdigit():
                 existing_ids.add(int(parts[-1]))
         
-        downloaded = 0
+        # Phase 1: API search (sequential, cheap) — collect download candidates
+        candidates: list[tuple[str, Path]] = []  # (link, filepath)
         for query in queries:
-            if downloaded >= max_total:
+            if len(candidates) >= max_total:
                 break
             
             try:
@@ -399,7 +401,7 @@ class AssetManager:
                 data = response.json()
                 
                 for video in data.get('videos', []):
-                    if downloaded >= max_total:
+                    if len(candidates) >= max_total:
                         break
                     if video['id'] in existing_ids:
                         continue
@@ -427,16 +429,37 @@ class AssetManager:
                     filepath = self.assets_dir / filename
                     
                     if not filepath.exists():
-                        with requests.get(link, stream=True, timeout=30) as r:
-                            r.raise_for_status()
-                            with open(filepath, 'wb') as f:
-                                for chunk in r.iter_content(chunk_size=8192):
-                                    f.write(chunk)
-                        downloaded += 1
-                        existing_ids.add(video['id'])
+                        candidates.append((link, filepath))
             
             except Exception as e:
-                print(f"      Warning: Pexels download failed for '{query}': {e}")
+                print(f"      Warning: Pexels search failed for '{query}': {e}")
+        
+        # Phase 2: Concurrent file downloads (network-bound, parallelized)
+        downloaded = 0
+        
+        def _download_one(item: tuple[str, Path]) -> bool:
+            link, filepath = item
+            try:
+                with requests.get(link, stream=True, timeout=30) as r:
+                    r.raise_for_status()
+                    with open(filepath, 'wb') as f:
+                        for chunk in r.iter_content(chunk_size=8192):
+                            f.write(chunk)
+                return True
+            except Exception as e:
+                print(f"      Warning: Pexels download failed for '{filepath.name}': {e}")
+                if filepath.exists():
+                    try:
+                        filepath.unlink()
+                    except Exception:
+                        pass
+                return False
+        
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="pexels-dl") as pool:
+            futures = {pool.submit(_download_one, c): c for c in candidates}
+            for future in as_completed(futures):
+                if future.result():
+                    downloaded += 1
         
         if downloaded > 0:
             self.scan_and_index()
