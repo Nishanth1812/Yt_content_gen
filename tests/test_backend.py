@@ -80,6 +80,18 @@ class TestScheduler(unittest.TestCase):
         # Mock uploader writes a log and returns True -> status 'uploaded'
         self.assertEqual(self.qm.get_short(sid)["status"], "uploaded")
 
+    def tearDown(self):
+        # The mock uploader writes runtime logs to backend/upload_logs;
+        # clean them so test runs are hermetic.
+        import shutil
+        from backend import youtube_uploader
+        log_dir = os.path.join(
+            os.path.dirname(os.path.dirname(youtube_uploader.__file__)),
+            "backend", "upload_logs",
+        )
+        if os.path.isdir(log_dir):
+            shutil.rmtree(log_dir, ignore_errors=True)
+
     def test_pause_resume(self):
         self.scheduler.pause_uploads()
         self.assertTrue(self.scheduler.is_paused())
