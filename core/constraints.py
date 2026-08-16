@@ -12,7 +12,7 @@ class ContentConstraints:
     language_style: str = "hook_first"
     mystery_limit: int = 2
     ending_rule: str = "strong_reframe_or_twist"
-    minimum_viral_score: float = 68.0
+    minimum_viral_score: float = 72.0
     preferred_max_duration: float = 28.0
 
     # Six-stage formula constraints

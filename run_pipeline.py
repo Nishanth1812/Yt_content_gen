@@ -109,8 +109,6 @@ def get_visual_clips(archetype_name: str, script: str, duration: float,
 def extract_thumbnail(
     video_path: str,
     output_path: str,
-    timestamp_ratio: float = 0.0,
-    hook_line: str = "",
 ) -> str:
     """Extract the first video frame as the thumbnail.
 
@@ -121,8 +119,6 @@ def extract_thumbnail(
     Args:
         video_path: Path to the rendered video.
         output_path: Where to save the JPEG thumbnail.
-        timestamp_ratio: Ignored (always 0.0).
-        hook_line: Ignored (text is already in the video frame).
 
     Returns:
         Path to the saved thumbnail, or None on failure.
@@ -426,11 +422,27 @@ def main():
         thumb_result = extract_thumbnail(
             str(output_path),
             str(thumbnail_path),
-            timestamp_ratio=0.0,
-            hook_line=getattr(story, "hook_line", ""),
         )
         if thumb_result:
             print(f"      Thumbnail: {thumbnail_path.name}")
+        
+        # Generate A/B thumbnail variants for testing (red vs orange accent)
+        if thumb_result:
+            try:
+                from pipeline.advanced_visual_assembler import generate_thumbnail_variants
+                variants = generate_thumbnail_variants(story, archetype.name, (1080, 1920))
+                from PIL import Image
+                for variant_name, overlay in variants.items():
+                    if overlay is None:
+                        continue
+                    variant_path = short_dir / f"{safe_title}_thumbnail_{variant_name}.jpg"
+                    base_img = Image.open(thumbnail_path).convert("RGBA")
+                    overlay_img = Image.fromarray(overlay).resize(base_img.size)
+                    combined = Image.alpha_composite(base_img, overlay_img)
+                    combined.convert("RGB").save(variant_path, "JPEG", quality=95)
+                    print(f"      Thumbnail variant {variant_name}: {variant_path.name}")
+            except Exception as ab_error:
+                print(f"      Warning: Thumbnail A/B variants skipped: {ab_error}")
         
         # Save metadata text file
         metadata_path = short_dir / "metadata.txt"

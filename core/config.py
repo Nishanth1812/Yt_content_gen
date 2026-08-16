@@ -216,7 +216,7 @@ class PipelineConfig:
     use_ai_stories: bool = True  # Use AI for story generation
     ai_fallback_to_templates: bool = True  # Fall back to templates if AI fails
     story_candidate_count: int = 3  # Generate, score, and keep the strongest concept
-    minimum_viral_score: float = 68.0
+    minimum_viral_score: float = 72.0
     save_viral_audit: bool = True
     
     # Advanced editing settings

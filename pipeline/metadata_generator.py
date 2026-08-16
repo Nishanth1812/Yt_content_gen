@@ -248,9 +248,16 @@ def generate_metadata(story_output: StoryOutput, archetype_name: str) -> Metadat
     """
     category = getattr(story_output, "content_category", "mystery")
 
-    # 1. Generate contextual title from script/hook/category
+    # 1. Generate contextual title from script/hook/category, then pick the
+    #    highest-CTR candidate using the title CTR scoring module.
     title_candidates = _build_title_candidates(story_output, archetype_name)
-    title = title_candidates[0] if title_candidates else "Watch this twice"
+    try:
+        from pipeline.title_ctr import select_best_title
+        title, title_score = select_best_title(title_candidates, category)
+        if title_score.get("score", 0) < 20 and title_candidates:
+            title = title_candidates[0]
+    except Exception:
+        title = title_candidates[0] if title_candidates else "Watch this twice"
     
     # 2. Build tags - relevant beats broad spam.
     archetype_tags = TAGS_BY_ARCHETYPE.get(archetype_name, [category, "storytime"])

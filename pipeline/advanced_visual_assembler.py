@@ -443,7 +443,7 @@ def apply_glitch_effect(frame: np.ndarray, intensity: float = 0.3) -> np.ndarray
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def apply_hook_zoom(frame: np.ndarray, t: float, clip_duration: float, 
-                    is_first_clip: bool = False) -> np.ndarray:
+                    is_first_clip: bool = False, hook_config: Optional[dict] = None) -> np.ndarray:
     """
     AGGRESSIVE hook effect for first 0.8 seconds - THIS IS CRITICAL FOR RETENTION.
     Combines: 120% punch-in zoom + brightness flash + shake + RGB glitch.
@@ -457,23 +457,24 @@ def apply_hook_zoom(frame: np.ndarray, t: float, clip_duration: float,
     Returns:
         Processed frame with all hook effects applied
     """
+    cfg = hook_config if hook_config is not None else VIRAL_CONFIG
     result = frame.copy()
-    hook_duration = VIRAL_CONFIG['hook_duration']  # Now 0.8s
+    hook_duration = cfg['hook_duration']
     
     # ═══════════════════════════════════════════════════════════════════════════
     # FIRST-FRAME BRIGHTNESS FLASH (scroll-stopper)
     # ═══════════════════════════════════════════════════════════════════════════
-    if t < VIRAL_CONFIG['hook_flash_duration'] and is_first_clip:
-        flash_progress = t / VIRAL_CONFIG['hook_flash_duration']
-        brightness = VIRAL_CONFIG['hook_brightness_flash'] * (1 - flash_progress) + flash_progress
+    if t < cfg['hook_flash_duration'] and is_first_clip:
+        flash_progress = t / cfg['hook_flash_duration']
+        brightness = cfg['hook_brightness_flash'] * (1 - flash_progress) + flash_progress
         result = np.clip(result * brightness, 0, 255).astype(np.uint8)
     
     # ═══════════════════════════════════════════════════════════════════════════
     # RGB GLITCH BURST (attention-grabbing)
     # ═══════════════════════════════════════════════════════════════════════════
-    if is_first_clip and VIRAL_CONFIG['hook_rgb_glitch_enabled']:
-        glitch_start = VIRAL_CONFIG['hook_rgb_glitch_time']
-        glitch_end = glitch_start + VIRAL_CONFIG['hook_rgb_glitch_duration']
+    if is_first_clip and cfg['hook_rgb_glitch_enabled']:
+        glitch_start = cfg['hook_rgb_glitch_time']
+        glitch_end = glitch_start + cfg['hook_rgb_glitch_duration']
         if glitch_start <= t < glitch_end:
             # Intense RGB glitch for the burst
             result = apply_aggressive_rgb_glitch(result)
@@ -481,9 +482,9 @@ def apply_hook_zoom(frame: np.ndarray, t: float, clip_duration: float,
     # ═══════════════════════════════════════════════════════════════════════════
     # SHAKE EFFECT (adds energy and motion)
     # ═══════════════════════════════════════════════════════════════════════════
-    if is_first_clip and VIRAL_CONFIG['hook_shake_enabled'] and t < VIRAL_CONFIG['hook_shake_duration']:
-        shake_progress = t / VIRAL_CONFIG['hook_shake_duration']
-        intensity = VIRAL_CONFIG['hook_shake_intensity'] * (1 - shake_progress)  # Decay shake
+    if is_first_clip and cfg['hook_shake_enabled'] and t < cfg['hook_shake_duration']:
+        shake_progress = t / cfg['hook_shake_duration']
+        intensity = cfg['hook_shake_intensity'] * (1 - shake_progress)  # Decay shake
         result = apply_shake_effect(result, t, intensity)
     
     # ═══════════════════════════════════════════════════════════════════════════
@@ -494,8 +495,8 @@ def apply_hook_zoom(frame: np.ndarray, t: float, clip_duration: float,
         # Ease-out cubic for smooth but fast deceleration
         eased_progress = 1 - (1 - progress) ** 3
         
-        zoom_start = VIRAL_CONFIG['hook_zoom_start']  # 1.20
-        zoom_end = VIRAL_CONFIG['hook_zoom_end']      # 1.02
+        zoom_start = cfg['hook_zoom_start']
+        zoom_end = cfg['hook_zoom_end']
         zoom_factor = zoom_start + (zoom_end - zoom_start) * eased_progress
         
         result = apply_zoom_to_frame(result, zoom_factor)
@@ -729,7 +730,8 @@ def apply_zoom_to_frame(frame: np.ndarray, zoom_factor: float) -> np.ndarray:
     return result
 
 
-def calculate_viral_pacing(total_duration: float, num_clips: int) -> List[float]:
+def calculate_viral_pacing(total_duration: float, num_clips: int,
+                           pacing_preset: Optional[dict] = None) -> List[float]:
     """
     Calculate clip durations with viral pacing - faster cuts in first half,
     slightly longer for emotional climax in second half.
@@ -737,6 +739,8 @@ def calculate_viral_pacing(total_duration: float, num_clips: int) -> List[float]
     Args:
         total_duration: Total video duration
         num_clips: Number of clips to distribute
+        pacing_preset: Category-specific pacing preset (from pacing_config);
+            falls back to VIRAL_CONFIG defaults when None
     
     Returns:
         List of durations for each clip
@@ -744,10 +748,11 @@ def calculate_viral_pacing(total_duration: float, num_clips: int) -> List[float]
     if num_clips <= 1:
         return [total_duration]
     
-    first_half_pace = VIRAL_CONFIG['first_half_pace']
-    second_half_pace = VIRAL_CONFIG['second_half_pace']
-    min_dur = VIRAL_CONFIG['min_clip_duration']
-    max_dur = VIRAL_CONFIG['max_clip_duration']
+    cfg = pacing_preset if pacing_preset is not None else VIRAL_CONFIG
+    first_half_pace = cfg['first_half_pace']
+    second_half_pace = cfg['second_half_pace']
+    min_dur = cfg['min_clip_duration']
+    max_dur = cfg['max_clip_duration']
     
     durations = []
     midpoint = num_clips // 2
@@ -1740,9 +1745,13 @@ def assemble_advanced_video(
     target_width, target_height = 1080, 1920
     target_fps = PipelineConfig.get_video_preset().fps
     
-    # Calculate viral pacing - faster cuts in first half
-    segment_durations = calculate_viral_pacing(duration, len(clips))
-    print(f"      Viral pacing: {[f'{d:.1f}s' for d in segment_durations]}")
+    # Calculate viral pacing - faster cuts in first half.
+    # Category-aware preset overrides the generic VIRAL_CONFIG pacing.
+    from pipeline.pacing_config import get_pacing_preset
+    category = getattr(story_output, "content_category", "mystery")
+    pacing_preset = get_pacing_preset(category)
+    segment_durations = calculate_viral_pacing(duration, len(clips), pacing_preset)
+    print(f"      Viral pacing ({category}): {[f'{d:.1f}s' for d in segment_durations]}")
     
     processed_clips = []
     transition_points = []
@@ -1825,8 +1834,10 @@ def assemble_advanced_video(
     clip_duration = duration
     hook_overlay = create_hook_text_overlay(story_output, archetype_name, (target_width, target_height))
     interrupt_times = []
+    interrupt_base_times = pacing_preset.get("pattern_interrupt_base_times",
+                                              VIRAL_CONFIG["pattern_interrupt_base_times"])
     if VIRAL_CONFIG.get("pattern_interrupt_enabled"):
-        for base_time in VIRAL_CONFIG["pattern_interrupt_base_times"]:
+        for base_time in interrupt_base_times:
             if VIRAL_CONFIG.get("pattern_interrupt_randomize", False):
                 randomized = max(0.6, base_time + random.uniform(-VIRAL_CONFIG.get("pattern_interrupt_randomize_range", 0.5), VIRAL_CONFIG.get("pattern_interrupt_randomize_range", 0.5)))
                 interrupt_times.append(randomized)
@@ -1835,6 +1846,9 @@ def assemble_advanced_video(
     
     # How long the thumbnail card stays on screen (no hook effects)
     THUMBNAIL_DURATION = VIRAL_CONFIG.get("hook_text_duration", 2.5)
+
+    # Archetype-specific hook configuration (punch-in, flash, shake timing)
+    hook_config = get_hook_config(archetype_name)
 
     # Apply time-aware cinematic effects with FULL RETENTION OPTIMIZATION
     def add_viral_effects(get_frame, t):
@@ -1880,7 +1894,7 @@ def assemble_advanced_video(
         # ═══════════════════════════════════════════════════════════════════════
         # POST-CARD — hook zoom + full retention effects
         # ═══════════════════════════════════════════════════════════════════════
-        frame = apply_hook_zoom(frame, t, clip_duration, is_first_clip=True)
+        frame = apply_hook_zoom(frame, t, clip_duration, is_first_clip=True, hook_config=hook_config)
         frame = apply_pattern_interrupt(frame, t, clip_duration, interrupt_times_cache=interrupt_times)
         frame = apply_reveal_flash(frame, t, clip_duration)
         frame = apply_zoom_drift(frame, t, clip_duration, zoom_in=zoom_in_direction)

@@ -212,6 +212,7 @@ def _score_retention(
     constraints: ContentConstraints,
     risks: List[str],
     strengths: List[str],
+    duration: float = 0.0,
 ) -> float:
     """Score sentence pacing, escalation language, and beat structure.  (max 12)"""
     score = 0.0
@@ -228,6 +229,19 @@ def _score_retention(
         score += 2
     else:
         risks.append("Script is too long for the Shorts strategy.")
+
+    # Duration-aware pacing: spoken Shorts run ~2.2-3.2 words/sec. If the
+    # script length and video duration disagree, the edit will drag or feel
+    # rushed — penalize the mismatch so score reflects expected retention.
+    if duration > 0:
+        wps = word_count / duration
+        if 2.0 <= wps <= 3.5:
+            score += 1
+            strengths.append("Word count matches video duration (good pacing).")
+        elif wps > 4.5:
+            risks.append("Too many words for the duration — audio may be rushed.")
+        elif wps < 1.2:
+            risks.append("Too few words for the duration — likely dead air.")
 
     if 6 <= sentence_count <= 10:
         score += 3
@@ -285,8 +299,8 @@ def _score_specificity(
         score += 2
         strengths.append("Includes a number or quoted detail.")
 
-    if _contains_any(text, EMOTIONAL_TERMS):
-        score += 1
+    # NOTE: emotional terms are scored under emotional_engagement; counting
+    # them again here would double-count and dilute the specificity signal.
 
     return min(score, 8.0)
 
@@ -469,7 +483,8 @@ def score_story(story: StoryOutput, constraints: ContentConstraints) -> ViralAud
     subscores = {
         "declare": _score_declare(hook, sentences[0] if sentences else hook, constraints, risks, strengths),
         "blueprint_structure": _score_blueprint_structure(blueprint, risks, strengths),
-        "retention": _score_retention(text, sentences, constraints, risks, strengths),
+        "retention": _score_retention(text, sentences, constraints, risks, strengths,
+                                     float(getattr(story, "duration_seconds", 0.0) or 0.0)),
         "specificity": _score_specificity(text, blueprint, risks, strengths),
         "emotional_engagement": _score_emotional_engagement(text, blueprint, risks, strengths),
         "comment_bait": _score_comment_bait(text, blueprint, sentences, risks, strengths),
