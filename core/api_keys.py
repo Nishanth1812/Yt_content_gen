@@ -10,11 +10,21 @@ from typing import Optional
 
 
 class KeyRing:
-    """Round-robin key pool with thread safety."""
+    """Round-robin key pool with thread safety.
+
+    Reads the primary env var and, if present, an ``{env_var}_2`` backup
+    env var (e.g. ``GEMINI_API_KEY`` + ``GEMINI_API_KEY_2``), merging both
+    into the rotation pool. Comma-separated values within each var are also
+    supported.
+    """
 
     def __init__(self, env_var: str, default: str = ""):
-        raw = os.getenv(env_var, default)
-        keys = [k.strip() for k in raw.split(",") if k.strip()]
+        keys = []
+        for var in (env_var, env_var + "_2"):
+            raw = os.getenv(var, default if var == env_var else "")
+            keys.extend(k.strip() for k in raw.split(",") if k.strip())
+        # Filter out empty strings and the placeholder default.
+        keys = [k for k in keys if k and k != default]
         # Shuffle so different processes don't all start on key 0
         random.shuffle(keys)
         self._keys = keys

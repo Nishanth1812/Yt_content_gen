@@ -538,25 +538,7 @@ Only output the title."""
 # Production marker cleanup
 # ---------------------------------------------------------------------------
 
-
-def strip_production_markers(text: str) -> str:
-    if not text:
-        return text
-    result = text.strip()
-    result = re.sub(r'^[#*_]+', '', result)
-    result = re.sub(r'[#*_]+$', '', result)
-    result = result.strip('"').strip()
-    result = re.sub(r'\[(?:SFX|SOUND|AUDIO|MUSIC|SCORE|AMBIENCE):\s*[^\]]*\]\s*', '', result, flags=re.IGNORECASE)
-    result = re.sub(r'\[(?:SCENE|SETTING|INT|EXT|LOCATION|CUT TO|FADE):\s*[^\]]*\]\s*', '', result, flags=re.IGNORECASE)
-    result = re.sub(r'\[(?:INT|EXT)\.[^\]]*\]\s*', '', result, flags=re.IGNORECASE)
-    result = re.sub(r'\[(?:laugh|chuckle|cough|sigh|gasp|whisper|yawn|cry|sob|scream|shout|pause|beat|silence|breathing|footsteps|door|creak|knock|thud|crash|static|wind|rain)\]\s*', '', result, flags=re.IGNORECASE)
-    result = re.sub(r'\[[^\]]{1,50}\]\s*', '', result, flags=re.IGNORECASE)
-    result = re.sub(r'\((?:whispering|whispered|whisper|screaming|shouting|quietly|softly|urgently|trembling|crying|sobbing|laughing|pause|beat|silence|long pause|dramatic pause|under breath|to self|V\.O\.|voiceover)\)', '', result, flags=re.IGNORECASE)
-    result = re.sub(r'\*[^*]{1,40}\*\s*', '', result)
-    result = re.sub(r'\s{2,}', ' ', result)
-    result = re.sub(r'^[\s,;:]+', '', result)
-    result = re.sub(r'\.\s+([a-z])', lambda m: '. ' + m.group(1).upper(), result)
-    return result.strip()
+from pipeline.text_cleanup import strip_production_markers
 
 
 def _parse_story_to_beats(story_text: str, target_duration: float) -> List[Tuple[str, float, float]]:

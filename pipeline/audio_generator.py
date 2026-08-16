@@ -8,6 +8,8 @@ import shutil
 from pathlib import Path
 from typing import Optional
 
+from pipeline.text_cleanup import preprocess_script_for_drama
+
 
 # Voice mapping for different archetypes with style options
 # v7.0: TIGHTER RATES - kept within +/-3% for natural pacing while maintaining emotion
@@ -29,55 +31,6 @@ DEFAULT_PROFILE = {
     "rate": "-2%",
     "pitch": "-2Hz",
 }
-
-
-def preprocess_script_for_drama(text: str) -> str:
-    """
-    Add dramatic pauses and pacing to the script text.
-    Edge-TTS respects punctuation for natural pausing.
-    """
-    import re
-    
-    # Words that should have a pause after them for dramatic effect
-    pause_after_words = [
-        'then', 'suddenly', 'but', 'however', 'realized', 'saw', 'heard',
-        'noticed', 'felt', 'knew', 'understood', 'watched', 'waited'
-    ]
-    
-    # Phrases that should have emphasis (add slight pause before)
-    tension_phrases = [
-        "wasn't alone", "behind me", "wasn't there before", "was watching",
-        "was waiting", "in the mirror", "at the door", "in the corner",
-        "from inside", "my name", "wasn't mine", "was gone", "was wrong"
-    ]
-    
-    result = text
-    
-    # Add pause after dramatic words (if not already followed by punctuation)
-    for word in pause_after_words:
-        # Match word not followed by punctuation, add ellipsis for pause
-        pattern = rf'\b({word})\s+(?=[a-zA-Z])'
-        result = re.sub(pattern, r'\1... ', result, flags=re.IGNORECASE)
-    
-    # Add ellipsis before tension phrases for buildup
-    for phrase in tension_phrases:
-        if phrase.lower() in result.lower():
-            # Find the phrase and add pause before (if not already there)
-            pattern = rf'(?<![.…,])\s+({re.escape(phrase)})'
-            result = re.sub(pattern, r'. \1', result, flags=re.IGNORECASE)
-    
-    # Ensure sentence endings have proper pauses
-    twist_endings = ['alone', 'mine', 'me', 'gone', 'there', 'inside']
-    for word in twist_endings:
-        pattern = rf'(\b{word})\.'
-        result = re.sub(pattern, r'\1...', result, flags=re.IGNORECASE)
-    
-    # Clean up any double punctuation
-    result = re.sub(r'\.{4,}', '...', result)
-    result = re.sub(r'\.\s*\.', '.', result)
-    result = re.sub(r',\s*\.', '.', result)
-    
-    return result
 
 
 async def _generate_audio_async(

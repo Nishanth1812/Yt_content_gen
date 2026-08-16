@@ -88,5 +88,36 @@ class TestViralScoring(unittest.TestCase):
         self.assertTrue(any("rushed" in r for r in risks))
 
 
+class TestOverlayDedupe(unittest.TestCase):
+    """create_hook_text_overlay (single variant) and generate_thumbnail_variants
+    (both A/B) must share one render path and differ by accent color."""
+
+    def setUp(self):
+        from pipeline.advanced_visual_assembler import create_hook_text_overlay, generate_thumbnail_variants
+        self.create_overlay = create_hook_text_overlay
+        self.generate_variants = generate_thumbnail_variants
+
+        class _StubStory:
+            hook_line = "He was hiding something behind the mirror"
+            content_category = "mystery"
+        self.story = _StubStory()
+
+    def test_single_variant_has_shape(self):
+        overlay = self.create_overlay(self.story, "Unsettling Mystery", (1080, 1920))
+        self.assertIsNotNone(overlay)
+        self.assertEqual(overlay.shape, (1920, 1080, 4))
+
+    def test_variants_returns_both(self):
+        variants = self.generate_variants(self.story, "Unsettling Mystery", (1080, 1920))
+        self.assertEqual(set(variants.keys()), {"A", "B"})
+        self.assertEqual(variants["A"].shape, (1920, 1080, 4))
+        self.assertEqual(variants["B"].shape, (1920, 1080, 4))
+
+    def test_variants_differ_by_accent(self):
+        import numpy as np
+        variants = self.generate_variants(self.story, "Unsettling Mystery", (1080, 1920))
+        self.assertFalse(np.array_equal(variants["A"], variants["B"]))
+
+
 if __name__ == "__main__":
     unittest.main()

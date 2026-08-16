@@ -124,79 +124,26 @@ class ChatterboxAudioGenerator:
     def _strip_paralinguistic_tags(self, text: str) -> str:
         """
         Comprehensively strip ALL production/stage direction markers from text.
-        
+
         This is a safety net to catch any markers that slip through story generation.
         Removes markers that would be spoken literally by TTS engines:
         - [SFX: ...], [SCENE: ...], [SOUND: ...], [MUSIC: ...]
         - (whispering), (screaming), (pause), (beat)
         - *footsteps*, *door creaks*, *action descriptions*
         - [PAUSE], [BEAT], [character actions]
+
+        Delegates to the shared pipeline.text_cleanup implementation.
         """
-        import re
-        
-        if not text:
-            return text
-        
-        result = text.strip()
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # BRACKETED MARKERS [...]
-        # ═══════════════════════════════════════════════════════════════════════
-        # Sound effects: [SFX: door creaking], [SOUND: thunder], [AUDIO: static]
-        result = re.sub(r'\[(?:SFX|SOUND|AUDIO|MUSIC|SCORE|AMBIENCE):\s*[^\]]*\]\s*', '', result, flags=re.IGNORECASE)
-        
-        # Scene/setting directions: [SCENE: dark room], [SETTING: bedroom]
-        result = re.sub(r'\[(?:SCENE|SETTING|INT|EXT|LOCATION|CUT TO|FADE):\s*[^\]]*\]\s*', '', result, flags=re.IGNORECASE)
-        
-        # Paralinguistic markers: [laugh], [gasp], [pause], [beat], [silence]
-        result = re.sub(r'\[(?:laugh|chuckle|cough|sigh|gasp|whisper|yawn|cry|sob|scream|shout|pause|beat|silence|breathing|footsteps|door|creak|knock|thud|crash|static|wind|rain)\]\s*', '', result, flags=re.IGNORECASE)
-        
-        # Generic bracketed markers (limited length to preserve legitimate content)
-        result = re.sub(r'\[[^\]]{1,50}\]\s*', '', result, flags=re.IGNORECASE)
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # PARENTHESIZED MARKERS (...)
-        # ═══════════════════════════════════════════════════════════════════════
-        # Voice directions: (whispering), (screaming), (softly), (urgently)
-        result = re.sub(r'\((?:whispering|whispered|whisper|screaming|shouting|quietly|softly|urgently|trembling|crying|sobbing|laughing|pause|beat|silence|long pause|dramatic pause|under breath|to self|V\.O\.|voiceover)\)', '', result, flags=re.IGNORECASE)
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # ASTERISK-WRAPPED MARKERS *...*
-        # ═══════════════════════════════════════════════════════════════════════
-        # Action markers: *footsteps*, *door creaks*, *lights flicker*
-        result = re.sub(r'\*[^*]{1,40}\*\s*', '', result)
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # CLEANUP
-        # ═══════════════════════════════════════════════════════════════════════
-        # Remove double spaces
-        result = re.sub(r'\s{2,}', ' ', result)
-        
-        # Remove orphaned punctuation at start
-        result = re.sub(r'^[\s,;:]+', '', result)
-        
-        return result.strip()
+        from pipeline.text_cleanup import strip_production_markers
+        return strip_production_markers(text)
     
     def _preprocess_for_drama(self, text: str) -> str:
-        """Add dramatic pauses using punctuation."""
-        import re
-        
-        pause_words = [
-            'then', 'suddenly', 'but', 'however', 'realized', 'saw', 'heard',
-            'noticed', 'felt', 'knew', 'understood', 'watched', 'waited'
-        ]
-        
-        result = text
-        
-        for word in pause_words:
-            pattern = rf'\b({word})\s+(?=[a-zA-Z])'
-            result = re.sub(pattern, r'\1... ', result, flags=re.IGNORECASE)
-        
-        # Clean up multiple ellipsis
-        result = re.sub(r'\.{4,}', '...', result)
-        result = re.sub(r'\.\s*\.', '.', result)
-        
-        return result
+        """Add dramatic pauses using punctuation.
+
+        Delegates to the shared pipeline.text_cleanup implementation.
+        """
+        from pipeline.text_cleanup import preprocess_script_for_drama
+        return preprocess_script_for_drama(text)
     
     def generate_with_chatterbox(
         self,
