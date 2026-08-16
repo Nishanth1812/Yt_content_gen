@@ -361,6 +361,88 @@ class AssetManager:
         print(f"Index rebuilt. {len(self.index['videos'])} videos categorized.")
         return self.get_stats()
     
+    def download_topic_visuals(self, api_key: str, queries: list[str], max_total: int = 8) -> int:
+        """
+        Download topic-relevant stock videos from Pexels into the shared pool.
+        Skips files already on disk (by Pexels video ID) and re-indexes afterwards.
+        
+        Args:
+            api_key: Pexels API key
+            queries: List of search queries (e.g. ["university campus", "college student"])
+            max_total: Maximum total videos to download
+            
+        Returns:
+            Number of new videos downloaded
+        """
+        import requests
+        
+        headers = {"Authorization": api_key}
+        self.assets_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Collect Pexels IDs already on disk to avoid re-downloading
+        existing_ids: set[int] = set()
+        for f in self.assets_dir.glob("*.mp4"):
+            stem = f.stem
+            parts = stem.rsplit('_', 1)
+            if len(parts) == 2 and parts[-1].isdigit():
+                existing_ids.add(int(parts[-1]))
+        
+        downloaded = 0
+        for query in queries:
+            if downloaded >= max_total:
+                break
+            
+            try:
+                url = f"https://api.pexels.com/videos/search?query={query}&per_page=5&orientation=portrait&size=medium"
+                response = requests.get(url, headers=headers, timeout=15)
+                response.raise_for_status()
+                data = response.json()
+                
+                for video in data.get('videos', []):
+                    if downloaded >= max_total:
+                        break
+                    if video['id'] in existing_ids:
+                        continue
+                    
+                    video_files = video.get('video_files', [])
+                    if not video_files:
+                        continue
+                    
+                    best_file = next((f for f in video_files if f.get('height', 0) >= 720), video_files[0])
+                    link = best_file['link']
+                    
+                    slug = "stock_footage"
+                    video_url = video.get('url', '')
+                    if video_url:
+                        try:
+                            parts = video_url.strip('/').split('/')
+                            last_part = parts[-1]
+                            if '-' in last_part:
+                                slug = '-'.join(last_part.split('-')[:-1])
+                        except Exception:
+                            pass
+                    
+                    slug = "".join(c for c in slug if c.isalnum() or c in ('-', '_'))
+                    filename = f"{slug}_{video['id']}.mp4"
+                    filepath = self.assets_dir / filename
+                    
+                    if not filepath.exists():
+                        with requests.get(link, stream=True, timeout=30) as r:
+                            r.raise_for_status()
+                            with open(filepath, 'wb') as f:
+                                for chunk in r.iter_content(chunk_size=8192):
+                                    f.write(chunk)
+                        downloaded += 1
+                        existing_ids.add(video['id'])
+            
+            except Exception as e:
+                print(f"      Warning: Pexels download failed for '{query}': {e}")
+        
+        if downloaded > 0:
+            self.scan_and_index()
+        
+        return downloaded
+    
     def download_stock_videos(self, api_key: str, count: int = 10):
         import requests
         
@@ -445,21 +527,4 @@ class AssetManager:
             except Exception as e:
                 print(f"  Error searching/downloading for '{query}': {e}")
 
-if __name__ == "__main__":
-    from dotenv import load_dotenv
-    # Explicitly load from project root
-    env_path = Path(__file__).parent.parent / '.env'
-    load_dotenv(dotenv_path=env_path)
-    
-    api_key = os.getenv("PEXELS_API_KEY")
-    if not api_key or "your_pexels_api_key" in api_key:
-        print(f"ERROR: PEXELS_API_KEY not found or invalid in {env_path}")
-        print(f"Current value: {api_key}")
-    else:
-        manager = AssetManager()
-        print("Starting stock footage download...")
-        manager.download_stock_videos(api_key, count=20)
-        print("Indexing assets...")
-        manager.scan_and_index()
-        print("Done!")
-        print(json.dumps(manager.get_stats(), indent=2))
+

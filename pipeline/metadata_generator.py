@@ -25,60 +25,86 @@ TITLE_PATTERNS = {
         "Watch the last line",
         "This is where it gets weird",
         "The clue changes everything",
+        "Wait for the last 5 seconds",
+        "I can't believe this detail",
+        "Watch this twice",
     ],
     "reddit_story": [
         "I should not have replied",
         "This text ruined everything",
         "I knew that was a mistake",
         "The comments would be brutal",
+        "Wait for what happens next",
+        "This did not end well",
+        "The reply I should not have sent",
     ],
     "psychology": [
         "Nobody warns you about this",
         "This is how they trap you",
         "The trick works because of this",
         "Most people miss the pattern",
+        "This will make you uncomfortable",
+        "The part nobody admits",
+        "Why this works every time",
     ],
     "shock": [
         "This should not be possible",
         "Wait for the reveal",
         "The last detail is insane",
         "It gets worse fast",
+        "Wait for 0:12",
+        "This changes everything",
+        "I still can't believe this",
     ],
     "controversy": [
         "People hate hearing this",
         "This opinion ruins rooms",
         "Say it out loud",
         "Nobody wants to admit this",
+        "This is not what you think",
+        "Unpopular opinion incoming",
+        "You will disagree with this",
     ],
     "social_commentary": [
         "This says too much about us",
         "Modern life in one clip",
         "This is why people feel empty",
         "Everyone acts like this is normal",
+        "Look closer at this",
+        "This is painfully accurate",
     ],
     "motivation": [
         "The part nobody tells you",
         "This changes when you do",
         "Read this again",
         "This is where people quit",
+        "The hardest part comes first",
+        "Nobody posts this phase",
     ],
     "unbelievable": [
         "You will think this is fake",
         "This detail makes it real",
         "I wish this was made up",
         "This escalates way too fast",
+        "Wait for the detail that proves it",
+        "This is 100% real",
     ],
     "conspiracy": [
         "Tell me this is random",
         "The pattern is the scary part",
         "This coincidence is not normal",
         "I noticed it too late",
+        "The pattern keeps repeating",
+        "This feels staged",
     ],
     "creepy_story": [
         "I still hate this memory",
         "This should not have happened",
         "I knew something was wrong",
         "I should have left sooner",
+        "The part that still haunts me",
+        "This was not a dream",
+        "I should have run",
     ],
 }
 
@@ -96,15 +122,15 @@ TAGS_BY_ARCHETYPE = {
     "Creepy Personal Story": ["creepystory", "storytime", "unsettling", "personalstory", "darkvibes", "whatwouldyoudo"],
 }
 
-# Core tags - FEWER BUT POWERFUL for maximum reach
+# Core tags - fewer, cleaner, and YouTube-relevant.
 CORE_TAGS = [
-    "shorts", "viral", "storytime", "fyp", "reels"
+    "shorts", "storytime", "plotflicks"
 ]
 
-# VIRAL TAGS - HIGH IMPACT only
+# Discovery tags - use sparingly; the first three description hashtags matter most.
 VIRAL_TAGS = [
-    "trending", "watchthis", "commentbelow", "dontscroll", "foryou",
-    "mindblown", "darkaesthetic", "hooked"
+    "watchthis", "dontscroll", "mindblown", "darkaesthetic", "hooked",
+    "waitforit", "plottwist"
 ]
 
 CATEGORY_DESCRIPTION_LINES = {
@@ -210,7 +236,8 @@ def _build_title_candidates(story_output: StoryOutput, archetype_name: str) -> L
 def generate_metadata(story_output: StoryOutput, archetype_name: str) -> Metadata:
     """
     Generate optimized metadata for YouTube Shorts.
-    v6.0: Tag-focused description with fewer powerful tags for max reach.
+    v7.0: Cleaner packaging with a strong first line, a single comment prompt,
+    and a small set of relevant hashtags.
     
     Args:
         story_output: Generated story content
@@ -225,13 +252,13 @@ def generate_metadata(story_output: StoryOutput, archetype_name: str) -> Metadat
     title_candidates = _build_title_candidates(story_output, archetype_name)
     title = title_candidates[0] if title_candidates else "Watch this twice"
     
-    # 2. Build Tags - FEWER BUT POWERFUL (max 12)
+    # 2. Build tags - relevant beats broad spam.
     archetype_tags = TAGS_BY_ARCHETYPE.get(archetype_name, [category, "storytime"])
     
     # Select best archetype tags (max 3)
     selected_archetype_tags = random.sample(archetype_tags, min(3, len(archetype_tags)))
     
-    # Combine: core + archetype + 2 viral = 10-12 total
+    # Combine: core + archetype + 2 discovery tags = 7-8 total
     all_tags = CORE_TAGS.copy()
     all_tags.extend(selected_archetype_tags)
     all_tags.extend(random.sample(VIRAL_TAGS, 2))
@@ -245,10 +272,11 @@ def generate_metadata(story_output: StoryOutput, archetype_name: str) -> Metadat
             seen.add(tag_clean)
             unique_tags.append(tag_clean)
     
-    tags = unique_tags[:12]  # Max 12 powerful tags
+    tags = unique_tags[:8]
     
-    # 3. Generate Description - TAGS ONLY for reach
-    hashtags = " ".join(f"#{tag}" for tag in tags)
+    # 3. Generate description. YouTube displays up to three description hashtags
+    # near the title, so keep the visible set focused.
+    visible_hashtags = " ".join(f"#{tag}" for tag in tags[:3])
     
     # Clean tag-focused description
     description_line = CATEGORY_DESCRIPTION_LINES.get(category, "Dark, cinematic, and built for the replay.")
@@ -258,7 +286,7 @@ def generate_metadata(story_output: StoryOutput, archetype_name: str) -> Metadat
 {description_line}
 {cta_line}
 
-{hashtags}
+{visible_hashtags}
 
 @PlotFlicks"""
 
@@ -268,23 +296,6 @@ def generate_metadata(story_output: StoryOutput, archetype_name: str) -> Metadat
         tags=tags,
         category="Entertainment"
     )
-
-
-def generate_thumbnail_text(story_output: StoryOutput, archetype_name: str) -> str:
-    """Generate text overlay for thumbnail (if needed)."""
-    thumbnail_texts = {
-        "The Watcher": ["👁️", "WATCHING", "IT SAW ME"],
-        "The Loop": ["∞", "STUCK", "AGAIN"],
-        "The Mirror": ["🪞", "WRONG", "REFLECTION"],
-        "The Door": ["🚪", "DON'T OPEN", "BEHIND THE DOOR"],
-        "The Glitch": ["⚠️", "ERROR", "GLITCH"],
-        "The Sound": ["🔊", "LISTEN", "DO YOU HEAR IT"],
-        "The Empty Room": ["👤", "EMPTY?", "NOT ALONE"],
-        "The Following": ["👣", "BEHIND YOU", "RUN"],
-    }
-    
-    texts = thumbnail_texts.get(archetype_name, ["😱", "SCARY", "WATCH THIS"])
-    return random.choice(texts)
 
 
 def generate_metadata_with_llm(story_output: StoryOutput, archetype_name: str) -> Metadata:
@@ -304,51 +315,38 @@ def generate_metadata_with_llm(story_output: StoryOutput, archetype_name: str) -
     import os
     
     try:
+        from core.api_keys import gemini_keys
         import google.generativeai as genai
-        
-        api_key = os.environ.get('GEMINI_API_KEY')
-        if not api_key:
+
+        kr = gemini_keys()
+        key = kr.current()
+        if not key:
             print("      Warning: No GEMINI_API_KEY found, using template metadata")
             return generate_metadata(story_output, archetype_name)
-        
-        genai.configure(api_key=api_key)
+
+        genai.configure(api_key=key)
         model = genai.GenerativeModel('gemini-2.0-flash')
         
         category = getattr(story_output, "content_category", "mystery")
 
-        # Craft prompt for viral title generation
-        prompt = f'''Generate viral YouTube Shorts metadata for this hook-first vertical video.
+        prompt = f'''Write YouTube Shorts metadata for this video.
 
-STORY CONTENT:
 Hook: {story_output.hook_line}
-Script: {story_output.voice_script[:300]}...
+Script: {story_output.voice_script[:200]}...
 Archetype: {archetype_name}
 Category: {category}
 
-REQUIREMENTS:
-1. TITLE (max 50 chars): Use ONE of these proven viral patterns:
-   - Question: "What happens at 0:08?" / "Did you catch it?"
-   - POV: "POV: You're not alone" / "POV: The door opens itself"
-   - Statement: "I can't unsee this" / "My stomach dropped"
-   - Timestamp hook: "Wait for 0:09..." / "0:12 changed everything"
-   - Incomplete: "Right before I realized—" / "When the lights—"
+Title: max 45 chars, create a curiosity gap (timestamp hook, controversy, POV, rewatch CTA).
+Description: 3 lines — expand hook, engagement CTA, @PlotFlicks.
+Hashtags: 8 relevant YouTube tags.
 
-2. DESCRIPTION (3-4 lines):
-   - First line: Expand on the strongest hook or tension point
-   - Keep the tone cinematic, modern, and category-appropriate
-   - End with engagement CTA
-   - Include @PlotFlicks mention
-
-3. HASHTAGS: 10 relevant viral hashtags for the category
-
-Respond in this EXACT format:
-TITLE: [your title]
+Format:
+TITLE: [title]
 DESCRIPTION:
 [line 1]
 [line 2]
 [line 3]
-HASHTAGS: #tag1 #tag2 #tag3...
-'''
+HASHTAGS: #tag1 #tag2 #tag3...'''
         
         response = model.generate_content(prompt)
         text = response.text.strip()
@@ -359,7 +357,7 @@ HASHTAGS: #tag1 #tag2 #tag3...
             title_section = title_match[1].split("DESCRIPTION:")[0].strip()
             title = title_section[:50] if len(title_section) > 50 else title_section
         else:
-            title = random.choice(TITLE_TEMPLATES["two_word"])
+            title = _build_title_candidates(story_output, archetype_name)[0]
         
         desc_match = text.split("DESCRIPTION:")
         if len(desc_match) > 1:
@@ -375,12 +373,16 @@ HASHTAGS: #tag1 #tag2 #tag3...
             tags = CORE_TAGS.copy()
         
         # Ensure minimum tags
-        if len(tags) < 10:
+        if len(tags) < 5:
             tags.extend(CORE_TAGS)
-            tags = list(set(tags))[:30]
+            tags = list(dict.fromkeys(tag.lower().replace(" ", "") for tag in tags))[:8]
         
-        # Build final description - TAGS ONLY
-        description = f'''{' '.join(f'#{t}' for t in tags[:12])}
+        visible_hashtags = " ".join(f"#{t}" for t in tags[:3])
+        cta_line = COMMENT_CTA_LINES.get(category, "Comment the part that hit hardest.")
+        description = f'''{desc_section}
+{cta_line}
+
+{visible_hashtags}
 
 @PlotFlicks'''
         
@@ -389,7 +391,7 @@ HASHTAGS: #tag1 #tag2 #tag3...
         return Metadata(
             title=title,
             description=description,
-            tags=tags[:12],
+            tags=tags[:8],
             category="Entertainment"
         )
         

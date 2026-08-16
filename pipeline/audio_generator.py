@@ -10,24 +10,24 @@ from typing import Optional
 
 
 # Voice mapping for different archetypes with style options
-# v6.0: EMOTIONAL PACING - slower for dramatic, human-like delivery
+# v7.0: TIGHTER RATES - kept within +/-3% for natural pacing while maintaining emotion
 VOICE_PROFILES = {
-    "Unsettling Mystery": {"voice": "en-US-ChristopherNeural", "rate": "-4%", "pitch": "-4Hz"},
-    "Reddit Confession": {"voice": "en-US-EricNeural", "rate": "-2%", "pitch": "-2Hz"},
-    "Dark Psychology": {"voice": "en-US-AndrewNeural", "rate": "-4%", "pitch": "-3Hz"},
-    "Shocking Reveal": {"voice": "en-US-RogerNeural", "rate": "+3%", "pitch": "+1Hz"},
+    "Unsettling Mystery": {"voice": "en-US-ChristopherNeural", "rate": "-3%", "pitch": "-3Hz"},
+    "Reddit Confession": {"voice": "en-US-EricNeural", "rate": "-1%", "pitch": "-2Hz"},
+    "Dark Psychology": {"voice": "en-US-AndrewNeural", "rate": "-2%", "pitch": "-2Hz"},
+    "Shocking Reveal": {"voice": "en-US-RogerNeural", "rate": "+2%", "pitch": "+1Hz"},
     "Controversial Take": {"voice": "en-US-GuyNeural", "rate": "+2%", "pitch": "-1Hz"},
-    "Social Commentary": {"voice": "en-US-AriaNeural", "rate": "-2%", "pitch": "+0Hz"},
+    "Social Commentary": {"voice": "en-US-AriaNeural", "rate": "-1%", "pitch": "+0Hz"},
     "Motivational Switch": {"voice": "en-US-ChristopherNeural", "rate": "+1%", "pitch": "+2Hz"},
-    "You Won't Believe This": {"voice": "en-US-SteffanNeural", "rate": "+4%", "pitch": "+0Hz"},
-    "Conspiracy Spiral": {"voice": "en-US-EricNeural", "rate": "-5%", "pitch": "-3Hz"},
-    "Creepy Personal Story": {"voice": "en-US-MichelleNeural", "rate": "-6%", "pitch": "-1Hz"},
+    "You Won't Believe This": {"voice": "en-US-SteffanNeural", "rate": "+3%", "pitch": "+0Hz"},
+    "Conspiracy Spiral": {"voice": "en-US-EricNeural", "rate": "-3%", "pitch": "-3Hz"},
+    "Creepy Personal Story": {"voice": "en-US-MichelleNeural", "rate": "-3%", "pitch": "-1Hz"},
 }
 
 DEFAULT_PROFILE = {
     "voice": "en-US-ChristopherNeural",
-    "rate": "-5%",   # Emotional pacing
-    "pitch": "-3Hz",
+    "rate": "-2%",
+    "pitch": "-2Hz",
 }
 
 

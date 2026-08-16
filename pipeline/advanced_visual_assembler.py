@@ -5,6 +5,7 @@ Optimized for YouTube Shorts algorithm with first-3-second hook effects.
 """
 import os
 import random
+import subprocess
 import time
 import math
 import numpy as np
@@ -13,6 +14,7 @@ from datetime import datetime
 from typing import List, Tuple, Optional
 from dataclasses import dataclass
 from PIL import Image, ImageFilter, ImageDraw, ImageFont, ImageEnhance
+from pipeline.effects import create_film_grain, apply_vignette, apply_cinematic_grade
 
 # Compatibility fix for Pillow 10+ (ANTIALIAS was removed, use LANCZOS)
 if not hasattr(Image, 'ANTIALIAS'):
@@ -33,6 +35,81 @@ _OVERLAY_CACHE = {}
 _SUBTITLE_CACHE = {}
 
 
+class TerminalEncodingLogger:
+    """Minimal MoviePy logger that prints coarse terminal progress."""
+
+    def __init__(self, label: str):
+        from proglog import ProgressBarLogger
+
+        class _LoggerImpl(ProgressBarLogger):
+            def __init__(self, outer_label: str):
+                super().__init__(min_time_interval=3)
+                self.outer_label = outer_label
+                self.last_percent = -10
+                self.last_print = 0.0
+
+            def bars_callback(self, bar, attr, value, old_value=None):
+                if attr != "index":
+                    return
+                details = self.bars.get(bar, {})
+                total = details.get("total")
+                if not total:
+                    return
+                percent = int((float(value) / max(float(total), 1.0)) * 100)
+                percent = max(0, min(100, percent))
+                now = time.time()
+                if percent >= 100 or percent - self.last_percent >= 10 or now - self.last_print >= 15:
+                    print(f"      {self.outer_label}: {percent}%")
+                    self.last_percent = percent
+                    self.last_print = now
+
+        self.impl = _LoggerImpl(label)
+
+
+def run_ffmpeg_with_progress(ffmpeg_cmd: list[str], duration: float, label: str, timeout: int = 1800) -> int:
+    """Run ffmpeg with periodic percentage updates in the terminal."""
+    progress_cmd = ffmpeg_cmd[:-1] + ["-progress", "pipe:1", "-nostats", ffmpeg_cmd[-1]]
+    process = subprocess.Popen(
+        progress_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    last_percent = -10
+    start = time.time()
+
+    try:
+        if process.stdout:
+            for raw_line in process.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("out_time_ms=") and duration > 0:
+                    value = line.split("=", 1)[1] or "0"
+                    try:
+                        current = int(value) / 1_000_000.0
+                    except ValueError:
+                        continue
+                    percent = int((current / duration) * 100)
+                    percent = max(0, min(100, percent))
+                    if percent - last_percent >= 10:
+                        print(f"      {label}: {percent}%")
+                        last_percent = percent
+                elif line == "progress=end":
+                    print(f"      {label}: 100%")
+        return process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        print(f"      Warning: {label} timed out after {int(time.time() - start)}s")
+        return 124
+    finally:
+        if process.stdout:
+            process.stdout.close()
+        if process.poll() is None:
+            process.kill()
+
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # VIRAL RETENTION SETTINGS - Optimized for maximum viewer retention
@@ -50,20 +127,20 @@ _SUBTITLE_CACHE = {}
 
 VIRAL_CONFIG = {
     # ═══════════════════════════════════════════════════════════════════════════
-    # OPTIMIZED HOOK v6.1 (Scroll-stopping but professional)
+    # AGGRESSIVE HOOK v7.0 (Scroll-stopping with maximum impact)
     # ═══════════════════════════════════════════════════════════════════════════
-    'hook_duration': 0.4,              # 0.4s punchy hook
-    'hook_zoom_start': 1.15,           # 15% zoom - noticeable punch-in
-    'hook_zoom_end': 1.02,             # Slight residual zoom for energy
-    'hook_brightness_flash': 1.25,     # 25% brightness pop - visible but not harsh
-    'hook_flash_duration': 0.1,        # 100ms flash
+    'hook_duration': 0.5,              # 0.5s punch (was 0.4s) — more time to register
+    'hook_zoom_start': 1.25,           # 25% zoom (was 15%) — dramatic punch-in
+    'hook_zoom_end': 1.02,             # Residual zoom to maintain energy
+    'hook_brightness_flash': 1.35,     # 35% pop (was 25%) — eye-catching
+    'hook_flash_duration': 0.12,       # 120ms flash (was 100ms)
     
-    # Shake ENABLED - subtle but critical for scroll-stopping
+    # Aggressive shake for scroll-stopping
     'hook_shake_enabled': True,
-    'hook_shake_duration': 0.3,
-    'hook_shake_intensity': 8,         # Subtle shake (not jarring)
+    'hook_shake_duration': 0.35,       # 350ms (was 300ms)
+    'hook_shake_intensity': 12,        # Increased (was 8) — more noticeable
     
-    # RGB glitch DISABLED - hurts quality perception
+    # RGB glitch disabled — hurts quality perception
     'hook_rgb_glitch_enabled': False,
     'hook_rgb_glitch_time': 0.0,
     'hook_rgb_glitch_duration': 0.0,
@@ -72,55 +149,59 @@ VIRAL_CONFIG = {
     'hook_invert_enabled': False,
     'hook_invert_duration': 0.0,
     
-    # Hook text overlay - KEEP for engagement
+    # Hook text overlay — critical for CTR
     'hook_text_enabled': True,
-    'hook_text_duration': 1.5,         # Readable duration
+    'hook_text_duration': 2.5,         # Thumbnail card duration
     
     # ═══════════════════════════════════════════════════════════════════════════
-    # OPTIMIZED RETENTION v6.1 (Active engagement without being jarring)
+    # AGGRESSIVE RETENTION v7.0 (Catch drop-off early and often)
     # ═══════════════════════════════════════════════════════════════════════════
     'pattern_interrupt_enabled': True,
-    'pattern_interrupt_base_times': [2.5, 5.5, 9.0],   # More frequent recapture
+    'pattern_interrupt_base_times': [1.5, 3.5, 6.0, 8.5],  # Earlier + more frequent
     'pattern_interrupt_randomize': True,
-    'pattern_interrupt_randomize_range': 0.5,          # Some variation
-    'pattern_interrupt_type': 'zoom_pulse',            # Visible effect
-    'pattern_interrupt_duration': 0.12,                # Quick but noticeable
+    'pattern_interrupt_randomize_range': 0.4,               # Tighter variation
+    'pattern_interrupt_type': 'zoom_pulse',                 # Visible effect
+    'pattern_interrupt_duration': 0.15,                     # Slightly longer (was 0.12s)
     
-    # Micro-zooms - active engagement
+    # Micro-zooms — active retinal engagement
     'micro_zoom_enabled': True,
-    'micro_zoom_interval': 1.0,        # Every 1s for energy
-    'micro_zoom_amount': 1.02,         # 2% pulse - visible but smooth
+    'micro_zoom_interval': 0.8,         # Every 0.8s (was 1.0s) — more energy
+    'micro_zoom_amount': 1.03,          # 3% pulse (was 2%) — more visible
     
-    # Reveal effect - SUBTLE for climax
+    # Tension pulse for pattern interrupts
+    'tension_pulse_enabled': True,
+    'tension_pulse_amount': 1.04,
+    
+    # Reveal effect — punchy but professional
     'reveal_flash_enabled': True,
-    'reveal_flash_intensity': 1.2,     # 20% flash (was 40% - too harsh)
-    'reveal_flash_offset': 0.8,        # 0.8s before end
-    'reveal_glitch_enabled': False,    # DISABLED - hurts professional look
+    'reveal_flash_intensity': 1.3,      # 30% flash (was 20%)
+    'reveal_flash_offset': 1.0,         # 1.0s before end (was 0.8s)
+    'reveal_glitch_enabled': False,
     'reveal_glitch_duration': 0.0,
     
     # Audio sync
     'audio_sync_enabled': False,
     
     # ═══════════════════════════════════════════════════════════════════════════
-    # OPTIMIZED PACING v6.1 (Fast enough to retain, not so fast it's jarring)
+    # AGGRESSIVE PACING v7.0 (Tight cuts, relentless energy)
     # ═══════════════════════════════════════════════════════════════════════════
-    'min_clip_duration': 0.6,          # 0.6s minimum - keeps energy high
-    'max_clip_duration': 1.5,          # 1.5s maximum - don't let clips drag
-    'first_half_pace': 0.8,            # 0.8s average in first half - hook fast
-    'second_half_pace': 1.2,           # 1.2s for climax - can breathe slightly
-    'hook_segment_pace': 0.6,          # 0.6s hook cuts - rapid energy
+    'min_clip_duration': 0.5,           # 0.5s (was 0.6s)
+    'max_clip_duration': 1.2,           # 1.2s (was 1.5s) — never let clips drag
+    'first_half_pace': 0.6,             # 0.6s (was 0.8s) — relentless in first half
+    'second_half_pace': 1.0,            # 1.0s (was 1.2s) — slight breathing room
+    'hook_segment_pace': 0.4,           # 0.4s (was 0.6s) — hyperspeed hook cuts
     
-    # Escalation - visible tension build
+    # Escalation — get faster as tension builds
     'escalation_enabled': True,
-    'escalation_factor': 0.92,         # 8% faster each cut - noticeable acceleration
+    'escalation_factor': 0.90,          # 10% faster each cut (was 8%)
     
-    # Forced visual changes - active
-    'forced_change_interval': 2.0,     # Every 2s - keep viewers engaged
-    'forced_change_types': ['zoom_pulse', 'subtle_zoom'],  # Mix of effects
+    # Forced visual changes — prevent habituation
+    'forced_change_interval': 1.5,      # Every 1.5s (was 2.0s)
+    'forced_change_types': ['zoom_pulse', 'subtle_zoom'],
     
-    # Ken Burns effect - KEEP but gentler
+    # Ken Burns effect — constant micro-motion
     'zoom_drift_enabled': True,
-    'zoom_drift_amount': 0.05,         # 5% zoom (was 8%)
+    'zoom_drift_amount': 0.06,          # 6% (was 5%)
     'zoom_drift_random': True,
     
     # Tension pulses - visible for impact
@@ -311,86 +392,6 @@ class AdvancedAssetSelector:
         self.asset_manager._save_index()
         return clips
     
-    def _analyze_emotional_arc(self, script_text: str) -> List[dict]:
-        """Analyze script for emotional beats."""
-        # Simple keyword-based analysis
-        tension_words = ['realized', 'saw', 'heard', 'noticed', 'felt', 'knew']
-        climax_words = ['then', 'suddenly', 'but', 'wasn\'t', 'never', 'always']
-        
-        sentences = script_text.split('.')
-        beats = []
-        
-        for i, sentence in enumerate(sentences):
-            sentence_lower = sentence.lower()
-            intensity = 2  # Base intensity
-            
-            for word in tension_words:
-                if word in sentence_lower:
-                    intensity += 1
-                    
-            for word in climax_words:
-                if word in sentence_lower:
-                    intensity += 1
-            
-            # Later sentences are typically more intense
-            position_boost = i / max(len(sentences), 1)
-            intensity += int(position_boost * 2)
-            
-            beats.append({
-                'text': sentence.strip(),
-                'intensity': min(intensity, 5)
-            })
-        
-        return beats
-
-
-def create_film_grain(size: tuple, intensity: int = 12) -> np.ndarray:
-    """Create realistic film grain pattern."""
-    noise = np.random.normal(0, intensity, (*size[::-1], 3))
-    return noise.astype(np.int16)
-
-
-def apply_vignette(frame: np.ndarray, strength: float = 0.35) -> np.ndarray:
-    """Apply smooth Gaussian vignette."""
-    rows, cols = frame.shape[:2]
-    X = np.arange(0, cols)
-    Y = np.arange(0, rows)
-    X, Y = np.meshgrid(X, Y)
-    center_x, center_y = cols / 2, rows / 2
-    sigma = max(rows, cols) * 0.5
-    mask = np.exp(-((X - center_x)**2 + (Y - center_y)**2) / (2 * sigma**2))
-    mask = 1 - (1 - mask) * strength
-    mask = np.dstack([mask] * 3)
-    result = frame * mask
-    return result.astype(np.uint8)
-
-
-def apply_cinematic_grade(frame: np.ndarray) -> np.ndarray:
-    """Apply a strong but clean high-contrast cinematic grade."""
-    result = frame.astype(np.float32)
-    
-    # Lift blacks slightly
-    result = np.clip(result + 8, 0, 255)
-    
-    # Increase contrast
-    mid = 128
-    result = np.clip((result - mid) * 1.08 + mid, 0, 255)
-    
-    # Teal-orange color grade
-    luminance = np.mean(result, axis=2, keepdims=True)
-    shadow_mask = np.clip(1 - (luminance / 128), 0, 1)
-    highlight_mask = np.clip((luminance - 128) / 127, 0, 1)
-    
-    # Shadows: add teal
-    result[:, :, 0] = np.clip(result[:, :, 0] - shadow_mask[:, :, 0] * 6, 0, 255)
-    result[:, :, 2] = np.clip(result[:, :, 2] + shadow_mask[:, :, 0] * 8, 0, 255)
-    
-    # Highlights: add warmth
-    result[:, :, 0] = np.clip(result[:, :, 0] + highlight_mask[:, :, 0] * 6, 0, 255)
-    
-    return result.astype(np.uint8)
-
-
 def apply_final_polish(frame: np.ndarray) -> np.ndarray:
     """Finish frames with extra clarity and contrast for short-form viewing."""
     result = frame.astype(np.float32)
@@ -776,69 +777,109 @@ def calculate_viral_pacing(total_duration: float, num_clips: int) -> List[float]
 
 def create_hook_text_overlay(story_output, archetype_name: str, size: tuple) -> Optional[np.ndarray]:
     """
-    Create a scroll-stopping hook card based on the generated story.
+    Create a viral thumbnail card overlay for the first ~2.5s of the video.
+
+    Two-line design (headline / subheadline) with a red accent bar, matching
+    the extracted thumbnail so the first frame IS the thumbnail.
     """
-    category = getattr(story_output, "content_category", "mystery")
     hook_line = getattr(story_output, "hook_line", "").strip()
 
     category_hooks = {
-        "mystery": "WATCH THIS TWICE",
-        "reddit_story": "THIS ESCALATES FAST",
-        "psychology": "NOBODY TALKS ABOUT THIS",
-        "shock": "WAIT FOR THE REVEAL",
-        "controversy": "PEOPLE ARGUE ABOUT THIS",
-        "social_commentary": "THIS FEELS TOO REAL",
-        "motivation": "READ THIS AGAIN",
-        "unbelievable": "THIS SOUNDS FAKE",
-        "conspiracy": "TELL ME THIS IS RANDOM",
-        "creepy_story": "THIS SHOULD NOT HAPPEN",
+        "mystery": "NOT WHAT IT SEEMS",
+        "reddit_story": "IT GETS WORSE",
+        "psychology": "THEY HIDE THIS",
+        "shock": "WAIT FOR IT",
+        "controversy": "SAY IT LOUDER",
+        "social_commentary": "LOOK CLOSER",
+        "motivation": "THIS CHANGES IT",
+        "unbelievable": "IT SOUNDS FAKE",
+        "conspiracy": "THE PATTERN",
+        "creepy_story": "IT FOLLOWED ME",
     }
 
     if hook_line:
-        text = " ".join(hook_line.upper().split()[:5]).strip(" .!?")
+        raw = hook_line.strip(" .!?")
     else:
-        text = category_hooks.get(category, archetype_name.upper())
+        category = getattr(story_output, "content_category", "mystery")
+        raw = category_hooks.get(category, "WATCH THIS")
 
-    if len(text) < 8:
-        text = category_hooks.get(category, archetype_name.upper())
-    
-    width, height = size
-    img = Image.new('RGBA', (width, 200), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    
-    # Try larger, impactful fonts
-    font_size = 48
-    font = None
-    for font_name in ['Impact.ttf', 'Inter-Bold.ttf', 'arialbd.ttf', 'arial.ttf']:
-        try:
-            font = ImageFont.truetype(font_name, font_size)
-            break
-        except:
-            continue
-    if font is None:
-        font = ImageFont.load_default()
-    
-    # Center the text
-    if hasattr(draw, 'textbbox'):
-        bbox = draw.textbbox((0, 0), text, font=font)
-        text_w = bbox[2] - bbox[0]
+    # Split into headline + subheadline at natural word break
+    words = raw.split()
+    if len(words) >= 4:
+        mid = len(words) // 2
+        headline = " ".join(words[:mid]).upper()
+        subheadline = " ".join(words[mid:]).upper()
     else:
-        text_w, _ = draw.textsize(text, font=font)
-    
-    x = (width - text_w) // 2
-    y = 80
-    
-    # Strong glow/shadow effect
-    glow_color = (0, 0, 0, 180)
-    for offset in range(6, 0, -2):
-        for ox in range(-offset, offset + 1, 2):
-            for oy in range(-offset, offset + 1, 2):
-                draw.text((x + ox, y + oy), text, font=font, fill=glow_color)
-    
-    # Main text in bright yellow/white
-    draw.text((x, y), text, font=font, fill=(255, 231, 122, 255))
-    
-    return np.array(img)
+        headline = raw.upper()
+        subheadline = ""
+
+    if len(headline) > 28:
+        headline = headline[:25] + "..."
+    if len(subheadline) > 28:
+        subheadline = subheadline[:25] + "..."
+
+    width, height = size
+
+    # Load fonts
+    impact_font = None
+    bold_font = None
+    for name in ["Impact.ttf", "Inter-Bold.ttf", "arialbd.ttf", "arial.ttf"]:
+        try:
+            impact_font = ImageFont.truetype(name, 64)
+            bold_font = ImageFont.truetype(name, 36)
+            break
+        except OSError:
+            continue
+    if impact_font is None:
+        impact_font = bold_font = ImageFont.load_default()
+
+    temp = Image.new("RGBA", (1, 1))
+    temp_draw = ImageDraw.Draw(temp)
+
+    h_bbox = temp_draw.textbbox((0, 0), headline, font=impact_font)
+    h_w = h_bbox[2] - h_bbox[0]
+    h_h = h_bbox[3] - h_bbox[1]
+
+    if subheadline:
+        s_bbox = temp_draw.textbbox((0, 0), subheadline, font=bold_font)
+        s_w = s_bbox[2] - s_bbox[0]
+        s_h = s_bbox[3] - s_bbox[1]
+    else:
+        s_w = s_h = 0
+
+    gap = 8
+    total_h = h_h + (s_h + gap if subheadline else 0) + 50
+    bar_y_offset = h_h + 4
+
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    strip = Image.new("RGBA", (width, min(total_h, height)), (0, 0, 0, 180))
+    overlay.paste(strip, (0, height - min(total_h, height)), strip)
+    draw = ImageDraw.Draw(overlay)
+
+    hx = (width - h_w) // 2
+    hy = height - min(total_h, height) + 18
+
+    for ox, oy in [(-3, -3), (3, -3), (-3, 3), (3, 3), (0, 4)]:
+        draw.text((hx + ox, hy + oy), headline, font=impact_font, fill=(0, 0, 0, 210))
+    draw.text((hx, hy), headline, font=impact_font, fill=(255, 215, 50))
+
+    if len(headline) > 4:
+        bar_w = min(h_w, 240)
+        bar_x = (width - bar_w) // 2
+        bar_y = hy + bar_y_offset
+        draw.rounded_rectangle(
+            [bar_x, bar_y, bar_x + bar_w, bar_y + 4],
+            radius=2, fill=(220, 40, 40, 230),
+        )
+
+    if subheadline:
+        sx = (width - s_w) // 2
+        sy = bar_y + 10
+        for ox, oy in [(-2, -2), (2, -2), (-2, 2), (2, 2)]:
+            draw.text((sx + ox, sy + oy), subheadline, font=bold_font, fill=(0, 0, 0, 200))
+        draw.text((sx, sy), subheadline, font=bold_font, fill=(255, 255, 255))
+
+    return np.array(overlay)
 
 
 def create_watermark_overlay(size: tuple, channel_name: str = "@PlotFlicks") -> np.ndarray:
@@ -1118,13 +1159,14 @@ def apply_engagement_overlay(frame: np.ndarray, t: float, total_duration: float,
     return result
 
 
-def blend_rgba_overlay(frame: np.ndarray, overlay: np.ndarray) -> np.ndarray:
+def blend_rgba_overlay(frame: np.ndarray, overlay: np.ndarray, offset: tuple[int, int] = (0, 0)) -> np.ndarray:
     """
     Blend an RGBA overlay onto an RGB frame.
     
     Args:
         frame: RGB frame (H, W, 3)
-        overlay: RGBA overlay (H, W, 4)
+        overlay: RGBA overlay (H, W, 4) or smaller
+        offset: (x, y) position to place the overlay on the frame
         
     Returns:
         Blended RGB frame
@@ -1134,16 +1176,15 @@ def blend_rgba_overlay(frame: np.ndarray, overlay: np.ndarray) -> np.ndarray:
 
     frame_h, frame_w = frame.shape[:2]
     overlay_h, overlay_w = overlay.shape[:2]
+    offset_x, offset_y = offset
 
     if overlay_h != frame_h or overlay_w != frame_w:
         canvas = np.zeros((frame_h, frame_w, 4), dtype=overlay.dtype)
-        copy_h = min(frame_h, overlay_h)
-        copy_w = min(frame_w, overlay_w)
-        offset_y = max(0, (frame_h - copy_h) // 2)
-        offset_x = max(0, (frame_w - copy_w) // 2)
-        src_y = max(0, (overlay_h - copy_h) // 2)
-        src_x = max(0, (overlay_w - copy_w) // 2)
-        canvas[offset_y:offset_y + copy_h, offset_x:offset_x + copy_w] = overlay[src_y:src_y + copy_h, src_x:src_x + copy_w]
+        # Clamp overlay to frame boundaries at the given offset
+        copy_w = min(overlay_w, frame_w - offset_x)
+        copy_h = min(overlay_h, frame_h - offset_y)
+        if copy_w > 0 and copy_h > 0:
+            canvas[offset_y:offset_y + copy_h, offset_x:offset_x + copy_w] = overlay[:copy_h, :copy_w]
         overlay = canvas
     
     # Extract alpha channel
@@ -1626,76 +1667,76 @@ def assemble_advanced_video(
             else:
                 interrupt_times.append(base_time)
     
+    # How long the thumbnail card stays on screen (no hook effects)
+    THUMBNAIL_DURATION = VIRAL_CONFIG.get("hook_text_duration", 2.5)
+
     # Apply time-aware cinematic effects with FULL RETENTION OPTIMIZATION
     def add_viral_effects(get_frame, t):
         """
         Time-aware effects for MAXIMUM RETENTION:
-        - Hook effects (first 0.8s): zoom + flash + shake + RGB glitch
-        - Pattern interrupts (3s, 7s, 12s): RGB glitch bursts
-        - Reveal flash (1.5s before end): brightness boost
-        - Continuous: zoom drift + cinematic grading + grain + vignette
+        - Thumbnail card (first THUMBNAIL_DURATION): clean frame + viral text overlay
+        - After card: hook zoom + pattern interrupts + reveal flash + continuous effects
         """
         frame = get_frame(t)
-        
+
         # ═══════════════════════════════════════════════════════════════════════
-        # FIRST-SECOND HOOK (shake + flash + glitch + zoom)
+        # THUMBNAIL CARD PERIOD — clean frame, no hook effects
+        # ═══════════════════════════════════════════════════════════════════════
+        if t < THUMBNAIL_DURATION:
+            # Continuous effects only (no hook zoom/shake/flash)
+            result = apply_cinematic_grade(frame)
+            result = apply_final_polish(result)
+
+            grain = create_film_grain((frame.shape[1], frame.shape[0]), intensity=10)
+            result = np.clip(result.astype(np.int16) + grain, 0, 255).astype(np.uint8)
+            result = apply_vignette(result, strength=0.35)
+
+            if VIRAL_CONFIG['hidden_shadow_enabled']:
+                result = apply_hidden_shadow(result, t, clip_duration)
+            if VIRAL_CONFIG['hidden_text_enabled']:
+                result = apply_hidden_text(result, t, clip_duration)
+
+            result = apply_engagement_overlay(result, t, clip_duration,
+                                              (target_width, target_height))
+
+            # Thumbnail card overlay with fade-in
+            if hook_overlay is not None:
+                if t < 0.3:
+                    fade_alpha = t / 0.3
+                    dimmed = hook_overlay.copy()
+                    dimmed[:, :, 3] = (dimmed[:, :, 3] * fade_alpha).astype(np.uint8)
+                    result = blend_rgba_overlay(result, dimmed)
+                else:
+                    result = blend_rgba_overlay(result, hook_overlay)
+
+            return result
+
+        # ═══════════════════════════════════════════════════════════════════════
+        # POST-CARD — hook zoom + full retention effects
         # ═══════════════════════════════════════════════════════════════════════
         frame = apply_hook_zoom(frame, t, clip_duration, is_first_clip=True)
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # PATTERN INTERRUPTS (recapture attention at 3s, 7s, 12s)
-        # ═══════════════════════════════════════════════════════════════════════
         frame = apply_pattern_interrupt(frame, t, clip_duration, interrupt_times_cache=interrupt_times)
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # REVEAL FLASH (heighten twist impact 1.5s before end)
-        # ═══════════════════════════════════════════════════════════════════════
         frame = apply_reveal_flash(frame, t, clip_duration)
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # CONTINUOUS EFFECTS (always active)
-        # ═══════════════════════════════════════════════════════════════════════
-        # Apply continuous zoom drift (Ken Burns effect)
         frame = apply_zoom_drift(frame, t, clip_duration, zoom_in=zoom_in_direction)
-        
-        # Apply cinematic color grading and final mobile-viewing polish.
+
         result = apply_cinematic_grade(frame)
         result = apply_final_polish(result)
-        
-        # Add film grain for texture
+
         grain = create_film_grain((frame.shape[1], frame.shape[0]), intensity=10)
         result = np.clip(result.astype(np.int16) + grain, 0, 255).astype(np.uint8)
-        
-        # Apply vignette
         result = apply_vignette(result, strength=0.3)
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # OUTLIER EFFECTS (Hidden details for rewatchability)
-        # ═══════════════════════════════════════════════════════════════════════
-        # 1. Hidden Shadow Entities
+
         if VIRAL_CONFIG['hidden_shadow_enabled']:
             result = apply_hidden_shadow(result, t, clip_duration)
-            
-        # 2. Subliminal Flashes (Scary frames)
         if VIRAL_CONFIG['subliminal_flash_enabled']:
             result = apply_subliminal_flash(result, t, clip_duration)
-            
-        # 3. Hidden Text ("Behind you")
         if VIRAL_CONFIG['hidden_text_enabled']:
             result = apply_hidden_text(result, t, clip_duration)
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # ENGAGEMENT CTAs (Subscribe/Like/Follow at strategic times)
-        # ═══════════════════════════════════════════════════════════════════════
+
         result = apply_engagement_overlay(result, t, clip_duration, 
                                           (target_width, target_height))
-
-        if hook_overlay is not None and t <= VIRAL_CONFIG.get("hook_text_duration", 1.5):
-            result = blend_rgba_overlay(result, hook_overlay)
-        
-        # ═══════════════════════════════════════════════════════════════════════
+            
         # CHANNEL WATERMARK (appears after first 3 seconds)
-        # ═══════════════════════════════════════════════════════════════════════
         if t > 3.0:
             watermark = create_watermark_overlay((target_width, target_height))
             result = blend_rgba_overlay(result, watermark)
@@ -1724,6 +1765,7 @@ def assemble_advanced_video(
         final = final.without_audio()
     
     print_progress("Encoding video", 6)
+    print("      Encode phase 1/2: MoviePy temp render starting...")
     
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     
@@ -1734,16 +1776,17 @@ def assemble_advanced_video(
         temp_output,
         fps=target_fps,
         codec='libx264',
-        preset='veryslow',
+        preset='slow',
         audio_codec='aac',
         audio_bitrate='320k',
         bitrate='30000k',
-        logger=None,
+        logger=TerminalEncodingLogger("MoviePy render").impl,
     )
-    
+    print("      Encode phase 1/2 complete")
+
     # Re-encode for compatibility with ULTRA QUALITY
-    import subprocess
-    
+    print("      Encode phase 2/2: FFmpeg compatibility pass starting...")
+
     ffmpeg_cmd = [
         'ffmpeg', '-y',
         '-i', temp_output,
@@ -1752,7 +1795,7 @@ def assemble_advanced_video(
         '-level', '5.1',  # Higher level for HD+
         '-pix_fmt', 'yuv420p',
         '-crf', '10',  # Near-lossless quality (was 15)
-        '-preset', 'veryslow',
+        '-preset', 'slow',
         '-b:v', '30M',
         '-maxrate', '36M',
         '-bufsize', '48M',
@@ -1764,15 +1807,22 @@ def assemble_advanced_video(
     ]
     
     try:
-        result = subprocess.run(ffmpeg_cmd, capture_output=True, text=True, timeout=300)
-        if result.returncode == 0:
+        result_code = run_ffmpeg_with_progress(
+            ffmpeg_cmd,
+            duration=duration,
+            label="FFmpeg pass",
+            timeout=1800,
+        )
+        if result_code == 0:
             os.remove(temp_output)
             print("      Re-encoding complete")
         else:
-            os.rename(temp_output, output_path)
+            print("      Warning: FFmpeg pass failed, keeping MoviePy temp output")
+            os.replace(temp_output, output_path)
     except Exception as e:
+        print(f"      Warning: FFmpeg compatibility pass failed: {e}")
         if os.path.exists(temp_output):
-            os.rename(temp_output, output_path)
+            os.replace(temp_output, output_path)
     
     # Cleanup
     for clip in processed_clips:
@@ -1942,7 +1992,4 @@ def apply_hidden_text(frame: np.ndarray, t: float, clip_duration: float) -> np.n
     return np.array(frame_img.convert('RGB'))
 
 
-if __name__ == "__main__":
-    print("Advanced Visual Assembler loaded successfully")
-    print("Use assemble_advanced_video() for multi-clip editing")
 

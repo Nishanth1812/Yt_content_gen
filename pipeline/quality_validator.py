@@ -1,7 +1,10 @@
 import os
 from dataclasses import dataclass
 
-from moviepy.editor import VideoFileClip
+try:
+    from moviepy import VideoFileClip
+except ImportError:
+    from moviepy.editor import VideoFileClip
 
 from pipeline.story_generator import StoryOutput
 from core.constraints import ContentConstraints

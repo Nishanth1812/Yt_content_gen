@@ -496,17 +496,4 @@ def mix_audio_for_video(
     )
 
 
-if __name__ == "__main__":
-    print("Audio SFX Mixer - Viral Audio Enhancement")
-    print("=========================================")
-    
-    # Generate placeholders for testing
-    print("\nGenerating placeholder SFX files...")
-    generate_placeholder_sfx()
-    
-    # Check available SFX
-    mixer = AudioSFXMixer()
-    print("\nAvailable SFX:")
-    for sfx_type, files in mixer.sfx_available.items():
-        status = f"{len(files)} files" if files else "Not found"
-        print(f"  {sfx_type}: {status}")
+

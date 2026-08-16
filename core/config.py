@@ -151,16 +151,7 @@ EFFECTS_PRESETS: Dict[str, EffectsPreset] = {
         color_grade_intensity=1.2,
         zoom_factor=0.006,
     ),
-    # Viral preset (legacy - use balanced instead)
-    "viral": EffectsPreset(
-        name="Viral",
-        grain_intensity=8,
-        vignette_strength=0.35,
-        contrast_boost=1.10,
-        color_grade_intensity=1.1,
-        zoom_factor=0.005,
-    ),
-    # NEW v6.0: Balanced preset - optimized for viewer experience
+    # Balanced preset - optimized for viewer experience
     "balanced": EffectsPreset(
         name="Balanced",
         grain_intensity=5,           # Minimal grain for clean look
@@ -224,10 +215,13 @@ class PipelineConfig:
     ai_provider: str = "groq"  # "groq" (fast) or "gemini" (quality)
     use_ai_stories: bool = True  # Use AI for story generation
     ai_fallback_to_templates: bool = True  # Fall back to templates if AI fails
+    story_candidate_count: int = 3  # Generate, score, and keep the strongest concept
+    minimum_viral_score: float = 68.0
+    save_viral_audit: bool = True
     
     # Advanced editing settings
     use_multi_asset_editing: bool = True  # Use multiple clips per video
-    num_clip_segments: int = 5  # Number of different clips to use
+    num_clip_segments: int = 8  # More frequent visual changes for Shorts feed retention
     transition_style: str = "mood_based"  # "mood_based", "crossfade", "dip_black", "glitch"
     subtitle_style: str = "kinetic_word_by_word"
     
@@ -235,6 +229,13 @@ class PipelineConfig:
     output_format: str = "mp4"
     extract_thumbnail: bool = True
     thumbnail_timestamp: float = 0.5  # 50% through video
+    content_dir: str = "output/shorts"  # Relative to project root
+    
+    # Asset directories (relative to project root)
+    assets_dir: str = "assets"
+    music_dir: str = "assets/music"
+    sfx_dir: str = "assets/audio/sfx"
+    visuals_dir: str = "assets/visuals"
     
     @classmethod
     def get_video_preset(cls) -> VideoPreset:
@@ -247,78 +248,6 @@ class PipelineConfig:
     @classmethod
     def get_audio_preset(cls) -> AudioPreset:
         return AUDIO_PRESETS[cls.audio_preset]
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# RETENTION CONFIG v6.1 (OPTIMIZED - Scroll-stopping but professional)
-# 
-# Key insight: v6.0 was TOO PASSIVE. Viewers scroll if nothing grabs them.
-# v6.1 restores effective hooks while keeping quality high.
-# ═══════════════════════════════════════════════════════════════════════════════
-class RetentionConfig:
-    """Optimized settings for scroll-stopping viewer retention."""
-    
-    # OPTIMIZED HOOK v6.1 (Scroll-stopping but professional)
-    aggressive_hook_enabled: bool = True    # Enabled - critical for retention
-    hook_duration: float = 0.4              # 0.4s punchy hook
-    hook_flash_enabled: bool = True         # 25% visible brightness
-    hook_shake_enabled: bool = True         # Enabled - subtle but effective
-    hook_rgb_glitch: bool = False           # Disabled - hurts quality
-    hook_color_invert: bool = False         # Disabled
-    hook_text_overlay: bool = True          # Keep for mystery engagement
-    
-    # AUDIO v6.0 - NATURAL
-    start_impact_enabled: bool = True       # Keep for hook
-    start_impact_volume: float = 1.0        # Normal volume
-    tension_riser_enabled: bool = True      # Good for horror
-    reveal_impact_enabled: bool = True      # Good for climax
-    jump_scare_enabled: bool = False        # Disabled - cheap trick
-    heartbeat_enabled: bool = True          # Subtle tension builder
-    pre_reveal_duck_enabled: bool = True    # Good for impact
-    
-    # OPTIMIZED PACING v6.1 - fast enough to retain
-    pattern_interrupts_enabled: bool = True
-    interrupt_base_times: tuple = (2.5, 5.5, 9.0)  # More frequent
-    interrupt_randomize: bool = True
-    interrupt_type: str = "zoom_pulse"     # Visible effect
-    
-    # ACTIVE MOTION (keeps energy high)
-    micro_zoom_enabled: bool = True
-    micro_zoom_interval: float = 1.0        # Every 1s for energy
-    
-    # VISIBLE VISUAL CHANGE
-    forced_visual_change_enabled: bool = True
-    forced_visual_change_interval: float = 2.0  # Every 2s
-    
-    # SUBTLE REVEAL
-    reveal_flash_enabled: bool = True
-    reveal_flash_offset: float = 0.8        # 0.8s before end
-    reveal_glitch_enabled: bool = False     # Disabled
-    
-    # OPTIMIZED PACING v6.1 (fast cuts that retain)
-    aggressive_pacing: bool = True
-    min_clip_duration: float = 0.6          # 0.6s - keeps energy high
-    max_clip_duration: float = 1.5          # 1.5s - don't let clips drag
-    escalation_enabled: bool = True         # Visible escalation
-    
-    # STORY-DRIVEN
-    loop_enabled: bool = True
-    second_person_ending: bool = True       # "It's behind you" - effective
-    rewatch_easter_egg: bool = False        # Disabled - confusing
-
-    # ═══════════════════════════════════════════════════════════════════════
-    # OUTLIER EFFECTS - ALL DISABLED (hurt more than help)
-    # ═══════════════════════════════════════════════════════════════════════
-    hidden_shadow_enabled: bool = False
-    hidden_shadow_probability: float = 0.0
-    
-    subliminal_flash_enabled: bool = False
-    subliminal_flash_probability: float = 0.0
-    subliminal_flash_duration: int = 0
-    
-    hidden_text_enabled: bool = False
-    hidden_text_probability: float = 0.0
-    hidden_text_opacity: int = 0
 
 
 # Convenience exports
