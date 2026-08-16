@@ -239,7 +239,9 @@ config.json
 
 # Backend state and queue files
 backend/queue_state.json
+backend/queue_state.*.json
 backend/*.db
+backend/upload_logs/
 
 # Debug and temporary files
 debug_*.py
