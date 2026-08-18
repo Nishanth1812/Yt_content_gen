@@ -9,6 +9,11 @@ from run_pipeline import build_argument_parser, run_clipnova
 from pipeline.clipnova.commentary import CommentaryScript
 
 
+class _FakeResult:
+    success = True
+    final_videos_dir = Path("unused")
+
+
 class TestClipNovaCli(unittest.TestCase):
     def test_default_mode_remains_shorts(self):
         args = build_argument_parser().parse_args([])
@@ -152,6 +157,28 @@ class TestClipNovaCli(unittest.TestCase):
             self.assertEqual(len(report["accepted"]), 1)
             final_dir = root / "Final Videos"
             self.assertTrue(any(final_dir.glob("*/yt-trending-1_01.mp4")))
+
+    def test_clipnova_resume_parses_run_id(self):
+        args = build_argument_parser().parse_args(
+            ["--mode", "clipnova", "--resume", "20260818_120000_000001"]
+        )
+        self.assertEqual(args.mode, "clipnova")
+        self.assertEqual(args.resume, "20260818_120000_000001")
+
+    def test_clipnova_resume_forwards_run_id(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            with patch(
+                "pipeline.clipnova.runner.run_clipnova_complete",
+                return_value=_FakeResult(),
+            ) as mock_complete:
+                exit_code = run_clipnova(None, content_root=root, resume_run_id="run-x")
+        self.assertEqual(exit_code, 0)
+        mock_complete.assert_called_once_with(
+            clip_list_path=None,
+            content_root=root,
+            resume_run_id="run-x",
+        )
 
     def test_clipnova_processes_reused_clips_on_rerun(self):
         with tempfile.TemporaryDirectory() as temp_dir:
