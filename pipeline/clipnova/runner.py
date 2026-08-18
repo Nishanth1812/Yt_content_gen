@@ -101,12 +101,17 @@ class ClipNovaRunner:
         started = time.time()
         layout = ContentLayout(self.content_root)
         run_paths = layout.ensure_run(self.run_id)
-        manifest = RunManifest.create(
-            self.run_id,
-            layout,
-            {"mode": "clipnova", "clip_list_path": str(clip_list_path) if clip_list_path else None},
-            stages=CLIPNOVA_STAGES,
-        )
+        manifest_path = layout.manifest_path(self.run_id)
+        if manifest_path.exists():
+            manifest = RunManifest.load(manifest_path)
+            print(f"      Resuming run {self.run_id}...")
+        else:
+            manifest = RunManifest.create(
+                self.run_id,
+                layout,
+                {"mode": "clipnova", "clip_list_path": str(clip_list_path) if clip_list_path else None},
+                stages=CLIPNOVA_STAGES,
+            )
         clipnova_root = self.content_root / "ClipNova"
         clipnova_root.mkdir(parents=True, exist_ok=True)
         incoming_dir = clipnova_root / "Incoming"
@@ -175,144 +180,244 @@ class ClipNovaRunner:
         total_commentary = 0
         rendered = 0
         meta_generator = ViralMetadataGenerator()
+        highlight_windows: dict[str, list[HighlightWindow]] = {}
 
         print(f"[3/7] Detecting highlights...")
-        try:
-            begin("highlights")
-            highlight_windows: dict[str, list[HighlightWindow]] = {}
+
+        def _try_resume_highlights() -> dict | None:
+            if not manifest.is_resumable("highlights"):
+                return None
+            windows: dict[str, list[HighlightWindow]] = {}
+            total = 0
             for staged in usable:
-                source = staged.clip
-                highlights = detect_highlights_from_audio(
-                    staged.path,
-                    source.clip_id,
-                    min_duration=float(getattr(self.config, "clipnova_min_highlight_duration", 15.0)),
-                    max_duration=float(getattr(self.config, "clipnova_max_highlight_duration", 60.0)),
-                    max_highlights=int(getattr(self.config, "clipnova_max_highlights", 1)),
-                )
-                if not highlights:
-                    highlights = [HighlightWindow(clip_id=source.clip_id, start=0.0, end=0.0, energy_score=0.0)]
-                highlight_windows[source.clip_id] = highlights
-                total_highlights += len(highlights)
-                save_highlight_windows(highlights, run_paths["scripts"] / f"{source.clip_id}_highlights.json")
-            finish("highlights", {"count": total_highlights})
-        except Exception as error:
-            fail("highlights", error)
-            print(f"      [ERROR] {error}")
-            return self._empty_result(layout, manifest, started)
+                path = run_paths["scripts"] / f"{staged.clip.clip_id}_highlights.json"
+                if not path.exists():
+                    return None
+                data = json.loads(path.read_text(encoding="utf-8"))
+                items = [
+                    HighlightWindow(
+                        **{k: item[k] for k in ("clip_id", "start", "end", "energy_score", "type") if k in item}
+                    )
+                    for item in data.get("highlights", [])
+                ]
+                windows[staged.clip.clip_id] = items
+                total += len(items)
+            return {"windows": windows, "count": total}
+
+        resumed = _try_resume_highlights()
+        if resumed is not None:
+            highlight_windows, total_highlights = resumed["windows"], resumed["count"]
+            print(f"      Reusing completed 'highlights' stage")
+        else:
+            try:
+                begin("highlights")
+                for staged in usable:
+                    source = staged.clip
+                    highlights = detect_highlights_from_audio(
+                        staged.path,
+                        source.clip_id,
+                        min_duration=float(getattr(self.config, "clipnova_min_highlight_duration", 15.0)),
+                        max_duration=float(getattr(self.config, "clipnova_max_highlight_duration", 60.0)),
+                        max_highlights=int(getattr(self.config, "clipnova_max_highlights", 1)),
+                    )
+                    if not highlights:
+                        highlights = [HighlightWindow(clip_id=source.clip_id, start=0.0, end=0.0, energy_score=0.0)]
+                    highlight_windows[source.clip_id] = highlights
+                    total_highlights += len(highlights)
+                    save_highlight_windows(highlights, run_paths["scripts"] / f"{source.clip_id}_highlights.json")
+                finish("highlights", {"count": total_highlights, "directory": str(run_paths["scripts"])})
+            except Exception as error:
+                fail("highlights", error)
+                print(f"      [ERROR] {error}")
+                return self._empty_result(layout, manifest, started)
 
         print(f"[4/7] Generating commentary + voiceover...")
-        try:
-            begin("commentary")
+
+        def _try_resume_commentary() -> int | None:
+            if not manifest.is_resumable("commentary"):
+                return None
+            total = 0
             for staged in usable:
-                source = staged.clip
-                for index, highlight in enumerate(highlight_windows[source.clip_id]):
-                    if bool(getattr(self.config, "clipnova_enable_commentary", True)):
-                        commentary = generate_commentary_script(
-                            source,
-                            highlight,
-                            energy_threshold=float(getattr(self.config, "clipnova_highlight_energy_threshold", 1.5)),
-                            provider=str(getattr(self.config, "clipnova_commentary_provider", "openrouter")),
-                        )
-                        total_commentary += 1
-                        save_commentary(commentary, run_paths["scripts"] / f"{source.clip_id}_{index + 1:02d}_commentary.json")
-                        voiceover_path = run_paths["scripts"] / f"{source.clip_id}_{index + 1:02d}_voiceover.mp3"
-                        print(f"      {source.clip_id}: synthesizing voiceover...")
-                        synthesize_voiceover(
-                            commentary.text,
-                            voiceover_path,
-                            voice=str(getattr(self.config, "clipnova_commentary_voice", "en-US-ChristopherNeural")),
-                        )
-            finish("commentary", {"count": total_commentary})
-        except Exception as error:
-            fail("commentary", error)
-            print(f"      [ERROR] {error}")
-            return self._empty_result(layout, manifest, started)
+                for index, _ in enumerate(highlight_windows[staged.clip.clip_id]):
+                    commentary_path = run_paths["scripts"] / f"{staged.clip.clip_id}_{index + 1:02d}_commentary.json"
+                    voiceover_path = run_paths["scripts"] / f"{staged.clip.clip_id}_{index + 1:02d}_voiceover.mp3"
+                    if not commentary_path.exists() or not voiceover_path.exists():
+                        return None
+                    total += 1
+            return total
+
+        resumed = _try_resume_commentary()
+        if resumed is not None:
+            total_commentary = resumed
+            print(f"      Reusing completed 'commentary' stage")
+        else:
+            try:
+                begin("commentary")
+                for staged in usable:
+                    source = staged.clip
+                    for index, highlight in enumerate(highlight_windows[source.clip_id]):
+                        if bool(getattr(self.config, "clipnova_enable_commentary", True)):
+                            commentary = generate_commentary_script(
+                                source,
+                                highlight,
+                                energy_threshold=float(getattr(self.config, "clipnova_highlight_energy_threshold", 1.5)),
+                                provider=str(getattr(self.config, "clipnova_commentary_provider", "openrouter")),
+                            )
+                            total_commentary += 1
+                            save_commentary(commentary, run_paths["scripts"] / f"{source.clip_id}_{index + 1:02d}_commentary.json")
+                            voiceover_path = run_paths["scripts"] / f"{source.clip_id}_{index + 1:02d}_voiceover.mp3"
+                            print(f"      {source.clip_id}: synthesizing voiceover...")
+                            synthesize_voiceover(
+                                commentary.text,
+                                voiceover_path,
+                                voice=str(getattr(self.config, "clipnova_commentary_voice", "en-US-ChristopherNeural")),
+                            )
+                finish("commentary", {"count": total_commentary, "directory": str(run_paths["scripts"])})
+            except Exception as error:
+                fail("commentary", error)
+                print(f"      [ERROR] {error}")
+                return self._empty_result(layout, manifest, started)
 
         print(f"[5/7] Rendering vertical clips...")
-        try:
-            begin("render")
-            run_dir = run_paths["final"]
+        run_dir = run_paths["final"]
+
+        def _try_resume_render() -> int | None:
+            if not manifest.is_resumable("render"):
+                return None
             for staged in usable:
-                source = staged.clip
-                for index, highlight in enumerate(highlight_windows[source.clip_id]):
-                    print(f"      {source.clip_id}: rendering...")
-                    voiceover_path = run_paths["scripts"] / f"{source.clip_id}_{index + 1:02d}_voiceover.mp3"
-                    if not voiceover_path.exists():
-                        voiceover_path = None
-                    out_path = run_dir / f"{source.clip_id}_{index + 1:02d}.mp4"
-                    hook_text = source.title or f"{source.clip_id} - viral moment"
-                    final = create_viral_gaming_clip(
-                        staged.path,
-                        out_path,
-                        source.clip_id,
-                        highlight=highlight,
-                        hook_text=hook_text,
-                        voiceover_path=voiceover_path,
-                        game_audio_volume=float(getattr(self.config, "clipnova_game_audio_volume", 0.25)),
-                        voice_volume=float(getattr(self.config, "clipnova_commentary_volume", 1.0)),
-                        max_duration=float(getattr(self.config, "clipnova_max_clip_seconds", 59.0)),
-                        target_resolution=tuple(getattr(self.config, "target_resolution", (1080, 1920))),
-                    )
-                    if final == staged.path:
-                        print(f"      Warning: Render failed for {out_path.name}")
-                        continue
-                    rendered += 1
-                    record_used_clip(self.content_root, source)
-            finish("render", {"rendered": rendered})
-        except Exception as error:
-            fail("render", error)
-            print(f"      [ERROR] {error}")
+                for index, _ in enumerate(highlight_windows[staged.clip.clip_id]):
+                    out_path = run_dir / f"{staged.clip.clip_id}_{index + 1:02d}.mp4"
+                    if not out_path.exists():
+                        return None
+            return len(list(run_dir.glob("*.mp4")))
+
+        resumed = _try_resume_render()
+        if resumed is not None:
+            rendered = resumed
+            print(f"      Reusing completed 'render' stage")
+        else:
+            try:
+                begin("render")
+                for staged in usable:
+                    source = staged.clip
+                    for index, highlight in enumerate(highlight_windows[source.clip_id]):
+                        print(f"      {source.clip_id}: rendering...")
+                        voiceover_path = run_paths["scripts"] / f"{source.clip_id}_{index + 1:02d}_voiceover.mp3"
+                        if not voiceover_path.exists():
+                            voiceover_path = None
+                        out_path = run_dir / f"{source.clip_id}_{index + 1:02d}.mp4"
+                        hook_text = source.title or f"{source.clip_id} - viral moment"
+                        final = create_viral_gaming_clip(
+                            staged.path,
+                            out_path,
+                            source.clip_id,
+                            highlight=highlight,
+                            hook_text=hook_text,
+                            voiceover_path=voiceover_path,
+                            game_audio_volume=float(getattr(self.config, "clipnova_game_audio_volume", 0.25)),
+                            voice_volume=float(getattr(self.config, "clipnova_commentary_volume", 1.0)),
+                            max_duration=float(getattr(self.config, "clipnova_max_clip_seconds", 59.0)),
+                            target_resolution=tuple(getattr(self.config, "target_resolution", (1080, 1920))),
+                        )
+                        if final == staged.path:
+                            print(f"      Warning: Render failed for {out_path.name}")
+                            continue
+                        rendered += 1
+                        record_used_clip(self.content_root, source)
+                finish("render", {"rendered": rendered, "directory": str(run_dir)})
+            except Exception as error:
+                fail("render", error)
+                print(f"      [ERROR] {error}")
 
         print(f"[6/7] Packaging output...")
         metadata_saved = 0
-        try:
-            begin("package")
+
+        def _try_resume_package() -> int | None:
+            if not manifest.is_resumable("package"):
+                return None
             for staged in usable:
-                source = staged.clip
-                for index, highlight in enumerate(highlight_windows[source.clip_id]):
-                    out_path = run_dir / f"{source.clip_id}_{index + 1:02d}.mp4"
+                for index, _ in enumerate(highlight_windows[staged.clip.clip_id]):
+                    out_path = run_dir / f"{staged.clip.clip_id}_{index + 1:02d}.mp4"
                     if not out_path.exists():
-                        continue
-                    metadata: ClipMetadata = meta_generator.generate_metadata(
-                        clip_id=out_path.stem,
-                        clip_source=source,
-                        highlights=[highlight],
-                    )
-                    save_metadata(metadata, run_paths["scripts"] / f"{out_path.stem}_metadata.json")
-                    save_metadata_text(metadata, run_dir / f"{out_path.stem}_metadata.txt")
-                    write_clip_report(
-                        run_paths["scripts"] / f"{out_path.stem}_report.json",
-                        source=source,
-                        clip_path=out_path,
-                        highlight=highlight,
-                        metadata=metadata,
-                    )
-                    thumbnail = run_dir / f"{out_path.stem}_thumbnail.jpg"
-                    if extract_clip_thumbnail(out_path, thumbnail):
-                        generate_thumbnail_variants(thumbnail, run_dir, out_path.stem)
-                    _write_post_metadata(run_dir, metadata, out_path, thumbnail)
-                    metadata_saved += 1
-            finish("package", {"count": metadata_saved})
-        except Exception as error:
-            fail("package", error)
-            print(f"      [ERROR] {error}")
+                        return None
+                    stem = out_path.stem
+                    if not (run_paths["scripts"] / f"{stem}_metadata.json").exists():
+                        return None
+                    if not (run_dir / f"{stem}_metadata.txt").exists():
+                        return None
+                    if not (run_dir / f"{stem}_thumbnail.jpg").exists():
+                        return None
+            if not (run_dir / "post_metadata.json").exists():
+                return None
+            return len(list(run_paths["scripts"].glob("*_metadata.json")))
+
+        resumed = _try_resume_package()
+        if resumed is not None:
+            metadata_saved = resumed
+            print(f"      Reusing completed 'package' stage")
+        else:
+            try:
+                begin("package")
+                for staged in usable:
+                    source = staged.clip
+                    for index, highlight in enumerate(highlight_windows[source.clip_id]):
+                        out_path = run_dir / f"{source.clip_id}_{index + 1:02d}.mp4"
+                        if not out_path.exists():
+                            continue
+                        metadata: ClipMetadata = meta_generator.generate_metadata(
+                            clip_id=out_path.stem,
+                            clip_source=source,
+                            highlights=[highlight],
+                        )
+                        save_metadata(metadata, run_paths["scripts"] / f"{out_path.stem}_metadata.json")
+                        save_metadata_text(metadata, run_dir / f"{out_path.stem}_metadata.txt")
+                        write_clip_report(
+                            run_paths["scripts"] / f"{out_path.stem}_report.json",
+                            source=source,
+                            clip_path=out_path,
+                            highlight=highlight,
+                            metadata=metadata,
+                        )
+                        thumbnail = run_dir / f"{out_path.stem}_thumbnail.jpg"
+                        if extract_clip_thumbnail(out_path, thumbnail):
+                            generate_thumbnail_variants(thumbnail, run_dir, out_path.stem)
+                        _write_post_metadata(run_dir, metadata, out_path, thumbnail)
+                        metadata_saved += 1
+                finish("package", {"count": metadata_saved, "directory": str(run_dir)})
+            except Exception as error:
+                fail("package", error)
+                print(f"      [ERROR] {error}")
 
         print(f"[7/7] Validating output...")
         qa_record = {"passed": False, "reason": "no rendered clips", "duration": None, "resolution": None, "fps": None, "audio": False}
-        try:
-            begin("qa")
-            rendered_clips = sorted(run_dir.glob("*.mp4"))
-            if rendered_clips:
-                qa_record = validate_clipnova_output(
-                    rendered_clips[0],
-                    max_duration=float(getattr(self.config, "clipnova_max_clip_seconds", 59.0)),
-                    target_resolution=tuple(getattr(self.config, "target_resolution", (1080, 1920))),
-                )
-            atomic_write_json(run_dir / "qa_report.json", qa_record)
-            finish("qa", qa_record)
-        except Exception as error:
-            fail("qa", error)
-            print(f"      Warning: QA skipped: {error}")
+
+        def _try_resume_qa() -> dict | None:
+            if not manifest.is_resumable("qa"):
+                return None
+            qa_path = run_dir / "qa_report.json"
+            if not qa_path.exists() or not list(run_dir.glob("*.mp4")):
+                return None
+            return json.loads(qa_path.read_text(encoding="utf-8"))
+
+        resumed = _try_resume_qa()
+        if resumed is not None:
+            qa_record = resumed
+            print(f"      Reusing completed 'qa' stage")
+        else:
+            try:
+                begin("qa")
+                rendered_clips = sorted(run_dir.glob("*.mp4"))
+                if rendered_clips:
+                    qa_record = validate_clipnova_output(
+                        rendered_clips[0],
+                        max_duration=float(getattr(self.config, "clipnova_max_clip_seconds", 59.0)),
+                        target_resolution=tuple(getattr(self.config, "target_resolution", (1080, 1920))),
+                    )
+                atomic_write_json(run_dir / "qa_report.json", qa_record)
+                finish("qa", {"record": qa_record, "path": str(run_dir / "qa_report.json")})
+            except Exception as error:
+                fail("qa", error)
+                print(f"      Warning: QA skipped: {error}")
 
         total_time = time.time() - started
         manifest.data["outputs"] = {"video_dir": str(run_dir), "qa": qa_record}
