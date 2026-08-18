@@ -211,18 +211,6 @@ class RunManifest:
                 "stages": stages_data,
             },
         )
-        return cls(
-            run_id,
-            layout,
-            {
-                "schema_version": 1,
-                "run_id": run_id,
-                "created_at": utc_now(),
-                "updated_at": utc_now(),
-                "inputs": dict(inputs or {}),
-                "stages": stages,
-            },
-        )
 
     @classmethod
     def load(cls, path: str | Path) -> "RunManifest":

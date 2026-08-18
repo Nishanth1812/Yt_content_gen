@@ -48,6 +48,7 @@ class TestGenerateThumbnailVariants(unittest.TestCase):
             base = root / "base.jpg"
             Image.new("RGB", (100, 100), (30, 30, 30)).save(base)
             with (
+                patch("shutil.which", return_value="ffmpeg"),
                 patch.object(Path, "exists", return_value=True),
                 patch("subprocess.run", return_value=type("R", (), {"returncode": 0, "stderr": b""})()),
             ):

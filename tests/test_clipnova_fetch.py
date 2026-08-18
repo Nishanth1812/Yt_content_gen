@@ -1,5 +1,6 @@
 """Offline tests for ClipNova trending clip auto-discovery."""
 
+import contextlib
 import io
 import json
 import os
@@ -126,10 +127,12 @@ class TestYouTubeFetch(unittest.TestCase):
             )
             return [ClipSource(clip_id="used", download_url="https://www.youtube.com/watch?v=used1", title="Used"), fresh]
 
+        buffer = io.StringIO()
         with (
             patch("pipeline.clipnova.fetch._load_env"),
             patch.dict("os.environ", {"TWITCH_CLIENT_ID": "", "TWITCH_CLIENT_SECRET": ""}, clear=False),
             patch("pipeline.clipnova.fetch._fetch_youtube", _fake_fetch_youtube),
+            contextlib.redirect_stdout(buffer),
         ):
             sources = fetch_trending_sources(
                 max_clips=3,

@@ -5,7 +5,6 @@ picked twice across runs. Only successfully rendered clips are recorded.
 """
 
 import json
-import os
 from pathlib import Path
 
 from pipeline.artifacts import atomic_write_json
@@ -33,7 +32,7 @@ def load_used_clip_keys(content_root: str | Path) -> set[str]:
         payload = json.loads(path.read_text(encoding="utf-8"))
         keys = payload.get("clips", [])
         return {str(item["key"]) for item in keys if isinstance(item, dict) and item.get("key")}
-    except (OSError, ValueError, TypeError):
+    except (AttributeError, OSError, ValueError, TypeError):
         return set()
 
 
@@ -55,7 +54,7 @@ def record_used_clip(content_root: str | Path, source: ClipSource) -> None:
             existing_keys = {item.get("key") for item in records}
             if key not in existing_keys:
                 records.append({"key": key, "clip_id": source.clip_id, "title": source.title})
-        except (OSError, ValueError, TypeError):
+        except (AttributeError, OSError, ValueError, TypeError):
             records = [{"key": key, "clip_id": source.clip_id, "title": source.title}]
 
     atomic_write_json(
