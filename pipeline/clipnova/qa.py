@@ -65,18 +65,24 @@ def validate_clipnova_output(
             "audio": False,
         }
 
-    fields = result.stdout.decode("utf-8", errors="replace").strip().split(",")
+    lines = result.stdout.decode("utf-8", errors="replace").strip().splitlines()
     duration = None
     resolution = None
     fps = None
-    if len(fields) >= 4:
-        try:
-            duration = float(fields[0])
-            resolution = (int(fields[1]), int(fields[2]))
-            parts = fields[3].split("/")
-            fps = float(parts[0]) / float(parts[1]) if len(parts) == 2 else float(parts[0])
-        except (ValueError, ZeroDivisionError):
-            pass
+    for line in lines:
+        fields = line.split(",")
+        if len(fields) >= 3:
+            try:
+                resolution = (int(fields[0]), int(fields[1]))
+                parts = fields[2].split("/")
+                fps = float(parts[0]) / float(parts[1]) if len(parts) == 2 else float(parts[0])
+            except (ValueError, ZeroDivisionError):
+                pass
+        elif len(fields) == 1:
+            try:
+                duration = float(fields[0])
+            except ValueError:
+                pass
 
     audio_result = subprocess.run(
         [
