@@ -193,13 +193,16 @@ class ClipNovaRunner:
                 path = run_paths["scripts"] / f"{staged.clip.clip_id}_highlights.json"
                 if not path.exists():
                     return None
-                data = json.loads(path.read_text(encoding="utf-8"))
-                items = [
-                    HighlightWindow(
-                        **{k: item[k] for k in ("clip_id", "start", "end", "energy_score", "type") if k in item}
-                    )
-                    for item in data.get("highlights", [])
-                ]
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    items = [
+                        HighlightWindow(
+                            **{k: item[k] for k in ("clip_id", "start", "end", "energy_score", "type") if k in item}
+                        )
+                        for item in data.get("highlights", [])
+                    ]
+                except (json.JSONDecodeError, TypeError, ValueError, KeyError):
+                    return None
                 windows[staged.clip.clip_id] = items
                 total += len(items)
             return {"windows": windows, "count": total}
@@ -397,7 +400,10 @@ class ClipNovaRunner:
             qa_path = run_dir / "qa_report.json"
             if not qa_path.exists() or not list(run_dir.glob("*.mp4")):
                 return None
-            return json.loads(qa_path.read_text(encoding="utf-8"))
+            try:
+                return json.loads(qa_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, TypeError, ValueError, KeyError):
+                return None
 
         resumed = _try_resume_qa()
         if resumed is not None:
