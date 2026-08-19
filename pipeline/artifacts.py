@@ -267,6 +267,28 @@ class RunManifest:
             record.get("artifact")
         )
 
+    def is_audio_resumable(self) -> bool:
+        """Reuse audio only when new runs also persisted measured timing.
+
+        Manifests created before segmented narration had no timing key. Those
+        legacy one-track artifacts remain resumable for backward compatibility.
+        """
+        if not self.is_resumable("audio"):
+            return False
+        artifact = self.data["stages"]["audio"].get("artifact")
+        if not isinstance(artifact, Mapping):
+            return False
+        if "audio_timeline" not in artifact:
+            return True
+        timeline = artifact.get("audio_timeline")
+        if not isinstance(timeline, Mapping):
+            return False
+        try:
+            duration = float(timeline.get("duration_seconds", 0.0))
+        except (TypeError, ValueError):
+            return False
+        return duration > 0.0 and isinstance(timeline.get("segments"), list)
+
     def write(self) -> Path:
         path = self.layout.manifest_path(self.run_id)
         return atomic_write_json(path, self.data)

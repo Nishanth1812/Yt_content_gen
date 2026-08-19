@@ -32,6 +32,17 @@ class TimedNarrationSegment:
             "source_path": self.source_path,
         }
 
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "TimedNarrationSegment":
+        return cls(
+            segment_id=str(payload.get("id", payload.get("segment_id", ""))),
+            start=float(payload.get("start", 0.0)),
+            end=float(payload.get("end", 0.0)),
+            emotion=str(payload.get("emotion", "neutral")),
+            beat_role=str(payload.get("beat_role", "body")),
+            source_path=str(payload.get("source_path", "")),
+        )
+
 
 @dataclass(frozen=True)
 class AudioTimeline:
@@ -43,6 +54,20 @@ class AudioTimeline:
             "duration_seconds": self.duration_seconds,
             "segments": [segment.to_dict() for segment in self.segments],
         }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any] | None) -> "AudioTimeline | None":
+        if not isinstance(payload, Mapping):
+            return None
+        segments = tuple(
+            TimedNarrationSegment.from_dict(item)
+            for item in payload.get("segments", ())
+            if isinstance(item, Mapping)
+        )
+        return cls(
+            duration_seconds=float(payload.get("duration_seconds", 0.0)),
+            segments=segments,
+        )
 
 
 def build_audio_timeline(
