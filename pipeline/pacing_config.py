@@ -27,11 +27,11 @@ PACING_PRESETS = {
         'max_clip_duration': 1.5,
         'first_half_pace': 0.7,
         'second_half_pace': 1.2,
-        'pattern_interrupt_base_times': [2.0, 4.5, 7.0, 9.5],
-        'micro_zoom_interval': 0.9,
-        'micro_zoom_amount': 0.03,
+        'pattern_interrupt_base_times': [2.5, 6.5, 10.0],
+        'micro_zoom_interval': 1.2,
+        'micro_zoom_amount': 0.02,
         'tension_pulse_enabled': True,
-        'tension_pulse_amount': 1.03,
+        'tension_pulse_amount': 1.02,
     },
 
     # ══════════════════════════════════════════════════════════════
@@ -70,11 +70,11 @@ PACING_PRESETS = {
         'max_clip_duration': 1.8,
         'first_half_pace': 0.8,
         'second_half_pace': 1.3,
-        'pattern_interrupt_base_times': [2.5, 5.0, 7.5, 10.0],
-        'micro_zoom_interval': 0.7,
-        'micro_zoom_amount': 0.04,
+        'pattern_interrupt_base_times': [3.0, 7.0, 11.0],
+        'micro_zoom_interval': 1.1,
+        'micro_zoom_amount': 0.025,
         'tension_pulse_enabled': True,
-        'tension_pulse_amount': 1.04,
+        'tension_pulse_amount': 1.025,
     },
 
     # Default fallback
@@ -83,11 +83,11 @@ PACING_PRESETS = {
         'max_clip_duration': 1.2,
         'first_half_pace': 0.6,
         'second_half_pace': 1.0,
-        'pattern_interrupt_base_times': [1.5, 3.5, 6.0, 8.5],
-        'micro_zoom_interval': 0.8,
-        'micro_zoom_amount': 0.03,
+        'pattern_interrupt_base_times': [2.5, 6.5],
+        'micro_zoom_interval': 1.2,
+        'micro_zoom_amount': 0.02,
         'tension_pulse_enabled': True,
-        'tension_pulse_amount': 1.03,
+        'tension_pulse_amount': 1.02,
     },
 }
 

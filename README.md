@@ -30,6 +30,38 @@ OPENROUTER_FALLBACK_MODEL=z-ai/glm-5.2:free
 OPENROUTER_FALLBACK_MODEL_2=nvidia/nemotron-3.5-lightning:free
 ```
 
+### PlotFlicks narration and emotional delivery
+
+PlotFlicks defaults to the OpenRouter audio endpoint with Fish Audio S2.1 Pro
+Free. Add the key above and configure the voice layer in `.env`:
+
+```text
+PLOTFLICKS_TTS_PROVIDER=openrouter
+OPENROUTER_TTS_MODEL=fish-audio/s2.1-pro-free:free
+OPENROUTER_TTS_RESPONSE_FORMAT=mp3
+# Optional: a short reference clip and its transcript for supported providers
+OPENROUTER_TTS_REFERENCE_AUDIO=
+OPENROUTER_TTS_REFERENCE_TEXT=
+```
+
+The production order is segmented Fish narration, measured timing, beat-driven
+visuals/captions, and render QA. When OpenRouter is unavailable, the fallback
+order is Chatterbox and then Edge-TTS. A run stores the selected story contract
+and `performance_plan.json` under `Scripts/<run_id>/`; the audio timeline,
+provider, model, cache status, and fallback status are recorded in the manifest
+and QA report. Missing reference audio is optional and does not block the
+standard voice path.
+
+The viral score is a prioritization hypothesis, not a promise of reach. Review
+the hook, retention risks, comments prompt, and QA report across multiple runs;
+do not relax safety or timing gates to chase one metric.
+
+If Fish requests fail, first check `OPENROUTER_API_KEY`, model availability, and
+rate limits. If compressed audio cannot be measured, install/repair FFmpeg so
+pydub can probe it; WAV output remains the simplest diagnostic format. The
+pipeline preserves a legacy one-track resume path, while new segmented audio
+artifacts are reused only when their timing summary is present.
+
 The startup check prints only whether each provider is configured and how
 many keys were detected; it never prints key values. `OPENROUTER_API_KEY_2`
 and `GEMINI_API_KEY_2` remain supported for future backups.
@@ -59,6 +91,7 @@ Content/
     runs/<run_id>/
   Scripts/<run_id>/
     selected_script.json
+    performance_plan.json
     candidates.json
     prompt_snapshot.txt
   Final Videos/<run_id>/

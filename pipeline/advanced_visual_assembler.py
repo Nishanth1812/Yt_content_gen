@@ -133,8 +133,8 @@ VIRAL_CONFIG = {
     'hook_duration': 0.5,              # 0.5s punch (was 0.4s) — more time to register
     'hook_zoom_start': 1.25,           # 25% zoom (was 15%) — dramatic punch-in
     'hook_zoom_end': 1.02,             # Residual zoom to maintain energy
-    'hook_brightness_flash': 1.35,     # 35% pop (was 25%) — eye-catching
-    'hook_flash_duration': 0.12,       # 120ms flash (was 100ms)
+    'hook_brightness_flash': 1.20,     # restrained 20% pop for mobile clarity
+    'hook_flash_duration': 0.08,       # short enough to read as a cue, not a glitch
     
     # Aggressive shake for scroll-stopping
     'hook_shake_enabled': True,
@@ -158,7 +158,7 @@ VIRAL_CONFIG = {
     # AGGRESSIVE RETENTION v7.0 (Catch drop-off early and often)
     # ═══════════════════════════════════════════════════════════════════════════
     'pattern_interrupt_enabled': True,
-    'pattern_interrupt_base_times': [1.5, 3.5, 6.0, 8.5],  # Earlier + more frequent
+    'pattern_interrupt_base_times': [2.5, 6.5],  # Two deliberate resets, not constant motion
     'pattern_interrupt_randomize': True,
     'pattern_interrupt_randomize_range': 0.4,               # Tighter variation
     'pattern_interrupt_type': 'zoom_pulse',                 # Visible effect
@@ -166,17 +166,17 @@ VIRAL_CONFIG = {
     
     # Micro-zooms — active retinal engagement
     'micro_zoom_enabled': True,
-    'micro_zoom_interval': 0.8,         # Every 0.8s (was 1.0s) — more energy
-    'micro_zoom_amount': 1.03,          # 3% pulse (was 2%) — more visible
+    'micro_zoom_interval': 1.2,
+    'micro_zoom_amount': 1.02,
     
     # Tension pulse for pattern interrupts
     'tension_pulse_enabled': True,
-    'tension_pulse_amount': 1.04,
+    'tension_pulse_amount': 1.02,
     
     # Reveal effect — punchy but professional
     'reveal_flash_enabled': True,
-    'reveal_flash_intensity': 1.3,      # 30% flash (was 20%)
-    'reveal_flash_offset': 1.0,         # 1.0s before end (was 0.8s)
+    'reveal_flash_intensity': 1.15,
+    'reveal_flash_offset': 0.6,
     'reveal_glitch_enabled': False,
     'reveal_glitch_duration': 0.0,
     
@@ -628,7 +628,14 @@ def apply_pattern_interrupt(frame: np.ndarray, t: float, total_duration: float,
     return frame
 
 
-def apply_reveal_flash(frame: np.ndarray, t: float, total_duration: float) -> np.ndarray:
+def apply_reveal_flash(
+    frame: np.ndarray,
+    t: float,
+    total_duration: float,
+    *,
+    enabled: bool = True,
+    reveal_time: float | None = None,
+) -> np.ndarray:
     """
     Apply brightness flash before the twist reveal (end of video).
     Heightens impact of the final moment.
@@ -641,10 +648,14 @@ def apply_reveal_flash(frame: np.ndarray, t: float, total_duration: float) -> np
     Returns:
         Frame with flash if near reveal
     """
-    if not VIRAL_CONFIG['reveal_flash_enabled']:
+    if not enabled or not VIRAL_CONFIG['reveal_flash_enabled']:
         return frame
-    
-    reveal_time = total_duration - VIRAL_CONFIG['reveal_flash_offset']
+
+    reveal_time = (
+        total_duration - VIRAL_CONFIG['reveal_flash_offset']
+        if reveal_time is None
+        else float(reveal_time)
+    )
     if reveal_time < 0:  # Video too short for reveal flash
         return frame
     flash_duration = 0.3
@@ -1587,7 +1598,8 @@ def assemble_advanced_video(
     clips: List[ClipSegment],
     output_path: str,
     audio_path: str = None,
-    archetype_name: str = "Unknown"
+    archetype_name: str = "Unknown",
+    edit_timeline=None,
 ) -> str:
     """
     Assemble VIRAL video from multiple clip segments with retention-grabbing effects.

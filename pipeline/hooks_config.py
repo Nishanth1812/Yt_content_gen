@@ -21,14 +21,14 @@ HOOK_CONFIGS = {
     # UNSETTLING MYSTERY - Extended curiosity hook
     # ══════════════════════════════════════════════════════════════
     'Unsettling Mystery': {
-        'hook_duration': 0.8,
+        'hook_duration': 0.6,
         'hook_zoom_start': 1.25,
         'hook_zoom_end': 1.02,
         'hook_brightness_flash': 1.35,
         'hook_flash_duration': 0.12,
-        'hook_shake_enabled': True,
-        'hook_shake_duration': 0.35,
-        'hook_shake_intensity': 12,
+        'hook_shake_enabled': False,
+        'hook_shake_duration': 0.0,
+        'hook_shake_intensity': 0,
     },
 
     # ══════════════════════════════════════════════════════════════
@@ -63,14 +63,14 @@ HOOK_CONFIGS = {
     # DARK PSYCHOLOGY - Measured, suspenseful
     # ═══════════════════════════════════════════════════════════════
     'Dark Psychology': {
-        'hook_duration': 0.7,
+        'hook_duration': 0.6,
         'hook_zoom_start': 1.22,
         'hook_zoom_end': 1.03,
         'hook_brightness_flash': 1.32,
         'hook_flash_duration': 0.10,
-        'hook_shake_enabled': True,
-        'hook_shake_duration': 0.30,
-        'hook_shake_intensity': 8,
+        'hook_shake_enabled': False,
+        'hook_shake_duration': 0.0,
+        'hook_shake_intensity': 0,
     },
 
     # Default fallback
