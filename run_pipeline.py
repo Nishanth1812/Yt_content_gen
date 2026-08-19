@@ -59,10 +59,24 @@ def _generate_visual_queries(
         "creepy_story":            ["empty house", "dark bedroom", "creepy stairs", "basement door"],
     }
 
-    queries: list[str] = list(category_queries.get(category, ["dark atmosphere", "moody landscape"]))
-
+    category_queries_list = list(
+        category_queries.get(category, ["dark atmosphere", "moody landscape"])
+    )
     clean_trend = " ".join(str(trend_topic or "").split()).strip()
-    if clean_trend:
+    performance_plan = getattr(story, "performance_plan", None)
+    performance_queries: list[str] = []
+    for beat in getattr(performance_plan, "visual_beats", ()) or ():
+        if not isinstance(beat, dict):
+            continue
+        query = " ".join(str(beat.get("query", "")).split()).strip()
+        if query and query.lower() not in {item.lower() for item in performance_queries}:
+            performance_queries.append(query)
+    if performance_queries:
+        queries = performance_queries + ([clean_trend] if clean_trend else []) + category_queries_list
+    else:
+        queries = category_queries_list
+
+    if clean_trend and not performance_queries:
         # The exact selected trend leads visual search so assets match the
         # subject rather than only matching a broad category mood.
         queries.insert(0, clean_trend)
@@ -77,7 +91,10 @@ def _generate_visual_queries(
         main_topic = max(set(topic_words), key=topic_words.count)
         # Keep the selected viral topic as the first query. Script-derived
         # nouns are useful refinements, but must never displace the trend lock.
-        queries.insert(1 if clean_trend else 0, main_topic.lower())
+        if performance_queries:
+            queries.append(main_topic.lower())
+        else:
+            queries.insert(1 if clean_trend else 0, main_topic.lower())
 
     # Mood-based refinement
     mood_cues = {
@@ -89,7 +106,14 @@ def _generate_visual_queries(
     if mood in mood_cues:
         queries.append(mood_cues[mood])
 
-    return queries[:5]
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for query in queries:
+        normalized = query.strip().lower()
+        if normalized and normalized not in seen:
+            deduped.append(query)
+            seen.add(normalized)
+    return deduped[:5]
 
 
 def clamp_thumbnail_timestamp(duration: float, timestamp: float) -> float:
@@ -672,6 +696,12 @@ def main():
         "candidate_count": len(story_candidates),
     }
     atomic_write_json(run_paths["scripts"] / "selected_script.json", script_payload)
+    performance_plan = getattr(story, "performance_plan", None)
+    if performance_plan is not None:
+        atomic_write_json(
+            run_paths["scripts"] / "performance_plan.json",
+            performance_plan.to_dict(),
+        )
     atomic_write_json(
         run_paths["scripts"] / "candidates.json",
         {
@@ -714,6 +744,11 @@ def main():
             "scripts",
             {
                 "directory": str(run_paths["scripts"]),
+                "performance_plan": (
+                    str(run_paths["scripts"] / "performance_plan.json")
+                    if performance_plan is not None
+                    else None
+                ),
                 "content_quality": content_quality.passed,
             },
         )
@@ -799,17 +834,21 @@ def main():
     audio_artifact = manifest.data["stages"]["audio"].get("artifact")
     resume_audio = bool(
         args.resume
-        and manifest.is_resumable("audio")
+        and manifest.is_audio_resumable()
         and isinstance(audio_artifact, dict)
         and audio_artifact.get("path")
     )
+    audio_timeline = None
     if not resume_audio:
         begin_stage("audio")
     try:
         if resume_audio:
             audio_path_str = audio_artifact["path"]
             audio_duration = float(audio_artifact.get("duration_seconds", story.duration_seconds))
-            audio_stages = {"cache_hit": True, "resumed": True}
+            audio_stages = dict(audio_artifact)
+            audio_stages.update({"cache_hit": True, "resumed": True})
+            from pipeline.audio.timeline import AudioTimeline
+            audio_timeline = AudioTimeline.from_dict(audio_artifact.get("audio_timeline"))
             print(f"      Reused rendered audio: {Path(audio_path_str).name}")
         else:
             from pipeline.audio.processor import process_audio
@@ -822,7 +861,10 @@ def main():
                 config=config,
                 music_mood=getattr(story, "music_mood", getattr(archetype, "music_mood", "tense")),
                 output_dir=str(run_paths["assets"]),
+                performance_plan=getattr(story, "performance_plan", None),
             )
+            from pipeline.audio.timeline import AudioTimeline
+            audio_timeline = AudioTimeline.from_dict(audio_stages.get("audio_timeline"))
         if not audio_path_str:
             raise RuntimeError("Audio generation produced no output file")
 
@@ -845,6 +887,7 @@ def main():
                 story.subtitle_script,
                 old_duration,
                 audio_duration,
+                timeline=audio_timeline,
             )
             if abs(old_duration - audio_duration) > 0.1:
                 scale_factor = audio_duration / old_duration
@@ -852,7 +895,14 @@ def main():
         
         story.duration_seconds = audio_duration
         if not resume_audio:
-            finish_stage("audio", {"path": str(audio_path), "duration_seconds": audio_duration})
+            finish_stage(
+                "audio",
+                {
+                    "path": str(audio_path),
+                    "duration_seconds": audio_duration,
+                    **audio_stages,
+                },
+            )
 
     except Exception as e:
         fail_stage("audio", e)
@@ -1088,7 +1138,24 @@ def main():
     begin_stage("qa")
     try:
         result = validate_output(story, str(output_path), constraints, config)
-        overall_passed = result.passed and content_quality.passed
+        from pipeline.audio.qa import validate_audio_artifact, validate_timeline_bounds
+        from pipeline.audio.timeline import AudioTimeline
+
+        audio_qa = validate_audio_artifact(audio_path, audio_duration)
+        timeline_for_qa = audio_timeline or AudioTimeline(
+            duration_seconds=audio_duration,
+            segments=(),
+        )
+        timeline_qa = validate_timeline_bounds(
+            timeline_for_qa,
+            story.subtitle_script,
+        )
+        overall_passed = (
+            result.passed
+            and content_quality.passed
+            and audio_qa.passed
+            and timeline_qa.passed
+        )
         if overall_passed:
             print(f"      Validation: PASSED ✓")
         else:
@@ -1096,6 +1163,10 @@ def main():
                 print(f"      Technical validation: WARNING - {result.reason}")
             if not content_quality.passed:
                 print(f"      Content validation: WARNING - {content_quality.reason}")
+            if not audio_qa.passed:
+                print(f"      Audio validation: WARNING - {audio_qa.reason}")
+            if not timeline_qa.passed:
+                print(f"      Timeline validation: WARNING - {timeline_qa.reason}")
         atomic_write_json(
             short_dir / "qa_report.json",
             {
@@ -1105,6 +1176,22 @@ def main():
                     "passed": content_quality.passed,
                     "reason": content_quality.reason,
                 },
+                "audio": {
+                    "passed": audio_qa.passed,
+                    "reason": audio_qa.reason,
+                    "measured_duration": audio_qa.measured_duration,
+                    "loudness_measured": audio_qa.loudness_measured,
+                },
+                "timeline": {
+                    "passed": timeline_qa.passed,
+                    "reason": timeline_qa.reason,
+                },
+                "tts": {
+                    "provider": audio_stages.get("tts_provider", ""),
+                    "model": audio_stages.get("tts_model", ""),
+                    "fallback_used": bool(audio_stages.get("fallback_used", False)),
+                    "cache_hit": bool(audio_stages.get("cache_hit", False)),
+                },
             },
         )
         finish_stage(
@@ -1113,6 +1200,8 @@ def main():
                 "passed": overall_passed,
                 "technical": result.reason,
                 "content": content_quality.reason,
+                "audio": audio_qa.reason,
+                "timeline": timeline_qa.reason,
             },
         )
     except Exception as e:
