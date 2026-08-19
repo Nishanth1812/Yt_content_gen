@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any, Optional, Tuple, Dict
 
 from core.config import PipelineConfig
-from core.api_keys import openrouter_keys
 from pipeline.artifacts import content_hash, file_hash, atomic_write_json
 from pipeline.audio.openrouter_tts import (
     OpenRouterTTSConfig,
@@ -36,6 +35,25 @@ from pipeline.audio_generator import generate_enhanced_audio
 from pipeline.chatterbox_audio_generator import generate_enhanced_chatterbox_audio
 from pipeline.audio_sfx_mixer import mix_audio_for_video
 from pipeline.background_music_mixer import add_background_music
+
+
+def _configured_openrouter_key() -> str:
+    """Read the provider key without coupling audio to the global key-ring module."""
+    return str(os.getenv("OPENROUTER_API_KEY", "") or "").strip()
+
+
+class _OpenRouterEnvKeys:
+    @property
+    def has_keys(self) -> bool:
+        return bool(_configured_openrouter_key())
+
+    def current(self) -> str:
+        return _configured_openrouter_key()
+
+
+def openrouter_keys() -> _OpenRouterEnvKeys:
+    """Compatibility seam for callers/tests that patch the old provider hook."""
+    return _OpenRouterEnvKeys()
 
 
 class AudioProcessor:
@@ -235,7 +253,7 @@ class AudioProcessor:
             output_path = str(out_dir / f"openrouter_{suffix}.{extension}")
             try:
                 result = OpenRouterTTSProvider(
-                    api_key=openrouter_keys().current() or "",
+                    api_key=openrouter_keys().current(),
                     config=tts_config,
                 ).synthesize(text, output_path)
                 self._tts_metadata = {
@@ -292,7 +310,7 @@ class AudioProcessor:
         suffix: str,
     ) -> Tuple[str, float]:
         """Synthesize emotional beats separately so timing remains measurable."""
-        key = openrouter_keys().current() or ""
+        key = openrouter_keys().current()
         provider = OpenRouterTTSProvider(api_key=key, config=tts_config)
         extension = "wav" if tts_config.response_format == "wav" else "mp3"
         paths: dict[str, Path] = {}
