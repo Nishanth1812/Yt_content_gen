@@ -10,6 +10,14 @@ from typing import Any, Mapping
 _SENTENCE_PATTERN = re.compile(r"(?<=[.!?])\s+")
 _MAX_PAUSE_SECONDS = 2.0
 _BEAT_ROLES = {"hook", "setup", "escalation", "turn", "reveal", "reframe"}
+_FALLBACK_CUES = {
+    "hook": ("curious, hushed", "measured", 0.65, 0.0, 0.12),
+    "setup": ("observational", "natural", 0.40, 0.0, 0.05),
+    "escalation": ("uneasy, increasingly urgent", "tight", 0.70, 0.0, 0.08),
+    "turn": ("suddenly alarmed", "sharper", 0.82, 0.04, 0.10),
+    "reveal": ("quietly horrified", "slow, deliberate", 0.92, 0.08, 0.18),
+    "reframe": ("low, reflective", "softly deliberate", 0.68, 0.06, 0.0),
+}
 
 
 @dataclass(frozen=True)
@@ -165,7 +173,11 @@ def _fallback_segments(narration: str) -> tuple[NarrationSegment, ...]:
         NarrationSegment(
             segment_id=f"segment_{index + 1:02d}",
             text=sentence,
-            emotion="neutral",
+            emotion=_FALLBACK_CUES[role_for(index)][0],
+            delivery=_FALLBACK_CUES[role_for(index)][1],
+            intensity=_FALLBACK_CUES[role_for(index)][2],
+            pause_before=_FALLBACK_CUES[role_for(index)][3],
+            pause_after=_FALLBACK_CUES[role_for(index)][4],
             beat_role=role_for(index),
         )
         for index, sentence in enumerate(sentences)

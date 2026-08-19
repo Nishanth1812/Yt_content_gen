@@ -54,6 +54,9 @@ class TestPerformancePlan(unittest.TestCase):
         self.assertEqual(len(plan.segments), 2)
         self.assertEqual(plan.segments[0].beat_role, "hook")
         self.assertEqual(plan.segments[1].beat_role, "reveal")
+        self.assertNotEqual(plan.segments[0].emotion, "neutral")
+        self.assertGreater(plan.segments[1].intensity, plan.segments[0].intensity)
+        self.assertIn("[", plan.segments[0].cue_text())
 
     def test_invalid_plan_reports_empty_segment(self):
         plan = build_performance_plan(

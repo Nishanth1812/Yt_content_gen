@@ -1,6 +1,8 @@
 from dataclasses import dataclass, field
 from typing import Optional, List, Tuple
 
+from pipeline.performance_plan import PerformancePlan
+
 
 @dataclass
 class StoryBlueprint:
@@ -94,3 +96,10 @@ class StoryOutput:
     comment_bait: str = ""
     loop_trigger: str = ""
     concrete_detail: str = ""
+    concept: str = ""
+    audience_promise: str = ""
+    trend_topic: str = ""
+    visual_beats: list = field(default_factory=list)
+    audio_direction: str = ""
+    self_critique: dict = field(default_factory=dict)
+    performance_plan: Optional[PerformancePlan] = None
