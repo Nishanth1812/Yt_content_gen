@@ -214,6 +214,28 @@ def build_performance_plan(
     )
 
 
+def ensure_performance_plan(story: Any) -> PerformancePlan:
+    """Attach a deterministic performance plan to legacy story objects."""
+    existing = getattr(story, "performance_plan", None)
+    if isinstance(existing, PerformancePlan):
+        return existing
+
+    narration = str(getattr(story, "voice_script", "") or "")
+    plan = build_performance_plan({}, narration)
+    visual_beats = tuple(
+        dict(beat)
+        for beat in (getattr(story, "visual_beats", ()) or ())
+        if isinstance(beat, Mapping)
+    )
+    plan = replace(
+        plan,
+        visual_beats=visual_beats,
+        loop_trigger=str(getattr(story, "loop_trigger", "") or "").strip(),
+    )
+    setattr(story, "performance_plan", plan)
+    return plan
+
+
 def validate_performance_plan(plan: PerformancePlan | None) -> PlanValidationResult:
     if plan is None or not plan.segments:
         return PlanValidationResult(False, "Performance plan has no narration segments", ("segments",))

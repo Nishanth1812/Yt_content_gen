@@ -629,6 +629,8 @@ def main():
         constraints,
         required_trend=primary_trend,
     )
+    from pipeline.performance_plan import ensure_performance_plan
+    ensure_performance_plan(story)
     print("      Candidate scores:")
     for index, (_, audit) in enumerate(scored_candidates, start=1):
         print(f"        #{index}: {audit.score:.1f}/100 ({audit.grade})")

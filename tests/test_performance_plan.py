@@ -1,9 +1,11 @@
 """Tests for the PlotFlicks narrative performance contract."""
 
 import unittest
+from types import SimpleNamespace
 
 from pipeline.performance_plan import (
     build_performance_plan,
+    ensure_performance_plan,
     validate_performance_plan,
 )
 
@@ -68,6 +70,21 @@ class TestPerformancePlan(unittest.TestCase):
 
         self.assertFalse(result.passed)
         self.assertIn("segment", result.reason.lower())
+
+    def test_story_adapter_preserves_visual_and_loop_cues(self):
+        story = SimpleNamespace(
+            voice_script="The hallway was empty. Then the light moved.",
+            visual_beats=[{"query": "flickering hallway", "direction": "hold"}],
+            loop_trigger="Watch the timestamp again.",
+            performance_plan=None,
+        )
+
+        plan = ensure_performance_plan(story)
+
+        self.assertIs(story.performance_plan, plan)
+        self.assertEqual(plan.visual_beats[0]["query"], "flickering hallway")
+        self.assertEqual(plan.loop_trigger, "Watch the timestamp again.")
+        self.assertEqual(plan.segments[0].beat_role, "hook")
 
 
 if __name__ == "__main__":
