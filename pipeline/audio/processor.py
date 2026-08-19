@@ -11,12 +11,26 @@ Provides a simple interface: process_audio(text, archetype, duration)
 Returns: (audio_path, duration, stages_completed)
 """
 import os
+import json
 import shutil
+import wave
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Tuple, Dict
+from typing import Any, Optional, Tuple, Dict
 
 from core.config import PipelineConfig
+from core.api_keys import openrouter_keys
+from pipeline.artifacts import content_hash, file_hash, atomic_write_json
+from pipeline.audio.openrouter_tts import (
+    OpenRouterTTSConfig,
+    OpenRouterTTSProvider,
+)
+from pipeline.audio.timeline import (
+    AudioTimeline,
+    build_audio_timeline,
+    compose_segment_audio,
+)
+from pipeline.performance_plan import PerformancePlan
 
 from pipeline.audio_generator import generate_enhanced_audio
 from pipeline.chatterbox_audio_generator import generate_enhanced_chatterbox_audio
@@ -44,6 +58,12 @@ class AudioProcessor:
         self.enable_sfx = True
         self.enable_music = getattr(self.config, "use_background_music", True)
         self._music_mood = "tense"
+        self._tts_metadata: dict[str, Any] = {
+            "tts_provider": "",
+            "tts_model": "",
+            "fallback_used": False,
+        }
+        self._audio_timeline: AudioTimeline | None = None
 
     def process(
         self,
@@ -52,7 +72,9 @@ class AudioProcessor:
         duration: float,
         audio_prompt_path: Optional[str] = None,
         music_mood: str = "tense",
-    ) -> Tuple[Optional[str], float, Dict[str, bool]]:
+        output_dir: Optional[str] = None,
+        performance_plan: Optional[PerformancePlan] = None,
+    ) -> Tuple[Optional[str], float, Dict[str, Any]]:
         """
         Process full audio pipeline.
 
@@ -66,21 +88,75 @@ class AudioProcessor:
         Returns:
             (final_audio_path, actual_duration, stages_completed_dict)
         """
-        stages: Dict[str, bool] = {
+        stages: Dict[str, Any] = {
             "tts": False,
             "processing": False,
             "sfx": False,
             "music": False,
+            "cache_hit": False,
+            "tts_provider": "",
+            "tts_model": "",
+            "fallback_used": False,
+            "audio_timeline": None,
         }
+        self._tts_metadata = {
+            "tts_provider": "",
+            "tts_model": "",
+            "fallback_used": False,
+        }
+        self._audio_timeline = None
         self._music_mood = music_mood
+
+        target_dir = Path(output_dir or Path(self.config.assets_dir) / "temp")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        cache_key = audio_cache_key(
+            text, archetype_name, self.config, music_mood, audio_prompt_path
+        )
+        cache_root = Path(
+            getattr(self.config, "cache_dir", Path(self.config.assets_dir) / "cache")
+        )
+        cache_path = cache_root / "audio" / f"{cache_key}.wav"
+        if getattr(self.config, "cache_enabled", True) and cache_path.exists():
+            destination = target_dir / cache_path.name
+            if destination.resolve() != cache_path.resolve():
+                shutil.copy2(cache_path, destination)
+            cached_duration = _read_audio_duration(cache_path, duration)
+            duration_path = cache_path.with_suffix(".json")
+            try:
+                cached_duration = float(
+                    json.loads(duration_path.read_text(encoding="utf-8"))[
+                        "duration_seconds"
+                    ]
+                )
+            except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                pass
+            stages.update({"tts": True, "processing": True, "sfx": True, "music": True, "cache_hit": True})
+            timeline_path = cache_path.with_suffix(".timeline.json")
+            try:
+                cached_timeline = json.loads(
+                    timeline_path.read_text(encoding="utf-8")
+                )
+                self._audio_timeline = AudioTimeline.from_dict(cached_timeline)
+                stages["audio_timeline"] = cached_timeline
+            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                pass
+            return str(destination), cached_duration, stages
 
         # Step 1: TTS Generation
         audio_path = None
         if self.enable_tts:
             audio_path, duration = self._generate_tts(
-                text, archetype_name, duration, audio_prompt_path
+                text,
+                archetype_name,
+                duration,
+                audio_prompt_path,
+                target_dir,
+                performance_plan=performance_plan,
             )
             stages["tts"] = audio_path is not None
+            stages.update(self._tts_metadata)
+            if self._audio_timeline is not None:
+                stages["audio_timeline"] = self._audio_timeline.to_dict()
 
         if not audio_path:
             return None, duration, stages
@@ -100,6 +176,20 @@ class AudioProcessor:
             audio_path = self._add_music(audio_path, archetype_name, duration)
             stages["music"] = True
 
+        if audio_path and getattr(self.config, "cache_enabled", True):
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            if not cache_path.exists():
+                shutil.copy2(audio_path, cache_path)
+                atomic_write_json(
+                    cache_path.with_suffix(".json"),
+                    {"duration_seconds": _read_audio_duration(audio_path, duration)},
+                )
+                if self._audio_timeline is not None:
+                    atomic_write_json(
+                        cache_path.with_suffix(".timeline.json"),
+                        self._audio_timeline.to_dict(),
+                    )
+            duration = _read_audio_duration(audio_path, duration)
         return audio_path, duration, stages
 
     def _generate_tts(
@@ -108,15 +198,58 @@ class AudioProcessor:
         archetype_name: str,
         duration: float,
         audio_prompt_path: Optional[str],
+        output_dir: Path,
+        performance_plan: Optional[PerformancePlan] = None,
     ) -> Tuple[Optional[str], float]:
         """Generate TTS audio and return (path, estimated_duration)."""
         use_chatterbox = getattr(self.config, "use_chatterbox", True)
-        out_dir = Path(__file__).parent.parent / "output" / "temp"
+        out_dir = output_dir
         out_dir.mkdir(parents=True, exist_ok=True)
+        suffix = audio_cache_key(
+            text, archetype_name, self.config, self._music_mood, audio_prompt_path
+        )[:16]
+
+        provider_name = str(
+            getattr(
+                self.config,
+                "tts_provider",
+                os.getenv("PLOTFLICKS_TTS_PROVIDER", "openrouter"),
+            )
+            or "openrouter"
+        ).strip().lower()
+        attempted_openrouter = False
+        if provider_name == "openrouter" and openrouter_keys().has_keys:
+            attempted_openrouter = True
+            tts_config = OpenRouterTTSConfig.from_env()
+            if performance_plan and performance_plan.segments:
+                try:
+                    return self._generate_segmented_openrouter_tts(
+                        performance_plan,
+                        tts_config,
+                        out_dir,
+                        suffix,
+                    )
+                except Exception:
+                    print("      Segmented Fish Audio TTS failed; trying one-track fallback")
+            extension = "wav" if tts_config.response_format == "wav" else "mp3"
+            output_path = str(out_dir / f"openrouter_{suffix}.{extension}")
+            try:
+                result = OpenRouterTTSProvider(
+                    api_key=openrouter_keys().current() or "",
+                    config=tts_config,
+                ).synthesize(text, output_path)
+                self._tts_metadata = {
+                    "tts_provider": result.provider,
+                    "tts_model": result.model,
+                    "fallback_used": False,
+                }
+                return str(result.path), result.duration_seconds
+            except Exception:
+                print("      OpenRouter Fish Audio TTS failed; trying local fallback")
 
         if use_chatterbox:
             output_path = str(
-                out_dir / f"chatterbox_{archetype_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.wav"
+                out_dir / f"chatterbox_{suffix}.wav"
             )
             try:
                 duration = generate_enhanced_chatterbox_audio(
@@ -124,22 +257,65 @@ class AudioProcessor:
                     audio_prompt_path=audio_prompt_path,
                     apply_processing=False,
                 )
+                self._tts_metadata = {
+                    "tts_provider": "chatterbox",
+                    "tts_model": "",
+                    "fallback_used": attempted_openrouter,
+                }
                 return output_path, duration
             except Exception as e:
                 print(f"      Chatterbox TTS failed: {e}, falling back to edge-tts")
 
         # Edge-TTS fallback
         output_path = str(
-            out_dir / f"edgetts_{archetype_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp3"
+                out_dir / f"edgetts_{suffix}.mp3"
         )
         try:
             duration = generate_enhanced_audio(
                 text, archetype_name, output_path, apply_processing=False
             )
+            self._tts_metadata = {
+                "tts_provider": "edge-tts",
+                "tts_model": "",
+                "fallback_used": attempted_openrouter or provider_name == "openrouter",
+            }
             return output_path, duration
         except Exception as e:
             print(f"      edge-TTS also failed: {e}")
             return None, 0.0
+
+    def _generate_segmented_openrouter_tts(
+        self,
+        performance_plan: PerformancePlan,
+        tts_config: OpenRouterTTSConfig,
+        output_dir: Path,
+        suffix: str,
+    ) -> Tuple[str, float]:
+        """Synthesize emotional beats separately so timing remains measurable."""
+        key = openrouter_keys().current() or ""
+        provider = OpenRouterTTSProvider(api_key=key, config=tts_config)
+        extension = "wav" if tts_config.response_format == "wav" else "mp3"
+        paths: dict[str, Path] = {}
+        durations: dict[str, float] = {}
+        for index, segment in enumerate(performance_plan.segments):
+            segment_path = output_dir / f"openrouter_{suffix}_{index + 1:02d}.{extension}"
+            result = provider.synthesize(segment.cue_text(), segment_path)
+            paths[segment.segment_id] = result.path
+            durations[segment.segment_id] = result.duration_seconds
+
+        self._audio_timeline = build_audio_timeline(
+            performance_plan,
+            durations,
+            source_paths=paths,
+        )
+        combined_path = output_dir / f"openrouter_{suffix}_narration.wav"
+        combined = compose_segment_audio(paths, performance_plan, combined_path)
+        self._tts_metadata = {
+            "tts_provider": "openrouter",
+            "tts_model": tts_config.model,
+            "fallback_used": False,
+        }
+        return str(combined), self._audio_timeline.duration_seconds
 
     def _process_audio(self, input_path: str, duration: float) -> str:
         """Apply post-processing (normalization, EQ, compression)."""
@@ -211,7 +387,9 @@ def process_audio(
     config: PipelineConfig = None,
     audio_prompt_path: Optional[str] = None,
     music_mood: str = "tense",
-) -> Tuple[Optional[str], float, Dict[str, bool]]:
+    output_dir: Optional[str] = None,
+    performance_plan: Optional[PerformancePlan] = None,
+) -> Tuple[Optional[str], float, Dict[str, Any]]:
     """
     Process full audio pipeline in a single call.
 
@@ -228,5 +406,54 @@ def process_audio(
     """
     processor = AudioProcessor(config)
     return processor.process(
-        text, archetype_name, duration, audio_prompt_path, music_mood
+        text,
+        archetype_name,
+        duration,
+        audio_prompt_path,
+        music_mood,
+        output_dir,
+        performance_plan=performance_plan,
     )
+
+
+def audio_cache_key(
+    text: str,
+    archetype_name: str,
+    config: PipelineConfig,
+    music_mood: str,
+    audio_prompt_path: Optional[str] = None,
+) -> str:
+    """Build a stable key for all inputs that affect the final audio."""
+    prompt_signature = None
+    if audio_prompt_path:
+        prompt = Path(audio_prompt_path)
+        prompt_signature = file_hash(prompt) if prompt.exists() else str(prompt)
+    return content_hash(
+        text.strip(),
+        archetype_name,
+        music_mood,
+        getattr(config, "use_chatterbox", True),
+        getattr(config, "tts_provider", os.getenv("PLOTFLICKS_TTS_PROVIDER", "openrouter")),
+        os.getenv("OPENROUTER_TTS_MODEL", "fish-audio/s2.1-pro-free:free"),
+        os.getenv("OPENROUTER_TTS_VOICE", ""),
+        os.getenv("OPENROUTER_TTS_RESPONSE_FORMAT", "mp3"),
+        getattr(config, "tts_style_version", "natural-sync-v2"),
+        os.getenv("PLOTFLICKS_TTS_VOICE", ""),
+        os.getenv("PLOTFLICKS_TTS_RATE", ""),
+        os.getenv("PLOTFLICKS_TTS_PITCH", ""),
+        getattr(config, "audio_preset", "dramatic"),
+        getattr(config, "background_music_volume", 0.18),
+        getattr(config, "music_fade_in", 0.5),
+        getattr(config, "music_fade_out", 1.2),
+        prompt_signature,
+    )
+
+
+def _read_audio_duration(path: str | Path, fallback: float) -> float:
+    """Read a WAV duration without importing a heavyweight media decoder."""
+    try:
+        with wave.open(str(path), "rb") as source:
+            rate = source.getframerate()
+            return source.getnframes() / rate if rate else fallback
+    except (OSError, EOFError, wave.Error):
+        return fallback
