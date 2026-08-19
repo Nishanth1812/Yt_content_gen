@@ -944,6 +944,24 @@ def main():
                 serialize_visual_result(visual_result, is_multi_asset),
             )
 
+        edit_timeline = None
+        if is_multi_asset and audio_timeline is not None:
+            try:
+                from pipeline.edit_timeline import build_edit_timeline
+
+                asset_paths = [
+                    getattr(asset, "path", asset)
+                    for asset in (visual_result or [])
+                ]
+                edit_timeline = build_edit_timeline(
+                    story,
+                    audio_timeline,
+                    asset_paths,
+                )
+                print(f"      Edit timeline: {len(edit_timeline.beats)} measured beats")
+            except (TypeError, ValueError) as timeline_error:
+                print(f"      Warning: Beat edit timeline skipped: {timeline_error}")
+
         # Create output paths
         safe_title = "".join(c for c in metadata.title if c.isalnum() or c in (' ', '-', '_')).strip()
         safe_title = slugify(safe_title, 50)
@@ -968,7 +986,8 @@ def main():
                 from pipeline.advanced_visual_assembler import assemble_advanced_video
                 assemble_advanced_video(
                     story, visual_result, str(output_path),
-                    str(audio_path), archetype.name
+                    str(audio_path), archetype.name,
+                    edit_timeline=edit_timeline,
                 )
             else:
                 # Use standard assembler
