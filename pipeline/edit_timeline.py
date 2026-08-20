@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 from pipeline.audio.timeline import AudioTimeline, TimedNarrationSegment
+from pipeline.editorial_plan import EditorialBeat, EditorialPlan, build_editorial_plan
 from pipeline.performance_plan import PerformancePlan
 
 
@@ -72,10 +73,48 @@ def _default_caption_style(role: str, index: int) -> str:
     return "kinetic"
 
 
+def _build_plotflicks_editorial_plan(
+    story: Any,
+    audio_timeline: AudioTimeline,
+) -> EditorialPlan:
+    plan = getattr(story, "performance_plan", None)
+    plan_segments = plan.segments if isinstance(plan, PerformancePlan) else ()
+    segment_roles = {segment.segment_id: segment.beat_role for segment in plan_segments}
+    intervals = [
+        (
+            segment_roles.get(timed.segment_id, timed.beat_role),
+            timed.start,
+            timed.end,
+        )
+        for timed in audio_timeline.segments
+    ]
+    return build_editorial_plan(
+        "plotflicks",
+        audio_timeline.duration_seconds,
+        intervals,
+    )
+
+
+def _beat_for_interval(
+    editorial_plan: EditorialPlan,
+    start: float,
+    end: float,
+) -> EditorialBeat:
+    midpoint = (start + end) / 2.0
+    for beat in editorial_plan.beats:
+        if beat.start <= midpoint <= beat.end:
+            return beat
+    return min(
+        editorial_plan.beats,
+        key=lambda beat: abs(((beat.start + beat.end) / 2.0) - midpoint),
+    )
+
+
 def build_edit_timeline(
     story: Any,
     audio_timeline: AudioTimeline,
     assets: Iterable[str],
+    editorial_plan: EditorialPlan | None = None,
 ) -> EditTimeline:
     """Map production beats to measured intervals and selected assets."""
     plan = getattr(story, "performance_plan", None)
@@ -85,22 +124,23 @@ def build_edit_timeline(
         raise ValueError("Edit timeline requires measured audio segments")
 
     plan_segments = {segment.segment_id: segment for segment in plan.segments}
+    active_editorial_plan = editorial_plan or _build_plotflicks_editorial_plan(
+        story,
+        audio_timeline,
+    )
     asset_paths = [str(asset) for asset in assets if str(asset).strip()]
     beats: list[EditBeat] = []
     for index, timed in enumerate(audio_timeline.segments):
         source = plan_segments.get(timed.segment_id)
         role = source.beat_role if source else timed.beat_role
         metadata = _visual_metadata(plan, timed.segment_id, index)
-        effect = str(metadata.get("effect", "")).strip() or _default_effect(role)
-        transition = str(metadata.get("transition", "")).strip()
-        if not transition:
-            transition = "cut" if index == 0 else "crossfade"
         direction = str(metadata.get("direction", "")).strip() or f"{role} visual beat"
         query = str(metadata.get("query", "")).strip()
         start = max(0.0, min(audio_timeline.duration_seconds, timed.start))
         end = max(start, min(audio_timeline.duration_seconds, timed.end))
         if end <= start:
             continue
+        editorial_beat = _beat_for_interval(active_editorial_plan, start, end)
         beats.append(
             EditBeat(
                 start=start,
@@ -108,9 +148,9 @@ def build_edit_timeline(
                 asset_path=asset_paths[index % len(asset_paths)] if asset_paths else "",
                 direction=direction,
                 query=query,
-                transition=transition,
-                effect=effect,
-                caption_style=_default_caption_style(role, index),
+                transition=editorial_beat.transition,
+                effect=editorial_beat.effect,
+                caption_style=editorial_beat.caption_style,
             )
         )
 

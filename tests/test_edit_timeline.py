@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 
 from pipeline.audio.timeline import AudioTimeline, TimedNarrationSegment
+from pipeline.editorial_plan import build_editorial_plan
 from pipeline.edit_timeline import build_edit_timeline
 from pipeline.performance_plan import NarrationSegment, PerformancePlan
 
@@ -66,6 +67,38 @@ class TestEditTimeline(unittest.TestCase):
                 0.0 <= beat.start < beat.end <= timeline.duration_seconds
                 for beat in timeline.beats
             )
+        )
+
+    def test_editorial_plan_overrides_default_effects(self):
+        story = SimpleNamespace(performance_plan=make_plan())
+        audio = AudioTimeline(
+            duration_seconds=6.0,
+            segments=(
+                TimedNarrationSegment("hook", 0.0, 1.0, "neutral", "hook"),
+                TimedNarrationSegment("middle", 1.0, 4.5, "neutral", "escalation"),
+                TimedNarrationSegment("reveal", 4.5, 6.0, "neutral", "reveal"),
+            ),
+        )
+        editorial_plan = build_editorial_plan(
+            "plotflicks",
+            6.0,
+            [
+                ("hook", 0.0, 1.0),
+                ("setup", 1.0, 4.5),
+                ("reveal", 4.5, 6.0),
+            ],
+        )
+
+        timeline = build_edit_timeline(
+            story,
+            audio,
+            ["a.mp4"],
+            editorial_plan=editorial_plan,
+        )
+
+        self.assertEqual(
+            [beat.effect for beat in timeline.beats],
+            ["hook_zoom", "none", "reveal"],
         )
 
 
