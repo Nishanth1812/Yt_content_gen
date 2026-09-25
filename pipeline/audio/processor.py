@@ -2,7 +2,7 @@
 Unified Audio Processor for PlotFlicks Pipeline.
 
 Combines all audio stages into a single pipeline:
-1. TTS Generation (Chatterbox or edge-tts)
+1. TTS Generation (OpenRouter Fish Audio, explicit Chatterbox, or edge-tts)
 2. Audio Post-Processing (normalization, EQ, compression)
 3. SFX Mixing (impact, riser, reveal hit)
 4. Background Music Ducking
@@ -32,7 +32,6 @@ from pipeline.audio.timeline import (
 from pipeline.performance_plan import PerformancePlan
 
 from pipeline.audio_generator import generate_enhanced_audio
-from pipeline.chatterbox_audio_generator import generate_enhanced_chatterbox_audio
 from pipeline.audio_sfx_mixer import mix_audio_for_video
 from pipeline.background_music_mixer import add_background_music
 
@@ -92,6 +91,8 @@ class AudioProcessor:
         music_mood: str = "tense",
         output_dir: Optional[str] = None,
         performance_plan: Optional[PerformancePlan] = None,
+        required_tts_model: str | None = None,
+        tts_config: OpenRouterTTSConfig | None = None,
     ) -> Tuple[Optional[str], float, Dict[str, Any]]:
         """
         Process full audio pipeline.
@@ -125,10 +126,26 @@ class AudioProcessor:
         self._audio_timeline = None
         self._music_mood = music_mood
 
+        if required_tts_model:
+            if str(getattr(self.config, "tts_provider", "openrouter")).lower() != "openrouter":
+                raise RuntimeError("This run requires OpenRouter Fish Audio TTS")
+            if not openrouter_keys().has_keys:
+                raise RuntimeError("OPENROUTER_API_KEY is required for Fish Audio narration")
+            tts_config = tts_config or OpenRouterTTSConfig.from_env()
+            if tts_config.model != required_tts_model:
+                raise ValueError(f"Expected TTS model {required_tts_model}, got {tts_config.model}")
+
         target_dir = Path(output_dir or Path(self.config.assets_dir) / "temp")
         target_dir.mkdir(parents=True, exist_ok=True)
         cache_key = audio_cache_key(
-            text, archetype_name, self.config, music_mood, audio_prompt_path
+            text,
+            archetype_name,
+            self.config,
+            music_mood,
+            audio_prompt_path,
+            model_override=required_tts_model,
+            performance_plan=performance_plan,
+            tts_config=tts_config,
         )
         cache_root = Path(
             getattr(self.config, "cache_dir", Path(self.config.assets_dir) / "cache")
@@ -148,7 +165,15 @@ class AudioProcessor:
                 )
             except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                 pass
-            stages.update({"tts": True, "processing": True, "sfx": True, "music": True, "cache_hit": True})
+            stages.update({
+                "tts": True,
+                "processing": True,
+                "sfx": True,
+                "music": True,
+                "cache_hit": True,
+                "tts_provider": "openrouter" if required_tts_model else "",
+                "tts_model": required_tts_model or "",
+            })
             timeline_path = cache_path.with_suffix(".timeline.json")
             try:
                 cached_timeline = json.loads(
@@ -170,6 +195,8 @@ class AudioProcessor:
                 audio_prompt_path,
                 target_dir,
                 performance_plan=performance_plan,
+                required_tts_model=required_tts_model,
+                tts_config=tts_config,
             )
             stages["tts"] = audio_path is not None
             stages.update(self._tts_metadata)
@@ -218,27 +245,37 @@ class AudioProcessor:
         audio_prompt_path: Optional[str],
         output_dir: Path,
         performance_plan: Optional[PerformancePlan] = None,
+        required_tts_model: str | None = None,
+        tts_config: OpenRouterTTSConfig | None = None,
     ) -> Tuple[Optional[str], float]:
         """Generate TTS audio and return (path, estimated_duration)."""
-        use_chatterbox = getattr(self.config, "use_chatterbox", True)
+        use_chatterbox = getattr(self.config, "use_chatterbox", False)
         out_dir = output_dir
         out_dir.mkdir(parents=True, exist_ok=True)
         suffix = audio_cache_key(
-            text, archetype_name, self.config, self._music_mood, audio_prompt_path
+            text,
+            archetype_name,
+            self.config,
+            self._music_mood,
+            audio_prompt_path,
+            model_override=required_tts_model,
+            performance_plan=performance_plan,
+            tts_config=tts_config,
         )[:16]
 
-        provider_name = str(
-            getattr(
-                self.config,
-                "tts_provider",
-                os.getenv("PLOTFLICKS_TTS_PROVIDER", "openrouter"),
-            )
-            or "openrouter"
-        ).strip().lower()
+        configured_provider = getattr(self.config, "tts_provider", None)
+        if configured_provider is None:
+            # Preserve legacy configs that only provided use_chatterbox while
+            # keeping the current PipelineConfig default on Fish Audio.
+            provider_name = "chatterbox" if use_chatterbox else "edge-tts"
+        else:
+            provider_name = str(configured_provider or "openrouter").strip().lower()
+        if required_tts_model and provider_name != "openrouter":
+            raise RuntimeError("This run requires OpenRouter Fish Audio TTS")
         attempted_openrouter = False
         if provider_name == "openrouter" and openrouter_keys().has_keys:
             attempted_openrouter = True
-            tts_config = OpenRouterTTSConfig.from_env()
+            tts_config = tts_config or OpenRouterTTSConfig.from_env()
             if performance_plan and performance_plan.segments:
                 try:
                     return self._generate_segmented_openrouter_tts(
@@ -247,7 +284,9 @@ class AudioProcessor:
                         out_dir,
                         suffix,
                     )
-                except Exception:
+                except Exception as error:
+                    if required_tts_model:
+                        raise RuntimeError("Fish Audio segmented narration failed") from error
                     print("      Segmented Fish Audio TTS failed; trying one-track fallback")
             extension = "wav" if tts_config.response_format == "wav" else "mp3"
             output_path = str(out_dir / f"openrouter_{suffix}.{extension}")
@@ -262,10 +301,19 @@ class AudioProcessor:
                     "fallback_used": False,
                 }
                 return str(result.path), result.duration_seconds
-            except Exception:
+            except Exception as error:
+                if required_tts_model:
+                    raise RuntimeError("Fish Audio narration failed") from error
                 print("      OpenRouter Fish Audio TTS failed; trying local fallback")
 
-        if use_chatterbox:
+        elif required_tts_model:
+            raise RuntimeError("OPENROUTER_API_KEY is required for Fish Audio narration")
+
+        if provider_name == "chatterbox":
+            from pipeline.chatterbox_audio_generator import (
+                generate_enhanced_chatterbox_audio,
+            )
+
             output_path = str(
                 out_dir / f"chatterbox_{suffix}.wav"
             )
@@ -407,6 +455,8 @@ def process_audio(
     music_mood: str = "tense",
     output_dir: Optional[str] = None,
     performance_plan: Optional[PerformancePlan] = None,
+    required_tts_model: str | None = None,
+    tts_config: OpenRouterTTSConfig | None = None,
 ) -> Tuple[Optional[str], float, Dict[str, Any]]:
     """
     Process full audio pipeline in a single call.
@@ -431,6 +481,8 @@ def process_audio(
         music_mood,
         output_dir,
         performance_plan=performance_plan,
+        required_tts_model=required_tts_model,
+        tts_config=tts_config,
     )
 
 
@@ -440,6 +492,10 @@ def audio_cache_key(
     config: PipelineConfig,
     music_mood: str,
     audio_prompt_path: Optional[str] = None,
+    *,
+    model_override: str | None = None,
+    performance_plan: PerformancePlan | None = None,
+    tts_config: OpenRouterTTSConfig | None = None,
 ) -> str:
     """Build a stable key for all inputs that affect the final audio."""
     prompt_signature = None
@@ -450,11 +506,13 @@ def audio_cache_key(
         text.strip(),
         archetype_name,
         music_mood,
-        getattr(config, "use_chatterbox", True),
+        getattr(config, "use_chatterbox", False),
         getattr(config, "tts_provider", os.getenv("PLOTFLICKS_TTS_PROVIDER", "openrouter")),
-        os.getenv("OPENROUTER_TTS_MODEL", "fish-audio/s2.1-pro-free:free"),
-        os.getenv("OPENROUTER_TTS_VOICE", ""),
-        os.getenv("OPENROUTER_TTS_RESPONSE_FORMAT", "mp3"),
+        model_override or os.getenv("OPENROUTER_TTS_MODEL", "fish-audio/s2.1-pro-free:free"),
+        tts_config.voice if tts_config else os.getenv("OPENROUTER_TTS_VOICE", ""),
+        tts_config.response_format if tts_config else os.getenv("OPENROUTER_TTS_RESPONSE_FORMAT", "mp3"),
+        tts_config.reference_text if tts_config else "",
+        tts_config.reference_audio if tts_config else "",
         getattr(config, "tts_style_version", "natural-sync-v2"),
         os.getenv("PLOTFLICKS_TTS_VOICE", ""),
         os.getenv("PLOTFLICKS_TTS_RATE", ""),
@@ -464,6 +522,7 @@ def audio_cache_key(
         getattr(config, "music_fade_in", 0.5),
         getattr(config, "music_fade_out", 1.2),
         prompt_signature,
+        performance_plan.to_dict() if performance_plan else None,
     )
 
 

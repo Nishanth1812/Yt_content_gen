@@ -125,7 +125,11 @@ def compose_segment_audio(
             raise FileNotFoundError(f"Missing audio file for segment {segment.segment_id}: {source}")
         if segment.pause_before > 0:
             combined += AudioSegment.silent(duration=int(segment.pause_before * 1000))
-        combined += AudioSegment.from_file(source)
+        audio = AudioSegment.from_file(source)
+        fade_ms = min(30, len(audio) // 2)
+        if fade_ms:
+            audio = audio.fade_in(fade_ms).fade_out(fade_ms)
+        combined += audio
         if segment.pause_after > 0:
             combined += AudioSegment.silent(duration=int(segment.pause_after * 1000))
 
