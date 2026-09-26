@@ -48,6 +48,10 @@ class SideplotPackageTests(unittest.TestCase):
         self.assertTrue(any("1080x1920" in error for error in errors))
         self.assertTrue(any("silence_events" in error for error in errors))
 
+    def test_uvb76_production_example_matches_schema(self):
+        example = Path(__file__).resolve().parents[1] / "examples" / "sideplot_001.json"
+        self.assertEqual(validate_package(json.loads(example.read_text(encoding="utf-8")), example, check_files=False), [])
+
 
 if __name__ == "__main__":
     unittest.main()

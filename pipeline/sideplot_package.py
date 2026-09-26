@@ -12,6 +12,7 @@ PLATFORMS = {"instagram_reels", "youtube_shorts"}
 ASSET_TYPES = {"video", "image", "audio"}
 ACQUISITIONS = {"supplied", "direct_url", "search"}
 ROLES = {"authentic_source", "illustrative", "graphic", "music", "ambience"}
+TOP_LEVEL = {"schema_version", "content_id", "series", "topic", "platforms", "target_duration", "format", "hook", "scenes", "assets", "captions", "sound_design", "branding", "metadata", "cover", "loop", "test_only", "sources", "voice"}
 
 
 def validate_package(
@@ -22,6 +23,8 @@ def validate_package(
     if not isinstance(data, dict):
         return ["package: expected a JSON object"]
     base = Path(package_path).expanduser().resolve().parent
+    for key in sorted(set(data) - TOP_LEVEL):
+        errors.append(f"{key}: unknown field in schema version 1")
 
     def required(key: str, expected: type) -> Any:
         value = data.get(key)
@@ -72,6 +75,8 @@ def validate_package(
             errors.append(f"{prefix}.role: unsupported asset role")
         if not str(asset.get("license", "")).strip():
             errors.append(f"{prefix}.license: required; use 'unknown' when not documented")
+        if asset.get("role") == "authentic_source" and not str(asset.get("provenance_note", "")).strip():
+            errors.append(f"{prefix}.provenance_note: required for authentic source media")
         acquisition = asset.get("acquisition")
         if acquisition == "supplied":
             raw = str(asset.get("path", "")).strip()
@@ -117,8 +122,11 @@ def validate_package(
         scene_ids.add(scene_id)
         if not str(scene.get("narration", "")).strip():
             errors.append(f"{prefix}.narration: required")
-        if scene.get("visual_asset_id") not in asset_ids:
+        visual = next((asset for asset in assets if isinstance(asset, dict) and asset.get("id") == scene.get("visual_asset_id")), None)
+        if visual is None:
             errors.append(f"{prefix}.visual_asset_id: unknown asset {scene.get('visual_asset_id')!r}")
+        elif visual.get("type") not in {"video", "image"}:
+            errors.append(f"{prefix}.visual_asset_id: scene visual must be an image or video")
         try:
             if float(scene.get("duration_hint", 0)) <= 0:
                 raise ValueError
@@ -136,10 +144,42 @@ def validate_package(
             errors.append(f"{prefix}.transition: expected cut or fade")
         if scene.get("visual_motion", "static") not in {"static", "slow_zoom", "slow_pan"}:
             errors.append(f"{prefix}.visual_motion: unsupported motion")
+        overlays = scene.get("overlays", [])
+        if not isinstance(overlays, list):
+            errors.append(f"{prefix}.overlays: expected a list")
+        else:
+            for n, overlay in enumerate(overlays):
+                try:
+                    if not str(overlay.get("text", "")).strip() or float(overlay.get("start", 0)) < 0 or float(overlay.get("end", 0)) <= float(overlay.get("start", 0)):
+                        raise ValueError
+                except (AttributeError, TypeError, ValueError):
+                    errors.append(f"{prefix}.overlays[{n}]: require text and positive start/end times")
 
     for field in ("captions", "sound_design", "branding", "metadata"):
         if not isinstance(data.get(field), dict):
             errors.append(f"{field}: required object")
+    brand = data.get("branding", {})
+    if isinstance(brand, dict) and brand.get("logo_position", "top_left") not in {"top_left", "bottom_right"}:
+        errors.append("branding.logo_position: expected top_left or bottom_right")
+    if isinstance(brand, dict) and brand.get("logo"):
+        logo = (base / str(brand["logo"])).resolve()
+        if not logo.is_relative_to(base):
+            errors.append("branding.logo: path escapes the package directory")
+        elif check_files and not logo.is_file():
+            errors.append(f"branding.logo: file does not exist: {brand['logo']}")
+        else:
+            brand["resolved_logo"] = str(logo)
+    voice = data.get("voice", {})
+    if voice and not isinstance(voice, dict):
+        errors.append("voice: expected an object")
+    elif isinstance(voice, dict) and voice.get("reference_audio"):
+        reference = (base / str(voice["reference_audio"])).resolve()
+        if not reference.is_relative_to(base):
+            errors.append("voice.reference_audio: path escapes the package directory")
+        elif check_files and not reference.is_file():
+            errors.append(f"voice.reference_audio: file does not exist: {voice['reference_audio']}")
+        else:
+            voice["resolved_reference_audio"] = str(reference)
     captions = data.get("captions", {})
     if isinstance(captions, dict):
         if captions.get("style", "sideplot_default") != "sideplot_default":
@@ -150,6 +190,12 @@ def validate_package(
                 raise ValueError
         except (TypeError, ValueError):
             errors.append("captions.max_words: must be between 3 and 7")
+        if captions.get("word_timing_file"):
+            timing_path = (base / str(captions["word_timing_file"])).resolve()
+            if not timing_path.is_relative_to(base):
+                errors.append("captions.word_timing_file: path escapes the package directory")
+            elif check_files and not timing_path.is_file():
+                errors.append(f"captions.word_timing_file: file does not exist: {captions['word_timing_file']}")
 
     sound = data.get("sound_design", {})
     if isinstance(sound, dict):
@@ -160,14 +206,45 @@ def validate_package(
                 continue
             for index, event in enumerate(events):
                 prefix = f"sound_design.{kind}[{index}]"
-                try:
-                    start, end = float(event["start"]), float(event["end"])
-                    if start < 0 or end <= start:
-                        raise ValueError
-                except (TypeError, ValueError, KeyError):
-                    errors.append(f"{prefix}: start/end must be a positive, ordered pair")
+                if event.get("scene_id"):
+                    try:
+                        if event["scene_id"] not in scene_ids or float(event.get("offset_start", 0)) < 0 or float(event["offset_end"]) <= float(event.get("offset_start", 0)):
+                            raise ValueError
+                    except (TypeError, ValueError, KeyError):
+                        errors.append(f"{prefix}: scene_id must exist and offset_start/offset_end must be positive and ordered")
+                else:
+                    try:
+                        start, end = float(event["start"]), float(event["end"])
+                        if start < 0 or end <= start:
+                            raise ValueError
+                    except (TypeError, ValueError, KeyError):
+                        errors.append(f"{prefix}: start/end must be a positive, ordered pair")
                 if kind == "source_events" and event.get("asset_id") not in asset_ids:
                     errors.append(f"{prefix}.asset_id: unknown asset {event.get('asset_id')!r}")
+                elif kind == "source_events":
+                    source_asset = next((asset for asset in assets if isinstance(asset, dict) and asset.get("id") == event.get("asset_id")), None)
+                    if source_asset and source_asset.get("type") != "audio":
+                        errors.append(f"{prefix}.asset_id: source event asset must be audio")
+        for field in ("music_asset_id", "ambience_asset_id"):
+            asset_id = sound.get(field)
+            if asset_id:
+                selected = next((asset for asset in assets if isinstance(asset, dict) and asset.get("id") == asset_id), None)
+                if selected is None or selected.get("type") != "audio":
+                    errors.append(f"sound_design.{field}: must reference an audio asset")
+    loop = data.get("loop", {})
+    if loop and not isinstance(loop, dict):
+        errors.append("loop: expected an object")
+    elif isinstance(loop, dict) and loop.get("enabled"):
+        if loop.get("method", "audio_match") != "audio_match":
+            errors.append("loop.method: only audio_match is supported")
+        source_events = (data.get("sound_design") or {}).get("source_events", [])
+        repeated = [event for event in source_events if isinstance(event, dict) and event.get("loop")]
+        try:
+            valid_loop = len(repeated) >= 2 and repeated[0].get("asset_id") == repeated[-1].get("asset_id") and float(repeated[0].get("start", -1)) == 0
+        except (TypeError, ValueError):
+            valid_loop = False
+        if not valid_loop:
+            errors.append("loop: declare matching source_events at the opening and ending with loop=true")
     return errors
 
 

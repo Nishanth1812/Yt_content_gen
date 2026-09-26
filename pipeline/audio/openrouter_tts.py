@@ -100,7 +100,8 @@ def measure_audio_duration(path: Path) -> float:
     """Read a compressed or uncompressed audio duration through pydub."""
     from pydub import AudioSegment
 
-    audio = AudioSegment.from_file(path)
+    with Path(path).open("rb") as source:
+        audio = AudioSegment.from_file(source)
     return len(audio) / 1000.0
 
 
