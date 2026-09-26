@@ -24,6 +24,7 @@ from pipeline.video_brief import VideoBrief, load_video_brief
 
 FISH_MODEL = "fish-audio/s2.1-pro-free:free"
 BRIEF_STAGES = ("brief", "scripts", "audio", "assets", "edit", "render", "package", "qa")
+DEFAULT_CONTENT_ROOT = r"H:\Personal\Yt videos\Content"
 
 
 def _load_dotenv() -> None:
@@ -45,6 +46,13 @@ def _preflight() -> None:
         problems.append("missing media tools on PATH: " + ", ".join(tools))
     if problems:
         raise RuntimeError("Brief pipeline preflight failed: " + "; ".join(problems))
+
+
+def _content_layout() -> ContentLayout:
+    root = getattr(PipelineConfig, "content_root", "") or os.getenv(
+        "CONTENT_ROOT", DEFAULT_CONTENT_ROOT
+    )
+    return ContentLayout.from_value(root)
 
 
 def _write_manifest(manifest: RunManifest) -> None:
@@ -139,7 +147,7 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
     _load_dotenv()
     _preflight()
     brief = load_video_brief(brief_path)
-    layout = ContentLayout.from_value(PipelineConfig.content_root)
+    layout = _content_layout()
     if resume_run_id:
         manifest_path = layout.manifest_path(resume_run_id)
         if not manifest_path.is_file():
@@ -399,7 +407,10 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
             begin("qa")
             probed = _probe_video(final_video)
             dimensions_ok = (probed["width"], probed["height"]) == tuple(PipelineConfig.target_resolution)
-            fps_ok = abs(probed["fps"] - float(PipelineConfig.target_fps)) <= 1.0
+            expected_fps = float(
+                getattr(PipelineConfig, "target_fps", PipelineConfig.get_video_preset().fps)
+            )
+            fps_ok = abs(probed["fps"] - expected_fps) <= 1.0
             duration_ok = 0.0 < probed["duration_seconds"] <= 60.0
             audio_ok = probed["audio_present"]
             caption_bounds_ok = all(
@@ -414,7 +425,7 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
                     "passed": dimensions_ok and fps_ok and duration_ok and audio_ok,
                     **probed,
                     "expected_resolution": list(PipelineConfig.target_resolution),
-                    "expected_fps": PipelineConfig.target_fps,
+                    "expected_fps": expected_fps,
                     "fps_tolerance": 1.0,
                 },
                 "audio": {

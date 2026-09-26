@@ -7,6 +7,8 @@ import os
 import re
 from pathlib import Path
 
+from core.config import PipelineConfig
+from pipeline.artifacts import ContentLayout
 from pipeline.video_brief import VideoBrief
 
 
@@ -27,14 +29,16 @@ def get_brief_visuals(
     """Fetch approved portrait stock and prepare the timeline's visual clips."""
     from pipeline.asset_manager import AssetManager
     from pipeline.advanced_visual_assembler import ClipSegment
-    from core.config import PipelineConfig
 
     queries = _queries(brief)
     api_key = os.getenv("PEXELS_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("PEXELS_API_KEY is required for automatic stock sourcing")
 
-    manager = AssetManager(PipelineConfig.visuals_dir)
+    content_root = getattr(PipelineConfig, "content_root", "") or os.getenv(
+        "CONTENT_ROOT", r"H:\Personal\Yt videos\Content"
+    )
+    manager = AssetManager(str(ContentLayout.from_value(content_root).asset_visuals))
     manager.download_topic_visuals(api_key, queries, max_total=8)
     manager.scan_and_index()
 
