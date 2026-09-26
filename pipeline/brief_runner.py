@@ -320,7 +320,7 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
             )
         else:
             begin("edit")
-            transcript_dir = edit_dir / "transcripts"
+            transcript_dir = layout.asset_cache / "transcripts"
             transcript = transcribe_audio(audio_path, transcript_dir)
             captions, similarity = captions_from_transcript(transcript, brief.script)
             if not captions:

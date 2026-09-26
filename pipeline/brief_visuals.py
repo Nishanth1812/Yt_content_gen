@@ -39,8 +39,19 @@ def get_brief_visuals(
         "CONTENT_ROOT", r"H:\Personal\Yt videos\Content"
     )
     manager = AssetManager(str(ContentLayout.from_value(content_root).asset_visuals))
-    manager.download_topic_visuals(api_key, queries, max_total=8)
     manager.scan_and_index()
+    target_count = min(8, max(1, math.ceil(float(duration) / 7.5)))
+    cached_count = sum(
+        1
+        for video in manager.index.get("videos", [])
+        if (manager.assets_dir / str(video.get("filename", ""))).is_file()
+        and isinstance(video.get("source"), dict)
+        and video["source"].get("provider") == "pexels"
+        and video["source"].get("query") in queries
+    )
+    needed = max(0, target_count - len(brief.visuals) - cached_count)
+    if needed:
+        manager.download_topic_visuals(api_key, queries, max_total=needed)
 
     assets: list[tuple[str, str, dict]] = []
     for video in manager.index.get("videos", []):
@@ -75,7 +86,7 @@ def get_brief_visuals(
         if asset[0] not in seen:
             deduped.append(asset)
             seen.add(asset[0])
-    count = min(8, max(1, math.ceil(float(duration) / 7.5)), len(deduped))
+    count = min(target_count, len(deduped))
     if count == 0:
         raise RuntimeError(f"Pexels returned no usable portrait visuals for: {brief.topic}")
 
