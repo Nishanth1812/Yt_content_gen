@@ -1773,7 +1773,22 @@ def assemble_advanced_video(
     from pipeline.pacing_config import get_pacing_preset
     category = getattr(story_output, "content_category", "mystery")
     pacing_preset = get_pacing_preset(category)
-    segment_durations = calculate_viral_pacing(duration, len(clips), pacing_preset)
+    timeline_beats = tuple(getattr(edit_timeline, "beats", ()) or ())
+    if timeline_beats and clips:
+        source_clips = clips
+        clips = [
+            ClipSegment(
+                path=beat.asset_path or source_clips[index % len(source_clips)].path,
+                start_time=0.0,
+                duration=max(0.05, float(beat.end) - float(beat.start)),
+                theme=source_clips[index % len(source_clips)].theme,
+                intensity=source_clips[index % len(source_clips)].intensity,
+            )
+            for index, beat in enumerate(timeline_beats)
+        ]
+        segment_durations = [clip.duration for clip in clips]
+    else:
+        segment_durations = calculate_viral_pacing(duration, len(clips), pacing_preset)
     print(f"      Viral pacing ({category}): {[f'{d:.1f}s' for d in segment_durations]}")
     
     processed_clips = []
