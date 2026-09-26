@@ -48,6 +48,14 @@ class SideplotPackageTests(unittest.TestCase):
         self.assertTrue(any("1080x1920" in error for error in errors))
         self.assertTrue(any("silence_events" in error for error in errors))
 
+    def test_hook_audio_must_reference_an_audio_asset_and_room_tone_needs_source(self):
+        data = self.package()
+        data["hook"] = {"audio_asset": "radio"}
+        data["sound_design"]["room_tone"] = True
+        errors = validate_package(data, Path("/tmp/package.json"), check_files=False)
+        self.assertTrue(any("hook.audio_asset" in error and "audio" in error for error in errors))
+        self.assertTrue(any("room_tone" in error and "ambience_asset_id" in error for error in errors))
+
     def test_uvb76_production_example_matches_schema(self):
         example = Path(__file__).resolve().parents[1] / "examples" / "sideplot_001.json"
         self.assertEqual(validate_package(json.loads(example.read_text(encoding="utf-8")), example, check_files=False), [])

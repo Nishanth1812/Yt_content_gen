@@ -181,6 +181,10 @@ def validate_package(
                 errors.append("hook.narration: must match the first scene narration")
             if hook.get("audio_asset") and hook["audio_asset"] not in asset_ids:
                 errors.append(f"hook.audio_asset: unknown asset {hook['audio_asset']!r}")
+            elif hook.get("audio_asset"):
+                hook_asset = next((asset for asset in assets if isinstance(asset, dict) and asset.get("id") == hook["audio_asset"]), None)
+                if hook_asset and hook_asset.get("type") != "audio":
+                    errors.append("hook.audio_asset: must reference an audio asset")
 
     for field in ("captions", "sound_design", "branding", "metadata"):
         if not isinstance(data.get(field), dict):
@@ -226,6 +230,8 @@ def validate_package(
 
     sound = data.get("sound_design", {})
     if isinstance(sound, dict):
+        if sound.get("room_tone") and not sound.get("ambience_asset_id"):
+            errors.append("sound_design.room_tone: supply ambience_asset_id when room_tone is enabled")
         for kind in ("source_events", "silence_events"):
             events = sound.get(kind, [])
             if not isinstance(events, list):

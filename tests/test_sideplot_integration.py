@@ -66,6 +66,7 @@ class SideplotIntegrationTests(unittest.TestCase):
                 "sound_design": {"source_events": [{"asset_id": "simulated_buzz", "start": 0, "end": 3, "gain_db": -8}], "silence_events": [{"start": 10, "end": 12}]},
                 "branding": {"name": "Sideplot", "logo": "media/logo.png", "logo_position": "top_left"},
                 "cover": {"frame_time": 1.0, "text": "THE SIGNAL THAT NEVER STOPS"},
+                "sources": [{"title": "Test reference", "url": "https://example.com/reference"}],
                 "metadata": {"youtube_title": "The Buzzer", "youtube_description": "A test package about a signal.", "instagram_caption": "4625 kHz. Still broadcasting.", "instagram_alt_text": "A radio signal test image."},
             }
             package_path = root / "sideplot.json"
@@ -94,6 +95,8 @@ class SideplotIntegrationTests(unittest.TestCase):
 
             self.assertEqual(sorted(path.name for path in output.glob("*.mp4")), ["instagram_reel.mp4", "master.mp4", "youtube_short.mp4"])
             self.assertTrue(all((output / name).is_file() for name in ("cover.jpg", "metadata.json", "asset_manifest.json", "build_report.json", "qa_report.json", "edl.json", "captions.srt")))
+            metadata = json.loads((output / "metadata.json").read_text(encoding="utf-8"))
+            self.assertEqual(metadata["research_sources"][0]["url"], "https://example.com/reference")
             subtitles = (output / "captions.srt").read_text(encoding="utf-8")
             phrase_at = subtitles.index("But sometimes")
             timecode = subtitles.rfind(" --> ", 0, phrase_at)

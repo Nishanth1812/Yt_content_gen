@@ -113,6 +113,9 @@ def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False, 
     sound = package.get("sound_design", {})
     required = {scene["visual_asset_id"] for scene in package["scenes"]}
     required.update(event["asset_id"] for event in sound.get("source_events", []))
+    hook = package.get("hook") or {}
+    if hook.get("audio_asset"):
+        required.add(hook["audio_asset"])
     required.update(sound[key] for key in ("music_asset_id", "ambience_asset_id") if sound.get(key))
     for asset in package["assets"]:
         asset_id = asset["id"]
@@ -237,10 +240,17 @@ def _timeline(package: dict[str, Any], narration: list[tuple[Path, float]]) -> t
     return scenes, cursor
 
 
-def _resolve_audio_events(package: dict[str, Any], scenes: list[dict[str, Any]], duration: float) -> None:
+def _resolve_audio_events(package: dict[str, Any], scenes: list[dict[str, Any]], duration: float, assets: dict[str, Path]) -> None:
     by_id = {scene["id"]: scene for scene in scenes}
+    hook_asset = (package.get("hook") or {}).get("audio_asset")
+    sound = package.get("sound_design", {})
+    events = sound.setdefault("source_events", [])
+    already_at_open = any(event.get("asset_id") == hook_asset and (float(event.get("start", -1)) == 0 if not event.get("scene_id") else event["scene_id"] == scenes[0]["id"] and float(event.get("offset_start", 0)) == 0) for event in events)
+    if hook_asset and not already_at_open:
+        media = probe_media(assets[hook_asset])
+        events.append({"asset_id": hook_asset, "start": 0, "end": min(float(media["duration_seconds"]), scenes[0]["end"], duration), "gain_db": float((package.get("hook") or {}).get("audio_gain_db", -12))})
     for key in ("source_events", "silence_events"):
-        for event in package.get("sound_design", {}).get(key, []):
+        for event in sound.get(key, []):
             if event.get("scene_id"):
                 offset = float(event.get("offset_start", 0))
                 scene = by_id[event["scene_id"]]
@@ -514,7 +524,7 @@ def run_sideplot(package_path: str | Path, *, force_refresh: bool = False, outpu
             for overlay in scene["overlays"]:
                 if float(overlay.get("end", 1.5)) > scene["end"] - scene["start"]:
                     raise ValueError(f"Scene {scene['id']} overlay extends past its measured scene")
-        _resolve_audio_events(package, scenes, duration)
+        _resolve_audio_events(package, scenes, duration, assets)
         if package.get("loop", {}).get("enabled"):
             loop_events = [event for event in package["sound_design"].get("source_events", []) if event.get("loop")]
             if len(loop_events) < 2 or abs(float(loop_events[-1]["end"]) - duration) > .5:
@@ -593,7 +603,7 @@ def run_sideplot(package_path: str | Path, *, force_refresh: bool = False, outpu
             x, y = (image.width - (bbox[2] - bbox[0])) // 2, image.height * 2 // 3
             draw.multiline_text((x, y), text, font=font, fill="#f4f1ea", align="center", spacing=8, stroke_width=2, stroke_fill="#151515")
             image.save(cover, quality=94)
-        metadata = {"content_id": package["content_id"], "topic": package["topic"], "platforms": {p: package["metadata"] for p in package["platforms"]}, "cover": "cover.jpg"}
+        metadata = {"content_id": package["content_id"], "topic": package["topic"], "platforms": {p: package["metadata"] for p in package["platforms"]}, "research_sources": package.get("sources", []), "cover": "cover.jpg"}
         atomic_write_json(work / "metadata.json", metadata)
         atomic_write_json(work / "asset_manifest.json", {"assets": asset_manifest})
         probe = probe_media(master)
