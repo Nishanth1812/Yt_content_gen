@@ -997,6 +997,85 @@ def create_watermark_overlay(size: tuple, channel_name: str = "@PlotFlicks") -> 
     return result
 
 
+def create_brand_overlay(size: tuple, branding: dict) -> np.ndarray:
+    """Build one reusable, upper-corner brand mark from a channel brief."""
+    width, height = size
+    handle = str(branding.get("handle", "")).strip()
+    logo_path = str(branding.get("logo", "") or "")
+    primary = str(branding.get("primary_color", "#FFFFFF"))
+    cache_key = f"brand_{width}_{height}_{handle}_{logo_path}_{primary}"
+    if cache_key in _OVERLAY_CACHE:
+        return _OVERLAY_CACHE[cache_key]
+
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    try:
+        color = tuple(int(primary.lstrip("#")[offset:offset + 2], 16) for offset in (0, 2, 4))
+    except (TypeError, ValueError):
+        color = (255, 255, 255)
+    font_size = max(22, width // 42)
+    try:
+        font = ImageFont.truetype(str(branding.get("font", "Arial")), font_size)
+    except OSError:
+        font = ImageFont.load_default()
+
+    x, y = 48, 64
+    text_x = x
+    if logo_path and Path(logo_path).is_file():
+        try:
+            logo = Image.open(logo_path).convert("RGBA")
+            logo.thumbnail((font_size * 2, font_size * 2))
+            overlay.alpha_composite(logo, (x, y))
+            text_x += logo.width + 16
+        except OSError:
+            pass
+    if handle:
+        bounds = draw.textbbox((0, 0), handle, font=font)
+        text_width = bounds[2] - bounds[0]
+        text_height = bounds[3] - bounds[1]
+        pad_x, pad_y = 18, 12
+        draw.rounded_rectangle(
+            (text_x - pad_x, y - pad_y, text_x + text_width + pad_x, y + text_height + pad_y),
+            radius=18,
+            fill=(0, 0, 0, 140),
+        )
+        draw.text((text_x, y), handle, font=font, fill=(*color, 245))
+    result = np.array(overlay)
+    _OVERLAY_CACHE[cache_key] = result
+    return result
+
+
+def create_brand_cta_overlay(size: tuple, text: str, color: str = "#FFFFFF") -> np.ndarray:
+    width, height = size
+    cache_key = f"brand_cta_{width}_{height}_{text}_{color}"
+    if cache_key in _OVERLAY_CACHE:
+        return _OVERLAY_CACHE[cache_key]
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    try:
+        fill = tuple(int(color.lstrip("#")[offset:offset + 2], 16) for offset in (0, 2, 4))
+    except (TypeError, ValueError):
+        fill = (255, 255, 255)
+    font_size = max(24, width // 32)
+    try:
+        font = ImageFont.truetype("Arial.ttf", font_size)
+    except OSError:
+        font = ImageFont.load_default()
+    bounds = draw.textbbox((0, 0), text, font=font)
+    text_width, text_height = bounds[2] - bounds[0], bounds[3] - bounds[1]
+    x, y = (width - text_width) // 2, int(height * 0.28)
+    pad_x, pad_y = 28, 18
+    draw.rounded_rectangle(
+        (x - pad_x, y - pad_y, x + text_width + pad_x, y + text_height + pad_y),
+        radius=20,
+        fill=(0, 0, 0, 170),
+    )
+    draw.text((x, y), text, font=font, fill=(*fill, 255))
+    result = np.array(overlay)
+    _OVERLAY_CACHE[cache_key] = result
+    return result
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # ENGAGEMENT CTA OVERLAYS (Subscribe/Like/Follow prompts)
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1446,11 +1525,13 @@ def create_kinetic_subtitle_clip(
     fontsize: int = 62,
     inactive_color: tuple = (255, 255, 255, 255),
     active_color: tuple = (255, 214, 64, 255),
+    highlight: bool = True,
+    font_name: str = "",
 ) -> "ImageClip":
     """Render a short caption chunk with one active word highlighted."""
     from moviepy.editor import ImageClip
 
-    cache_key = (text, active_word_index, duration, size, fontsize)
+    cache_key = (text, active_word_index, duration, size, fontsize, active_color, highlight, font_name)
     if cache_key in _SUBTITLE_CACHE:
         return ImageClip(_SUBTITLE_CACHE[cache_key]).set_duration(float(duration)).set_fps(60)
 
@@ -1468,7 +1549,7 @@ def create_kinetic_subtitle_clip(
     draw = ImageDraw.Draw(img)
 
     font_obj = None
-    for fname in ["Impact.ttf", "Inter-Bold.ttf", "Roboto-Black.ttf", "arialbd.ttf", "arial.ttf"]:
+    for fname in ([font_name] if font_name else []) + ["Impact.ttf", "Inter-Bold.ttf", "Roboto-Black.ttf", "arialbd.ttf", "arial.ttf"]:
         try:
             font_obj = ImageFont.truetype(fname, fontsize)
             break
@@ -1515,7 +1596,7 @@ def create_kinetic_subtitle_clip(
         y = origin_y + int(line_idx * line_height * 1.35)
 
         for word, word_width in line:
-            fill = active_color if global_index == active_word_index else inactive_color
+            fill = active_color if highlight and global_index == active_word_index else inactive_color
 
             for glow_offset in range(6, 0, -2):
                 for gx in range(-glow_offset, glow_offset + 1, 2):
@@ -1536,10 +1617,43 @@ def create_kinetic_subtitle_clip(
     return ImageClip(array).set_duration(float(duration)).set_fps(60)
 
 
-def build_kinetic_subtitle_clips(story_output, target_width: int, target_height: int) -> List["ImageClip"]:
+def build_kinetic_subtitle_clips(
+    story_output,
+    target_width: int,
+    target_height: int,
+    branding: dict | None = None,
+) -> List["ImageClip"]:
     """Build word-by-word highlight captions from sentence timing data."""
     subtitle_y_position = int(target_height * 0.67)
     subtitle_clips = []
+    branding = branding or {}
+    color_text = str(branding.get("accent_color", "#FFD640"))
+    try:
+        active_color = tuple(
+            int(color_text.lstrip("#")[offset:offset + 2], 16)
+            for offset in (0, 2, 4)
+        ) + (255,)
+    except (TypeError, ValueError):
+        active_color = (255, 214, 64, 255)
+    font_name = str(branding.get("font", ""))
+
+    if getattr(story_output, "precise_caption_timing", False):
+        for text, start, end in story_output.subtitle_script:
+            if end <= start:
+                continue
+            clip = create_kinetic_subtitle_clip(
+                text,
+                0,
+                duration=end - start,
+                size=(target_width, 320),
+                active_color=active_color,
+                highlight=False,
+                font_name=font_name,
+            )
+            subtitle_clips.append(
+                clip.set_position(("center", subtitle_y_position)).set_start(start)
+            )
+        return subtitle_clips
 
     for text, start, end in story_output.subtitle_script:
         words = text.split()
@@ -1600,6 +1714,7 @@ def assemble_advanced_video(
     audio_path: str = None,
     archetype_name: str = "Unknown",
     edit_timeline=None,
+    branding: dict | None = None,
 ) -> str:
     """
     Assemble VIRAL video from multiple clip segments with retention-grabbing effects.
@@ -1784,8 +1899,9 @@ def assemble_advanced_video(
             if VIRAL_CONFIG['hidden_text_enabled']:
                 result = apply_hidden_text(result, t, clip_duration)
 
-            result = apply_engagement_overlay(result, t, clip_duration,
-                                              (target_width, target_height))
+            if not branding:
+                result = apply_engagement_overlay(result, t, clip_duration,
+                                                  (target_width, target_height))
 
             # Thumbnail card overlay with fade-in
             if hook_overlay is not None:
@@ -1821,12 +1937,28 @@ def assemble_advanced_video(
         if VIRAL_CONFIG['hidden_text_enabled']:
             result = apply_hidden_text(result, t, clip_duration)
 
-        result = apply_engagement_overlay(result, t, clip_duration, 
-                                          (target_width, target_height))
+        if branding:
+            cta = str(branding.get("cta", "")).strip()
+            if cta and t >= duration - 2.5:
+                result = blend_rgba_overlay(
+                    result,
+                    create_brand_cta_overlay(
+                        (target_width, target_height),
+                        cta,
+                        str(branding.get("accent_color", "#FFFFFF")),
+                    ),
+                )
+        else:
+            result = apply_engagement_overlay(result, t, clip_duration,
+                                              (target_width, target_height))
             
         # CHANNEL WATERMARK (appears after first 3 seconds)
         if t > 3.0:
-            watermark = create_watermark_overlay((target_width, target_height))
+            watermark = (
+                create_brand_overlay((target_width, target_height), branding)
+                if branding
+                else create_watermark_overlay((target_width, target_height))
+            )
             result = blend_rgba_overlay(result, watermark)
             
         return result
@@ -1839,7 +1971,9 @@ def assemble_advanced_video(
     
     print_progress("Adding subtitles", 5)
     
-    subtitle_clips = build_kinetic_subtitle_clips(story_output, target_width, target_height)
+    subtitle_clips = build_kinetic_subtitle_clips(
+        story_output, target_width, target_height, branding=branding
+    )
     
     # Composite with explicit size
     final = CompositeVideoClip([base_clip] + subtitle_clips, size=(target_width, target_height))

@@ -283,12 +283,31 @@ def build_argument_parser() -> argparse.ArgumentParser:
         default=None,
         help="Resume a prior run by RUN_ID",
     )
+    parser.add_argument(
+        "--brief",
+        type=Path,
+        default=None,
+        help="Generate one branded social video from a JSON brief",
+    )
     return parser
 
 
 def main():
     parser = build_argument_parser()
     args = parser.parse_args()
+
+    if args.brief:
+        if args.mode != "shorts":
+            parser.error("--brief cannot be combined with --mode clipnova")
+        try:
+            from pipeline.brief_runner import run_brief_pipeline
+
+            raise SystemExit(run_brief_pipeline(args.brief, args.resume))
+        except SystemExit:
+            raise
+        except Exception as error:
+            print(f"Brief video failed: {error}", file=sys.stderr)
+            raise SystemExit(1) from error
 
     if args.mode == "clipnova":
         raise SystemExit(

@@ -389,32 +389,57 @@ class AssetManager:
                 existing_ids.add(int(parts[-1]))
         
         # Phase 1: API search (sequential, cheap) — collect download candidates
-        candidates: list[tuple[str, Path]] = []  # (link, filepath)
+        candidates: list[tuple[str, Path, dict]] = []
+        matched_sources: dict[int, dict] = {}
         for query in queries:
             if len(candidates) >= max_total:
                 break
             
             try:
-                url = f"https://api.pexels.com/videos/search?query={query}&per_page=5&orientation=portrait&size=medium"
-                response = requests.get(url, headers=headers, timeout=15)
+                response = requests.get(
+                    "https://api.pexels.com/v1/videos/search",
+                    headers=headers,
+                    params={
+                        "query": query,
+                        "per_page": 5,
+                        "orientation": "portrait",
+                        "size": "medium",
+                    },
+                    timeout=15,
+                )
                 response.raise_for_status()
                 data = response.json()
-                
-                for video in data.get('videos', []):
+
+                for video in data.get("videos", []):
                     if len(candidates) >= max_total:
                         break
-                    if video['id'] in existing_ids:
+                    video_id = int(video["id"])
+                    user = video.get("user") or {}
+                    source = {
+                        "provider": "pexels",
+                        "video_id": video_id,
+                        "video_url": str(video.get("url", "")),
+                        "creator": str(user.get("name", "")),
+                        "creator_url": str(user.get("url", "")),
+                        "query": query,
+                        "license": "Pexels License",
+                    }
+                    if video_id in existing_ids:
+                        matched_sources[video_id] = source
                         continue
                     
                     video_files = video.get('video_files', [])
                     if not video_files:
                         continue
                     
-                    best_file = next((f for f in video_files if f.get('height', 0) >= 720), video_files[0])
-                    link = best_file['link']
+                    best_file = next(
+                        (item for item in video_files if item.get("height", 0) >= 720),
+                        video_files[0],
+                    )
+                    link = best_file["link"]
                     
                     slug = "stock_footage"
-                    video_url = video.get('url', '')
+                    video_url = video.get("url", "")
                     if video_url:
                         try:
                             parts = video_url.strip('/').split('/')
@@ -427,9 +452,9 @@ class AssetManager:
                     slug = "".join(c for c in slug if c.isalnum() or c in ('-', '_'))
                     filename = f"{slug}_{video['id']}.mp4"
                     filepath = self.assets_dir / filename
-                    
+
                     if not filepath.exists():
-                        candidates.append((link, filepath))
+                        candidates.append((link, filepath, source))
             
             except Exception as e:
                 print(f"      Warning: Pexels search failed for '{query}': {e}")
@@ -437,8 +462,8 @@ class AssetManager:
         # Phase 2: Concurrent file downloads (network-bound, parallelized)
         downloaded = 0
         
-        def _download_one(item: tuple[str, Path]) -> bool:
-            link, filepath = item
+        def _download_one(item: tuple[str, Path, dict]) -> bool:
+            link, filepath, _source = item
             try:
                 with requests.get(link, stream=True, timeout=30) as r:
                     r.raise_for_status()
@@ -455,14 +480,25 @@ class AssetManager:
                         pass
                 return False
         
-        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="pexels-dl") as pool:
+        max_workers = 4
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="pexels-dl") as pool:
             futures = {pool.submit(_download_one, c): c for c in candidates}
             for future in as_completed(futures):
                 if future.result():
                     downloaded += 1
-        
-        if downloaded > 0:
+                    _, filepath, source = futures[future]
+                    matched_sources[int(source["video_id"])] = source
+
+        if downloaded > 0 or matched_sources:
             self.scan_and_index()
+            for video in self.index.get("videos", []):
+                try:
+                    video_id = int(Path(video["filename"]).stem.rsplit("_", 1)[-1])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if video_id in matched_sources:
+                    video["source"] = matched_sources[video_id]
+            self._save_index()
         
         return downloaded
     
