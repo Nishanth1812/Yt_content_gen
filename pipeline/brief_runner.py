@@ -199,6 +199,8 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
 
         active_stage = "scripts"
         story, archetype = build_brief_story(brief)
+        if not 0.0 < story.duration_seconds <= 60.0:
+            raise ValueError("The supplied script must fit a 60-second short")
         if not manifest.is_complete("scripts"):
             begin("scripts")
             atomic_write_json(paths["scripts"] / "selected_script.json", serialize_story(story))
