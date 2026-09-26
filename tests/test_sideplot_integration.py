@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -24,6 +25,8 @@ class SideplotIntegrationTests(unittest.TestCase):
             "The name UVB seventy six was probably a mistranscription.",
             "The signal is still active today. You can tune in and hear it.",
         ]
+        scene_lengths = [3, 3, 4, 2, 5, 6, 4, 6]
+        voice_durations = dict(zip(lines, scene_lengths))
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             media = root / "media"
@@ -32,13 +35,16 @@ class SideplotIntegrationTests(unittest.TestCase):
                 image = Image.new("RGB", (360, 640), (20 + index * 20, 35, 55 + index * 15))
                 ImageDraw.Draw(image).text((30, 300), f"RADIO {index + 1}", fill="white")
                 image.save(media / f"scene_{index + 1}.jpg")
+            logo = Image.new("RGBA", (360, 100), (0, 0, 0, 0))
+            ImageDraw.Draw(logo).text((12, 24), "SIDEPLOT", fill="white")
+            logo.save(media / "logo.png")
             buzz = generators.Sine(462).to_audio_segment(duration=3500).apply_gain(-18)
             with buzz.export(media / "simulated_signal.wav", format="wav"):
                 pass
 
             words = []
             flat_words = [word for line in lines for word in re.findall(r"\S+", line)]
-            voice_span = 8 * 2.25
+            voice_span = sum(voice_durations.values())
             for i, word in enumerate(flat_words):
                 start = voice_span * i / len(flat_words)
                 words.append({"type": "word", "text": word, "start": start, "end": start + min(.22, voice_span / len(flat_words))})
@@ -55,7 +61,7 @@ class SideplotIntegrationTests(unittest.TestCase):
                 "assets": assets,
                 "captions": {"enabled": True, "style": "sideplot_default", "max_words": 5, "word_timing_file": "word_timing.json"},
                 "sound_design": {"source_events": [{"asset_id": "simulated_buzz", "start": 0, "end": 3, "gain_db": -8}], "silence_events": [{"start": 10, "end": 12}]},
-                "branding": {"name": "Sideplot", "logo_position": "top_left"},
+                "branding": {"name": "Sideplot", "logo": "media/logo.png", "logo_position": "top_left"},
                 "cover": {"frame_time": 1.0, "text": "THE SIGNAL THAT NEVER STOPS"},
                 "metadata": {"youtube_title": "The Buzzer", "instagram_caption": "4625 kHz. Still broadcasting."},
             }
@@ -67,17 +73,19 @@ class SideplotIntegrationTests(unittest.TestCase):
             def local_voice(provider, text, out):
                 calls.append(text)
                 out.parent.mkdir(parents=True, exist_ok=True)
-                with generators.Sine(220).to_audio_segment(duration=2250).apply_gain(-24).export(out, format="wav"):
+                duration = voice_durations[text]
+                with generators.Sine(220).to_audio_segment(duration=duration * 1000).apply_gain(-24).export(out, format="wav"):
                     pass
-                return TTSResult(out, 2.25, "fixture", "fixture")
+                return TTSResult(out, float(duration), "fixture", "fixture")
 
             output_root = root / "rendered"
-            with patch("pipeline.audio.openrouter_tts.OpenRouterTTSProvider.synthesize", autospec=True, side_effect=local_voice), patch("pipeline.sideplot_runner._render_visuals", side_effect=RuntimeError("fixture interrupted before render")):
-                with self.assertRaisesRegex(RuntimeError, "fixture interrupted"):
-                    run_sideplot(package_path, output_root=output_root)
-            run_dir = next((output_root / "uvb76-fixture").iterdir())
-            run_id = run_dir.name
-            output = run_sideplot(package_path, output_root=output_root, resume_run_id=run_id)
+            with patch.dict(os.environ, {"OPENROUTER_API_KEY": "fixture"}):
+                with patch("pipeline.audio.openrouter_tts.OpenRouterTTSProvider.synthesize", autospec=True, side_effect=local_voice), patch("pipeline.sideplot_runner._render_visuals", side_effect=RuntimeError("fixture interrupted before render")):
+                    with self.assertRaisesRegex(RuntimeError, "fixture interrupted"):
+                        run_sideplot(package_path, output_root=output_root)
+                run_dir = next((output_root / "uvb76-fixture").iterdir())
+                run_id = run_dir.name
+                output = run_sideplot(package_path, output_root=output_root, resume_run_id=run_id)
             self.assertEqual(len(calls), 8, "resuming should reuse completed narration cache entries")
 
             self.assertEqual(sorted(path.name for path in output.glob("*.mp4")), ["instagram_reel.mp4", "master.mp4", "youtube_short.mp4"])

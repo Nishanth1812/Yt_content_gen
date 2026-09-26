@@ -14,7 +14,7 @@ Add `--force-refresh` to bypass TTS/remote asset caches. A failed run prints its
 
 ## Package and outputs
 
-The complete UVB-76 package shape is in [sideplot_001.json](../examples/sideplot_001.json). Relative paths are confined to that package's directory. Scene duration hints are minimum visual holds; measured narration is never sped up or clipped. Measured duration may differ from the target. Explicit scene anchors that cannot contain the spoken line fail with a scene-specific error.
+The complete UVB-76 package shape is in [sideplot_001.json](../examples/sideplot_001.json). Relative paths are confined to that package's directory. Scene duration hints are advisory; measured narration is never sped up or clipped to fit them. Only explicit `hold_after` adds a visual hold. Measured duration may differ from the target, with both differences reported. Explicit scene anchors that cannot contain the spoken line fail with a scene-specific error.
 
 Successful runs write to `output/<content_id>/<run_id>/` by default:
 

@@ -94,11 +94,15 @@ def validate_package(
             parsed = urlparse(str(asset.get("source_url", "")))
             if parsed.scheme != "https" or not parsed.hostname:
                 errors.append(f"{prefix}.source_url: must be an HTTPS URL")
+            elif parsed.username or parsed.password:
+                errors.append(f"{prefix}.source_url: embedded credentials are not allowed")
             if asset.get("role") == "authentic_source" and not str(asset.get("provenance_note", "")).strip():
                 errors.append(f"{prefix}.provenance_note: required for authentic source media")
         elif acquisition == "search":
             queries = asset.get("search_queries")
             allowed = asset.get("preferred_source", [])
+            if asset.get("type") != "video":
+                errors.append(f"{prefix}.type: automatic Pexels search currently supports video assets")
             if not isinstance(queries, list) or not any(str(q).strip() for q in queries):
                 errors.append(f"{prefix}.search_queries: required for search assets")
             if not isinstance(allowed, list) or "licensed_stock" not in allowed:
@@ -133,6 +137,17 @@ def validate_package(
         except (TypeError, ValueError):
             errors.append(f"{prefix}.duration_hint: must be positive")
         try:
+            if float(scene.get("hold_after", 0)) < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            errors.append(f"{prefix}.hold_after: must be zero or positive")
+        try:
+            has_hold = float(scene.get("hold_after", 0) or 0) > 0
+        except (TypeError, ValueError):
+            has_hold = False
+        if scene.get("end") is not None and has_hold:
+            errors.append(f"{prefix}: use either a fixed end or hold_after, not both")
+        try:
             start, end = scene.get("start"), scene.get("end")
             if (start is None) != (end is None):
                 raise ValueError
@@ -154,6 +169,8 @@ def validate_package(
                         raise ValueError
                 except (AttributeError, TypeError, ValueError):
                     errors.append(f"{prefix}.overlays[{n}]: require text and positive start/end times")
+                if isinstance(overlay, dict) and overlay.get("position", "center") not in {"top", "center", "bottom"}:
+                    errors.append(f"{prefix}.overlays[{n}].position: expected top, center, or bottom")
 
     for field in ("captions", "sound_design", "branding", "metadata"):
         if not isinstance(data.get(field), dict):
@@ -217,6 +234,8 @@ def validate_package(
                         start, end = float(event["start"]), float(event["end"])
                         if start < 0 or end <= start:
                             raise ValueError
+                        if end > (float(data.get("target_duration")) if isinstance(data.get("target_duration"), (int, float)) else 60):
+                            errors.append(f"{prefix}.end: exceeds target_duration")
                     except (TypeError, ValueError, KeyError):
                         errors.append(f"{prefix}: start/end must be a positive, ordered pair")
                 if kind == "source_events" and event.get("asset_id") not in asset_ids:
@@ -240,7 +259,9 @@ def validate_package(
         source_events = (data.get("sound_design") or {}).get("source_events", [])
         repeated = [event for event in source_events if isinstance(event, dict) and event.get("loop")]
         try:
-            valid_loop = len(repeated) >= 2 and repeated[0].get("asset_id") == repeated[-1].get("asset_id") and float(repeated[0].get("start", -1)) == 0
+            first_scene_id = scenes[0].get("id") if scenes and isinstance(scenes[0], dict) else None
+            begins_at_zero = float(repeated[0].get("start", -1)) == 0 if repeated and not repeated[0].get("scene_id") else bool(repeated and repeated[0].get("scene_id") == first_scene_id and float(repeated[0].get("offset_start", 0)) == 0)
+            valid_loop = len(repeated) >= 2 and repeated[0].get("asset_id") == repeated[-1].get("asset_id") and begins_at_zero
         except (TypeError, ValueError):
             valid_loop = False
         if not valid_loop:

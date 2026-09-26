@@ -28,6 +28,14 @@ def _run(command: list[str], *, timeout: int = 600) -> subprocess.CompletedProce
     return result
 
 
+def _ffconcat_quote(path: Path) -> str:
+    return "'" + path.as_posix().replace("'", "'\\''") + "'"
+
+
+def _filter_path(path: Path) -> str:
+    return path.as_posix().replace("\\", "\\\\").replace(":", r"\:").replace("'", r"\'")
+
+
 def probe_media(path: str | Path) -> dict[str, Any]:
     result = _run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)])
     info = json.loads(result.stdout)
@@ -39,6 +47,8 @@ def probe_media(path: str | Path) -> dict[str, Any]:
     return {
         "width": int(video.get("width", 0)), "height": int(video.get("height", 0)),
         "fps": fps, "duration_seconds": float(info.get("format", {}).get("duration", 0)),
+        "video_duration_seconds": float(video.get("duration", info.get("format", {}).get("duration", 0))),
+        "video_frames": int(video.get("nb_frames", 0) or 0),
         "video_codec": video.get("codec_name", ""), "audio_codec": audio.get("codec_name", ""),
         "audio_present": bool(audio),
     }
@@ -54,6 +64,11 @@ def _public_https(url: str) -> None:
         ip = ipaddress.ip_address(address)
         if not ip.is_global:
             raise ValueError("Asset URL resolves to a non-public address")
+
+
+def _manifest_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -91,21 +106,40 @@ def _download(url: str, destination: Path, *, headers: dict[str, str] | None = N
         temp.unlink(missing_ok=True)
 
 
-def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False) -> tuple[dict[str, Path], list[dict[str, Any]]]:
+def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False, cache_dir: Path | None = None) -> tuple[dict[str, Path], list[dict[str, Any]]]:
     resolved: dict[str, Path] = {}
     manifest: list[dict[str, Any]] = []
+    sound = package.get("sound_design", {})
+    required = {scene["visual_asset_id"] for scene in package["scenes"]}
+    required.update(event["asset_id"] for event in sound.get("source_events", []))
+    required.update(sound[key] for key in ("music_asset_id", "ambience_asset_id") if sound.get(key))
     for asset in package["assets"]:
         asset_id = asset["id"]
+        if asset_id not in required:
+            continue
         if asset["acquisition"] == "supplied":
             path = Path(asset["resolved_path"])
         else:
-            cache_key = hashlib.sha256(json.dumps({k: asset.get(k) for k in ("id", "source_url", "search_queries", "type")}, sort_keys=True).encode()).hexdigest()
-            path = work / "asset_cache" / f"{cache_key}{'.mp4' if asset['type'] == 'video' else '.wav' if asset['type'] == 'audio' else '.jpg'}"
+            cache_key = hashlib.sha256(json.dumps({k: asset.get(k) for k in ("source_url", "search_queries", "type", "acquisition")}, sort_keys=True).encode()).hexdigest()
+            suffix = Path(urllib.parse.urlparse(str(asset.get("source_url", ""))).path).suffix.lower()
+            extensions = {"video": {".mp4", ".mov", ".webm"}, "audio": {".wav", ".mp3", ".m4a", ".aac", ".ogg"}, "image": {".jpg", ".jpeg", ".png", ".webp"}}[asset["type"]]
+            suffix = suffix if suffix in extensions else {"video": ".mp4", "audio": ".wav", "image": ".jpg"}[asset["type"]]
+            path = (cache_dir or work / "asset_cache") / f"{cache_key}{suffix}"
+            sidecar = path.with_suffix(path.suffix + ".json")
             if force:
                 path.unlink(missing_ok=True)
+                sidecar.unlink(missing_ok=True)
+            if path.is_file() and sidecar.is_file():
+                try:
+                    asset["acquisition_record"] = json.loads(sidecar.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    path.unlink(missing_ok=True)
+                    sidecar.unlink(missing_ok=True)
+            elif path.exists():
+                path.unlink()
             if not path.exists():
                 url = asset.get("source_url", "")
-                source = {"provider": "direct_url", "source_url": url}
+                source = {"provider": "direct_url", "source_url": _manifest_url(url)}
                 if asset["acquisition"] == "search":
                     api_key = os.getenv("PEXELS_API_KEY", "").strip()
                     if not api_key:
@@ -125,12 +159,13 @@ def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False) 
                     if not hit:
                         raise RuntimeError(f"Asset {asset_id}: Pexels returned no usable video for {asset['search_queries']!r}")
                     url, candidate = hit
-                    source = {"provider": "pexels", "source_url": candidate.get("url", ""), "author": (candidate.get("user") or {}).get("name", ""), "license": "Pexels License"}
+                    source = {"provider": "pexels", "source_url": candidate.get("url", ""), "author": (candidate.get("user") or {}).get("name", ""), "author_url": (candidate.get("user") or {}).get("url", ""), "license": "Pexels License"}
                 try:
                     _download(url, path)
                 except Exception as error:
                     raise RuntimeError(f"Asset {asset_id}: acquisition failed: {error}") from error
                 asset["acquisition_record"] = source
+                atomic_write_json(sidecar, source)
         if not path.is_file():
             raise FileNotFoundError(f"Asset {asset_id}: file not found: {path}")
         try:
@@ -147,7 +182,11 @@ def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False) 
         if asset["type"] == "audio" and not media["audio_present"]:
             raise RuntimeError(f"Asset {asset_id}: expected an audio stream")
         resolved[asset_id] = path
-        manifest.append({**{k: asset.get(k) for k in ("id", "type", "role", "license", "author", "provenance_note", "source_url")}, **asset.get("acquisition_record", {}), "path": str(path), "sha256": file_hash(path), **media})
+        record = {**{k: asset.get(k) for k in ("id", "type", "role", "license", "author", "provenance_note")}, **asset.get("acquisition_record", {})}
+        source_url = record.get("source_url") or asset.get("source_url")
+        if source_url:
+            record["source_url"] = _manifest_url(str(source_url))
+        manifest.append({**record, "path": str(path), "sha256": file_hash(path), **media})
     return resolved, manifest
 
 
@@ -182,9 +221,11 @@ def _timeline(package: dict[str, Any], narration: list[tuple[Path, float]]) -> t
         end = start + speech_duration
         if spec.get("end") is not None and end > float(spec["end"]):
             raise ValueError(f"Scene {spec['id']} narration ({speech_duration:.2f}s) will not fit its fixed end")
-        visual_end = max(end, start + float(spec.get("duration_hint", speech_duration)))
-        scenes.append({"id": spec["id"], "start": start, "narration_end": end, "end": visual_end, "narration": spec["narration"], "visual_asset_id": spec["visual_asset_id"], "transition": spec.get("transition", "cut"), "visual_motion": spec.get("visual_motion", "static"), "overlays": spec.get("overlays", []), "narration_path": str(audio_path)})
-        cursor = visual_end + float(spec.get("hold_after", 0))
+        hold = float(spec.get("hold_after", 0))
+        explicit_end = float(spec["end"]) if spec.get("end") is not None else None
+        visual_end = explicit_end if explicit_end is not None else end + hold
+        scenes.append({"id": spec["id"], "start": start, "narration_end": end, "end": visual_end, "narration": spec["narration"], "visual_asset_id": spec["visual_asset_id"], "duration_hint": float(spec["duration_hint"]), "duration_hint_delta": round(float(spec["duration_hint"]) - speech_duration, 2), "transition": spec.get("transition", "cut"), "visual_motion": spec.get("visual_motion", "static"), "overlays": spec.get("overlays", []), "narration_path": str(audio_path)})
+        cursor = visual_end
     if cursor > 60:
         raise ValueError(f"Measured timeline is {cursor:.2f}s; Sideplot maximum is 60s")
     if cursor < 15:
@@ -192,18 +233,23 @@ def _timeline(package: dict[str, Any], narration: list[tuple[Path, float]]) -> t
     return scenes, cursor
 
 
-def _resolve_audio_events(package: dict[str, Any], scenes: list[dict[str, Any]]) -> None:
-    starts = {scene["id"]: scene["start"] for scene in scenes}
+def _resolve_audio_events(package: dict[str, Any], scenes: list[dict[str, Any]], duration: float) -> None:
+    by_id = {scene["id"]: scene for scene in scenes}
     for key in ("source_events", "silence_events"):
         for event in package.get("sound_design", {}).get(key, []):
             if event.get("scene_id"):
                 offset = float(event.get("offset_start", 0))
-                base = starts[event["scene_id"]]
+                scene = by_id[event["scene_id"]]
+                base = scene["start"]
                 event["start"] = base + offset
                 event["end"] = base + float(event["offset_end"])
+                if event["end"] > scene["end"]:
+                    raise ValueError(f"sound_design.{key} event extends past scene {scene['id']}")
+            if float(event["end"]) > duration:
+                raise ValueError(f"sound_design.{key} event extends past the measured timeline")
 
 
-def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: dict[str, Path], duration: float, output: Path) -> Path:
+def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: dict[str, Path], duration: float, output: Path, narration_output: Path | None = None) -> Path:
     from pydub import AudioSegment
     mix = AudioSegment.silent(duration=round(duration * 1000), frame_rate=48000).set_channels(2)
     narration_bus = AudioSegment.silent(duration=round(duration * 1000), frame_rate=48000).set_channels(2)
@@ -248,6 +294,13 @@ def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: di
         begin, end = round(float(event["start"]) * 1000), round(float(event["end"]) * 1000)
         if event.get("mute_layers", ["source", "music", "ambience"]):
             bed = bed[:begin] + AudioSegment.silent(duration=max(0, end - begin), frame_rate=48000).set_channels(2) + bed[end:]
+    if narration_output:
+        narration_output.parent.mkdir(parents=True, exist_ok=True)
+        voice = narration_bus
+        if voice.max_dBFS > -1.5:
+            voice = voice.apply_gain(-1.5 - voice.max_dBFS)
+        with voice.export(narration_output, format="wav"):
+            pass
     mix = narration_bus.overlay(bed.apply_gain(float(sound.get("bed_gain_db", 0))))
     if mix.max_dBFS > -1.5:
         mix = mix.apply_gain(-1.5 - mix.max_dBFS)
@@ -285,7 +338,7 @@ def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], asset
         _run(command)
         segments.append(target)
     concat = work / "scenes.txt"
-    concat.write_text("".join(f"file '{p.as_posix()}'\n" for p in segments), encoding="utf-8")
+    concat.write_text("".join(f"file {_ffconcat_quote(p)}\n" for p in segments), encoding="utf-8")
     raw = work / "visual.mp4"
     _run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat), "-c", "copy", str(raw)])
     return raw
@@ -307,7 +360,7 @@ def _caption_events(package: dict[str, Any], scenes: list[dict[str, Any]], durat
             raise RuntimeError(f"Caption transcript does not match narration (similarity {similarity:.2f})")
         return captions
     from pipeline.audio.scribe import captions_from_transcript, transcribe_audio
-    audio = work / "narration.wav"
+    audio = work / "narration_only.wav"
     transcript = transcribe_audio(audio, work / "transcripts")
     captions, similarity = captions_from_transcript(transcript, " ".join(s["narration"] for s in package["scenes"]), max_words=int(captions_cfg.get("max_words", 5)))
     if similarity < 0.7:
@@ -346,6 +399,19 @@ def run_sideplot(package_path: str | Path, *, force_refresh: bool = False, outpu
         raise ValueError("resume_run_id must be a run ID, not a path")
     started = time.monotonic()
     package = load_package(package_path)
+    missing = [name for name in ("ffmpeg", "ffprobe") if not shutil.which(name)]
+    if missing:
+        raise RuntimeError("Required media tools are missing from PATH: " + ", ".join(missing))
+    needed_keys = []
+    if not os.getenv("OPENROUTER_API_KEY", "").strip():
+        needed_keys.append("OPENROUTER_API_KEY")
+    captions = package.get("captions", {})
+    if captions.get("enabled", True) and not captions.get("word_timing_file") and not os.getenv("ELEVENLABS_API_KEY", "").strip():
+        needed_keys.append("ELEVENLABS_API_KEY (or supply word_timing_file)")
+    if any(asset.get("acquisition") == "search" for asset in package["assets"]) and not os.getenv("PEXELS_API_KEY", "").strip():
+        needed_keys.append("PEXELS_API_KEY")
+    if needed_keys:
+        raise RuntimeError("Missing required configuration before acquisition: " + ", ".join(needed_keys))
     package_dir = Path(package["_package_path"]).parent
     root = Path(output_root).expanduser().resolve() if output_root else package_dir / "output"
     run_id = resume_run_id or (datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f") + "_" + slugify(package["content_id"], 24))
@@ -363,21 +429,35 @@ def run_sideplot(package_path: str | Path, *, force_refresh: bool = False, outpu
     else:
         work.mkdir(parents=True, exist_ok=False)
     atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": "RUNNING", "package": package["_package_path"], "package_sha256": package_digest})
-    report: dict[str, Any] = {"content_id": package["content_id"], "run_id": run_id, "stages": {}, "status": "RUNNING", "warnings": []}
+    report: dict[str, Any] = {"content_id": package["content_id"], "run_id": run_id, "stages": {}, "stage_seconds": {}, "status": "RUNNING", "warnings": []}
+    current_stage = "asset_acquisition"
     try:
-        assets, asset_manifest = acquire_assets(package, work, force=force_refresh)
+        phase_started = time.monotonic()
+        assets, asset_manifest = acquire_assets(package, work, force=force_refresh, cache_dir=root / "cache" / "assets" / slugify(package["content_id"]))
         report["stages"]["assets"] = "complete"
+        report["stage_seconds"]["assets"] = round(time.monotonic() - phase_started, 2)
         narration = []
         cache_hits = 0
         tts_dir = root / "cache" / "voice" / slugify(package["content_id"])
+        current_stage = "voice_generation"
+        phase_started = time.monotonic()
         for scene in package["scenes"]:
             path, duration, cached = _tts_segment(scene["narration"], tts_dir, package, force=force_refresh)
             cache_hits += int(cached)
             narration.append((path, duration))
         report["stages"]["voice"] = "complete"
+        report["stage_seconds"]["voice"] = round(time.monotonic() - phase_started, 2)
         report["voice_cache_hits"] = cache_hits
         scenes, duration = _timeline(package, narration)
-        _resolve_audio_events(package, scenes)
+        if abs(duration - float(package["target_duration"])) > 3:
+            report["warnings"].append(f"Measured duration {duration:.1f}s differs from target {float(package['target_duration']):.1f}s; target is advisory.")
+        for scene in scenes:
+            if abs(scene["duration_hint_delta"]) > 1:
+                report["warnings"].append(f"Scene {scene['id']} duration hint differs from measured narration by {scene['duration_hint_delta']:+.1f}s.")
+            for overlay in scene["overlays"]:
+                if float(overlay.get("end", 1.5)) > scene["end"] - scene["start"]:
+                    raise ValueError(f"Scene {scene['id']} overlay extends past its measured scene")
+        _resolve_audio_events(package, scenes, duration)
         if package.get("loop", {}).get("enabled"):
             loop_events = [event for event in package["sound_design"].get("source_events", []) if event.get("loop")]
             if len(loop_events) < 2 or abs(float(loop_events[-1]["end"]) - duration) > .5:
@@ -386,30 +466,38 @@ def run_sideplot(package_path: str | Path, *, force_refresh: bool = False, outpu
         atomic_write_json(work / "edl.json", edit)
         scratch = work / ".work"
         scratch.mkdir(exist_ok=True)
-        _mix_audio(package, scenes, assets, duration, scratch / "narration.wav")
+        current_stage = "audio_mix"
+        phase_started = time.monotonic()
+        _mix_audio(package, scenes, assets, duration, scratch / "narration.wav", scratch / "narration_only.wav")
         report["stages"]["audio_mix"] = "complete"
+        report["stage_seconds"]["audio_mix"] = round(time.monotonic() - phase_started, 2)
+        current_stage = "captions"
         captions = _caption_events(package, scenes, duration, scratch)
         if any(start < 0 or end <= start or end > duration + .05 for _, start, end in captions):
             raise ValueError("Caption timings must stay within the measured video timeline")
         captions = [(text, max(0, start), min(duration, end)) for text, start, end in captions]
         overlays = []
+        position_tags = {"top": r"{\an8}", "center": r"{\an5}", "bottom": r"{\an2}"}
         for scene in scenes:
             for event in scene["overlays"]:
-                overlays.append((str(event.get("text", "")), scene["start"] + float(event.get("start", 0)), scene["start"] + float(event.get("end", 1.5))))
+                position = event.get("position", "center")
+                overlays.append((position_tags[position] + str(event.get("text", "")), scene["start"] + float(event.get("start", 0)), scene["start"] + float(event.get("end", 1.5))))
         hook_text = (package.get("hook") or {}).get("overlay_text")
         if hook_text:
-            overlays.append((str(hook_text), scenes[0]["start"], min(scenes[0]["end"], scenes[0]["start"] + 1.8)))
+            overlays.append((position_tags["top"] + str(hook_text), scenes[0]["start"], min(scenes[0]["end"], scenes[0]["start"] + 1.8)))
         all_text = captions + overlays
         atomic_write_text(scratch / "captions.srt", _srt(all_text))
         atomic_write_text(work / "captions.srt", _srt(all_text))
         visuals = _render_visuals(package, scenes, assets, scratch, duration)
         master = work / "master.mp4"
+        current_stage = "render"
+        phase_started = time.monotonic()
         style = "FontName=Arial,FontSize=48,PrimaryColour=&H00F4F1EA,OutlineColour=&H70000000,BorderStyle=1,Outline=2,Shadow=0,Alignment=2,MarginV=270,MarginL=90,MarginR=90"
-        sub_path = (scratch / "captions.srt").as_posix().replace(":", r"\:")
+        sub_path = _filter_path(scratch / "captions.srt")
         video_inputs = ["-i", str(visuals)]
         logo = package.get("branding", {}).get("resolved_logo")
         if logo:
-            video_inputs += ["-i", logo]
+            video_inputs += ["-loop", "1", "-framerate", "30", "-i", logo]
             position = package["branding"].get("logo_position", "top_left")
             x, y = ("w-overlay_w-80", "h-overlay_h-300") if position == "bottom_right" else ("80", "140")
         subtitles = f"subtitles='{sub_path}':force_style='{style}'" if all_text else "null"
@@ -423,11 +511,13 @@ def run_sideplot(package_path: str | Path, *, force_refresh: bool = False, outpu
             audio_index = 1
         _run(["ffmpeg", "-y", "-v", "error", *video_inputs, "-i", str(scratch / "narration.wav"), "-filter_complex", filter_graph, "-map", video_map, "-map", f"{audio_index}:a:0", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(master)])
         report["stages"]["render"] = "complete"
+        report["stage_seconds"]["render"] = round(time.monotonic() - phase_started, 2)
+        current_stage = "package"
         for name in ("instagram_reel.mp4", "youtube_short.mp4"):
             shutil.copyfile(master, work / name)
         cover_time = min(max(0.0, float(package.get("cover", {}).get("frame_time", 0.5))), max(0, duration - .1))
         cover = work / "cover.jpg"
-        _run(["ffmpeg", "-y", "-v", "error", "-ss", f"{cover_time:.3f}", "-i", str(master), "-frames:v", "1", "-q:v", "2", str(cover)])
+        _run(["ffmpeg", "-y", "-v", "error", "-i", str(master), "-ss", f"{cover_time:.3f}", "-frames:v", "1", "-q:v", "2", str(cover)])
         _write_cut_review(master, scenes, work / "cut_review.jpg")
         cover_cfg = package.get("cover", {})
         if cover_cfg.get("text"):
@@ -444,13 +534,21 @@ def run_sideplot(package_path: str | Path, *, force_refresh: bool = False, outpu
         atomic_write_json(work / "metadata.json", metadata)
         atomic_write_json(work / "asset_manifest.json", {"assets": asset_manifest})
         probe = probe_media(master)
+        current_stage = "qa"
+        phase_started = time.monotonic()
         qa_errors = []
         if (probe["width"], probe["height"]) != (1080, 1920): qa_errors.append("unexpected output resolution")
         if abs(probe["fps"] - 30) > .02: qa_errors.append("unexpected output frame rate")
+        if probe["video_duration_seconds"] < duration - .5: qa_errors.append("video stream is shorter than the edit timeline")
+        if probe["video_frames"] and probe["video_frames"] < round(duration * 29): qa_errors.append("video stream has too few frames")
         if probe["video_codec"] != "h264" or probe["audio_codec"] != "aac" or not probe["audio_present"]: qa_errors.append("expected H.264 video and AAC audio")
         if abs(probe["duration_seconds"] - duration) > 1.0: qa_errors.append("render duration differs from edit timeline")
-        if qa_errors: raise RuntimeError("QA failed: " + "; ".join(qa_errors))
+        if qa_errors:
+            report.update({"status": "FAILED_QA", "qa_errors": qa_errors})
+            atomic_write_json(work / "qa_report.json", {"status": "FAILED_QA", "media": probe, "errors": qa_errors})
+            raise RuntimeError("QA failed: " + "; ".join(qa_errors))
         _run(["ffmpeg", "-v", "error", "-i", str(master), "-f", "null", "-"])
+        report["stage_seconds"]["qa"] = round(time.monotonic() - phase_started, 2)
         report.update({"status": "TEST_ONLY_RENDER" if package.get("test_only") else "READY_FOR_REVIEW", "duration_seconds": probe["duration_seconds"], "media": probe, "qa": "passed", "output_files": ["master.mp4", "instagram_reel.mp4", "youtube_short.mp4", "cover.jpg", "cut_review.jpg", "metadata.json", "asset_manifest.json", "build_report.json", "qa_report.json", "edl.json", "captions.srt"], "tts_characters": sum(len(scene["narration"]) for scene in package["scenes"]), "tts_model": package.get("voice", {}).get("model", "fish-audio/s2.1-pro-free:free"), "elapsed_seconds": round(time.monotonic() - started, 2)})
         atomic_write_json(work / "qa_report.json", {"status": report["status"], "media": probe, "errors": []})
         atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": report["status"], "package": package["_package_path"], "package_sha256": package_digest})
@@ -458,7 +556,10 @@ def run_sideplot(package_path: str | Path, *, force_refresh: bool = False, outpu
         shutil.rmtree(scratch, ignore_errors=True)
         return work
     except Exception as error:
-        report.update({"status": "FAILED_STAGE", "error": str(error), "elapsed_seconds": round(time.monotonic() - started, 2)})
-        atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": "FAILED_STAGE", "package": package["_package_path"], "package_sha256": package_digest, "error": str(error)})
+        status = "FAILED_QA" if current_stage == "qa" else "FAILED_STAGE"
+        report.update({"status": status, "failed_stage": current_stage, "error": str(error), "elapsed_seconds": round(time.monotonic() - started, 2)})
+        if status == "FAILED_QA" and not (work / "qa_report.json").exists():
+            atomic_write_json(work / "qa_report.json", {"status": status, "errors": [str(error)]})
+        atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": status, "failed_stage": current_stage, "package": package["_package_path"], "package_sha256": package_digest, "error": str(error)})
         atomic_write_json(work / "build_report.json", report)
         raise
