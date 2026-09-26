@@ -20,7 +20,7 @@ class SideplotPackageTests(unittest.TestCase):
             "assets": [{"id": "radio", "type": "image", "acquisition": "supplied", "role": "illustrative", "path": "radio.png", "license": "licensed", "author": "Sideplot"}],
             "captions": {"enabled": False, "style": "sideplot_default", "max_words": 5},
             "sound_design": {}, "branding": {"name": "Sideplot"},
-            "metadata": {"youtube_title": "A Strange Signal", "instagram_caption": "A signal."},
+            "metadata": {"youtube_title": "A Strange Signal", "youtube_description": "A story about the signal.", "instagram_caption": "A signal.", "instagram_alt_text": "A receiver displays a signal."},
         }
 
     def test_valid_package_resolves_supplied_paths_inside_package_directory(self):
