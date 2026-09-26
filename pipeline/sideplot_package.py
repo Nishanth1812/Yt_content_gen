@@ -157,7 +157,7 @@ def validate_package(
             errors.append(f"{prefix}: start/end must be a positive, ordered pair")
         if scene.get("transition", "cut") not in {"cut", "fade"}:
             errors.append(f"{prefix}.transition: expected cut or fade")
-        if scene.get("visual_motion", "static") not in {"static", "slow_zoom", "slow_pan"}:
+        if scene.get("visual_motion", "slow_zoom") not in {"static", "slow_zoom", "slow_pan"}:
             errors.append(f"{prefix}.visual_motion: unsupported motion")
         overlays = scene.get("overlays", [])
         if not isinstance(overlays, list):
@@ -171,6 +171,16 @@ def validate_package(
                     errors.append(f"{prefix}.overlays[{n}]: require text and positive start/end times")
                 if isinstance(overlay, dict) and overlay.get("position", "center") not in {"top", "center", "bottom"}:
                     errors.append(f"{prefix}.overlays[{n}].position: expected top, center, or bottom")
+
+    hook = data.get("hook")
+    if hook is not None:
+        if not isinstance(hook, dict):
+            errors.append("hook: expected an object")
+        elif scenes and isinstance(scenes[0], dict):
+            if hook.get("narration") and hook["narration"] != scenes[0].get("narration"):
+                errors.append("hook.narration: must match the first scene narration")
+            if hook.get("audio_asset") and hook["audio_asset"] not in asset_ids:
+                errors.append(f"hook.audio_asset: unknown asset {hook['audio_asset']!r}")
 
     for field in ("captions", "sound_design", "branding", "metadata"):
         if not isinstance(data.get(field), dict):
@@ -266,6 +276,18 @@ def validate_package(
             valid_loop = False
         if not valid_loop:
             errors.append("loop: declare matching source_events at the opening and ending with loop=true")
+    metadata = data.get("metadata", {})
+    if isinstance(metadata, dict):
+        requested_metadata = {
+            "youtube_shorts": ("youtube_title", "youtube_description"),
+            "instagram_reels": ("instagram_caption", "instagram_alt_text"),
+        }
+        for platform in platforms or []:
+            for key in requested_metadata.get(platform, ()):
+                if not str(metadata.get(key, "")).strip():
+                    errors.append(f"metadata.{key}: required when {platform} is requested")
+    if "test_only" in data and not isinstance(data["test_only"], bool):
+        errors.append("test_only: expected true or false")
     return errors
 
 

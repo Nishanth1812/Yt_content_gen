@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import time
+import textwrap
 import urllib.parse
 import urllib.error
 import urllib.request
@@ -37,7 +38,7 @@ def _filter_path(path: Path) -> str:
 
 
 def probe_media(path: str | Path) -> dict[str, Any]:
-    result = _run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)])
+    result = _run(["ffprobe", "-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", str(path)])
     info = json.loads(result.stdout)
     streams = info.get("streams", [])
     video = next((s for s in streams if s.get("codec_type") == "video"), {})
@@ -48,7 +49,7 @@ def probe_media(path: str | Path) -> dict[str, Any]:
         "width": int(video.get("width", 0)), "height": int(video.get("height", 0)),
         "fps": fps, "duration_seconds": float(info.get("format", {}).get("duration", 0)),
         "video_duration_seconds": float(video.get("duration", info.get("format", {}).get("duration", 0))),
-        "video_frames": int(video.get("nb_frames", 0) or 0),
+        "video_frames": int(video.get("nb_read_frames", video.get("nb_frames", 0)) or 0),
         "video_codec": video.get("codec_name", ""), "audio_codec": audio.get("codec_name", ""),
         "audio_present": bool(audio),
     }
@@ -197,7 +198,10 @@ def _tts_segment(text: str, destination: Path, package: dict[str, Any], *, force
     reference = voice_cfg.get("resolved_reference_audio", config.reference_audio)
     reference_hash = file_hash(reference) if reference and Path(reference).is_file() else ""
     config = OpenRouterTTSConfig(model=voice_cfg.get("model", config.model), voice=voice_cfg.get("voice", config.voice), response_format="wav", timeout_seconds=config.timeout_seconds, reference_audio=reference, reference_text=voice_cfg.get("reference_text", config.reference_text))
-    key = hashlib.sha256(json.dumps([text, config.model, config.voice, voice_cfg.get("style", "calm documentary"), reference_hash, config.reference_text], ensure_ascii=False).encode()).hexdigest()
+    requested_style = str(voice_cfg.get("style", "calm documentary")).casefold()
+    style_tag = next((tag for tag in ("calm", "neutral", "serious", "whispering") if tag in requested_style), "calm")
+    spoken_input = f"[{style_tag}] {text}"
+    key = hashlib.sha256(json.dumps([text, config.model, config.voice, style_tag, reference_hash, config.reference_text], ensure_ascii=False).encode()).hexdigest()
     output = destination / f"{key}.wav"
     if output.is_file() and not force:
         try:
@@ -205,7 +209,7 @@ def _tts_segment(text: str, destination: Path, package: dict[str, Any], *, force
         except Exception:
             output.unlink(missing_ok=True)
     provider = OpenRouterTTSProvider(os.getenv("OPENROUTER_API_KEY", ""), config)
-    result = provider.synthesize(text, output)
+    result = provider.synthesize(spoken_input, output)
     return result.path, result.duration_seconds, False
 
 
@@ -224,7 +228,7 @@ def _timeline(package: dict[str, Any], narration: list[tuple[Path, float]]) -> t
         hold = float(spec.get("hold_after", 0))
         explicit_end = float(spec["end"]) if spec.get("end") is not None else None
         visual_end = explicit_end if explicit_end is not None else end + hold
-        scenes.append({"id": spec["id"], "start": start, "narration_end": end, "end": visual_end, "narration": spec["narration"], "visual_asset_id": spec["visual_asset_id"], "duration_hint": float(spec["duration_hint"]), "duration_hint_delta": round(float(spec["duration_hint"]) - speech_duration, 2), "transition": spec.get("transition", "cut"), "visual_motion": spec.get("visual_motion", "static"), "overlays": spec.get("overlays", []), "narration_path": str(audio_path)})
+        scenes.append({"id": spec["id"], "start": start, "narration_end": end, "end": visual_end, "narration": spec["narration"], "visual_asset_id": spec["visual_asset_id"], "duration_hint": float(spec["duration_hint"]), "duration_hint_delta": round(float(spec["duration_hint"]) - speech_duration, 2), "transition": spec.get("transition", "cut"), "visual_motion": spec.get("visual_motion", "slow_zoom"), "overlays": spec.get("overlays", []), "narration_path": str(audio_path)})
         cursor = visual_end
     if cursor > 60:
         raise ValueError(f"Measured timeline is {cursor:.2f}s; Sideplot maximum is 60s")
@@ -302,6 +306,11 @@ def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: di
         with voice.export(narration_output, format="wav"):
             pass
     mix = narration_bus.overlay(bed.apply_gain(float(sound.get("bed_gain_db", 0))))
+    if package.get("loop", {}).get("enabled"):
+        crossfade_ms = min(120, len(mix) // 4)
+        head, tail = mix[:crossfade_ms], mix[-crossfade_ms:]
+        bridge = tail.fade_out(crossfade_ms).overlay(head.fade_in(crossfade_ms))
+        mix = mix[:-crossfade_ms] + bridge
     if mix.max_dBFS > -1.5:
         mix = mix.apply_gain(-1.5 - mix.max_dBFS)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -310,9 +319,48 @@ def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: di
     return output
 
 
+def _loop_boundary_delta(path: Path) -> float:
+    from pydub import AudioSegment
+    with path.open("rb") as source_file:
+        audio = AudioSegment.from_file(source_file)
+    samples = audio.get_array_of_samples()
+    channels = audio.channels
+    head = samples[:channels]
+    tail = samples[-channels:]
+    return max(abs(int(a) - int(b)) for a, b in zip(head, tail)) / float(1 << (8 * audio.sample_width - 1))
+
+
 def _srt(captions: list[tuple[str, float, float]]) -> str:
     from pipeline.audio.scribe import format_srt_timestamp
     return "\n".join(f"{i}\n{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}\n{text}\n" for i, (text, start, end) in enumerate(captions, 1))
+
+
+def _ass_time(seconds: float) -> str:
+    centiseconds = max(0, round(seconds * 100))
+    hours, remainder = divmod(centiseconds, 360_000)
+    minutes, remainder = divmod(remainder, 6_000)
+    whole_seconds, centiseconds = divmod(remainder, 100)
+    return f"{hours}:{minutes:02}:{whole_seconds:02}.{centiseconds:02}"
+
+
+def _ass_text(text: str) -> str:
+    return text.replace("\\", r"\\").replace("{", r"\{").replace("}", r"\}").replace("\n", r"\N")
+
+
+def _write_ass(captions: list[tuple[str, float, float]], overlays: list[tuple[str, float, float, str]], path: Path) -> None:
+    styles = [
+        "Style: Caption,Arial,48,&H00F4F1EA,&H000000FF,&H70000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,90,90,270,1",
+        "Style: OverlayTop,Arial,64,&H00F4F1EA,&H000000FF,&H70000000,&H00000000,1,0,0,0,100,100,0,0,1,2,1,8,90,90,170,1",
+        "Style: OverlayCenter,Arial,64,&H00F4F1EA,&H000000FF,&H70000000,&H00000000,1,0,0,0,100,100,0,0,1,2,1,5,90,90,90,1",
+        "Style: OverlayBottom,Arial,64,&H00F4F1EA,&H000000FF,&H70000000,&H00000000,1,0,0,0,100,100,0,0,1,2,1,2,90,90,430,1",
+    ]
+    rows = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920", "WrapStyle: 2", "ScaledBorderAndShadow: yes", "", "[V4+ Styles]", "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding", *styles, "", "[Events]", "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text"]
+    for text, start, end in captions:
+        rows.append(f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Caption,,0,0,0,,{_ass_text(text)}")
+    style = {"top": "OverlayTop", "center": "OverlayCenter", "bottom": "OverlayBottom"}
+    for text, start, end, position in overlays:
+        rows.append(f"Dialogue: 1,{_ass_time(start)},{_ass_time(end)},{style[position]},,0,0,0,,{_ass_text(text)}")
+    atomic_write_text(path, "\n".join(rows) + "\n")
 
 
 def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], assets: dict[str, Path], work: Path, duration: float) -> Path:
@@ -323,12 +371,18 @@ def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], asset
         target = work / f"scene_{index:03d}.mp4"
         length = scene["end"] - scene["start"]
         filters = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1,format=yuv420p"
+        motion_type = spec.get("visual_motion", "slow_zoom")
+        if motion_type in {"slow_zoom", "slow_pan"} and source.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+            scale = "scale=1200:2134:force_original_aspect_ratio=increase"
+            if motion_type == "slow_zoom":
+                motion = f"{scale},crop=1080:1920:x=(in_w-out_w)/2:y=(in_h-out_h)/2,zoompan=z='min(zoom+0.0004,1.08)':d=1:s=1080x1920:fps=30,trim=duration={length:.3f},setpts=PTS-STARTPTS"
+            else:
+                motion = f"{scale},crop=1080:1920:x='(in_w-out_w)*on/{max(1, round(length * 30))}':y=(in_h-out_h)/2,fps=30"
+            filters = motion + ",setsar=1,format=yuv420p"
         if scene["transition"] == "fade":
             filters += f",fade=t=out:st={max(0, length - .15):.3f}:d=0.15"
         if index and scenes[index - 1]["transition"] == "fade":
             filters += ",fade=t=in:st=0:d=0.15"
-        if spec.get("visual_motion") in {"slow_zoom", "slow_pan"} and source.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
-            filters = f"scale=1200:2134:force_original_aspect_ratio=increase,crop=1080:1920:x='(in_w-out_w)/2':y='(in_h-out_h)/2',zoompan=z='min(zoom+0.0004,1.08)':d=1:s=1080x1920:fps=30,trim=duration={length:.3f},setpts=PTS-STARTPTS,setsar=1,format=yuv420p"
         command = ["ffmpeg", "-y", "-v", "error"]
         if source.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
             command += ["-loop", "1", "-framerate", "30", "-i", str(source)]
@@ -436,6 +490,9 @@ def run_sideplot(package_path: str | Path, *, force_refresh: bool = False, outpu
         assets, asset_manifest = acquire_assets(package, work, force=force_refresh, cache_dir=root / "cache" / "assets" / slugify(package["content_id"]))
         report["stages"]["assets"] = "complete"
         report["stage_seconds"]["assets"] = round(time.monotonic() - phase_started, 2)
+        for asset in asset_manifest:
+            if str(asset.get("license", "")).casefold() == "unknown":
+                report["warnings"].append(f"Asset {asset['id']} has unknown license information; verify rights before publishing.")
         narration = []
         cache_hits = 0
         tts_dir = root / "cache" / "voice" / slugify(package["content_id"])
@@ -462,6 +519,8 @@ def run_sideplot(package_path: str | Path, *, force_refresh: bool = False, outpu
             loop_events = [event for event in package["sound_design"].get("source_events", []) if event.get("loop")]
             if len(loop_events) < 2 or abs(float(loop_events[-1]["end"]) - duration) > .5:
                 raise ValueError("Loop audio events must match the same source at the start and end of the measured timeline")
+            if loop_events[0]["start"] > .01:
+                raise ValueError("Loop opening source audio must start at the beginning of the timeline")
         edit = {"schema_version": 1, "content_id": package["content_id"], "duration_seconds": duration, "scenes": scenes}
         atomic_write_json(work / "edl.json", edit)
         scratch = work / ".work"
@@ -469,6 +528,11 @@ def run_sideplot(package_path: str | Path, *, force_refresh: bool = False, outpu
         current_stage = "audio_mix"
         phase_started = time.monotonic()
         _mix_audio(package, scenes, assets, duration, scratch / "narration.wav", scratch / "narration_only.wav")
+        if package.get("loop", {}).get("enabled"):
+            boundary_delta = _loop_boundary_delta(scratch / "narration.wav")
+            report["loop_boundary_delta"] = round(boundary_delta, 4)
+            if boundary_delta > .25:
+                report["warnings"].append("Loop boundary has an audible sample jump; review the final buzz-to-opening transition.")
         report["stages"]["audio_mix"] = "complete"
         report["stage_seconds"]["audio_mix"] = round(time.monotonic() - phase_started, 2)
         current_stage = "captions"
@@ -477,32 +541,31 @@ def run_sideplot(package_path: str | Path, *, force_refresh: bool = False, outpu
             raise ValueError("Caption timings must stay within the measured video timeline")
         captions = [(text, max(0, start), min(duration, end)) for text, start, end in captions]
         overlays = []
-        position_tags = {"top": r"{\an8}", "center": r"{\an5}", "bottom": r"{\an2}"}
         for scene in scenes:
             for event in scene["overlays"]:
                 position = event.get("position", "center")
-                overlays.append((position_tags[position] + str(event.get("text", "")), scene["start"] + float(event.get("start", 0)), scene["start"] + float(event.get("end", 1.5))))
+                overlays.append((str(event.get("text", "")), scene["start"] + float(event.get("start", 0)), scene["start"] + float(event.get("end", 1.5)), position))
         hook_text = (package.get("hook") or {}).get("overlay_text")
         if hook_text:
-            overlays.append((position_tags["top"] + str(hook_text), scenes[0]["start"], min(scenes[0]["end"], scenes[0]["start"] + 1.8)))
-        all_text = captions + overlays
-        atomic_write_text(scratch / "captions.srt", _srt(all_text))
-        atomic_write_text(work / "captions.srt", _srt(all_text))
-        visuals = _render_visuals(package, scenes, assets, scratch, duration)
-        master = work / "master.mp4"
+            overlays.append((str(hook_text), scenes[0]["start"], min(scenes[0]["end"], scenes[0]["start"] + 1.8), "top"))
+        atomic_write_text(scratch / "captions.srt", _srt(captions))
+        atomic_write_text(work / "captions.srt", _srt(captions))
+        ass_path = scratch / "captions.ass"
+        _write_ass(captions, overlays, ass_path)
         current_stage = "render"
         phase_started = time.monotonic()
-        style = "FontName=Arial,FontSize=48,PrimaryColour=&H00F4F1EA,OutlineColour=&H70000000,BorderStyle=1,Outline=2,Shadow=0,Alignment=2,MarginV=270,MarginL=90,MarginR=90"
-        sub_path = _filter_path(scratch / "captions.srt")
+        visuals = _render_visuals(package, scenes, assets, scratch, duration)
+        master = work / "master.mp4"
+        sub_path = _filter_path(ass_path)
         video_inputs = ["-i", str(visuals)]
         logo = package.get("branding", {}).get("resolved_logo")
         if logo:
             video_inputs += ["-loop", "1", "-framerate", "30", "-i", logo]
             position = package["branding"].get("logo_position", "top_left")
             x, y = ("w-overlay_w-80", "h-overlay_h-300") if position == "bottom_right" else ("80", "140")
-        subtitles = f"subtitles='{sub_path}':force_style='{style}'" if all_text else "null"
+        subtitles = f"ass='{sub_path}'" if captions or overlays else "null"
         if logo:
-            filter_graph = f"[1:v][0:v]scale2ref=w=180:h=-1[logo][base];[base][logo]overlay=x={x}:y={y}:eof_action=repeat[brand];[brand]{subtitles}[v]"
+            filter_graph = f"[1:v]scale=w=180:h=100:force_original_aspect_ratio=decrease[logo];[0:v][logo]overlay=x={x}:y={y}:eof_action=repeat[brand];[brand]{subtitles}[v]"
             video_map = "[v]"
             audio_index = 2
         else:
@@ -525,7 +588,7 @@ def run_sideplot(package_path: str | Path, *, force_refresh: bool = False, outpu
             image = Image.open(cover).convert("RGB")
             draw = ImageDraw.Draw(image)
             font = ImageFont.truetype("arial.ttf", 70) if Path("C:/Windows/Fonts/arial.ttf").exists() else ImageFont.load_default()
-            text = str(cover_cfg["text"])
+            text = "\n".join(textwrap.wrap(str(cover_cfg["text"]), width=22))
             bbox = draw.multiline_textbbox((0, 0), text, font=font, align="center", spacing=8, stroke_width=2)
             x, y = (image.width - (bbox[2] - bbox[0])) // 2, image.height * 2 // 3
             draw.multiline_text((x, y), text, font=font, fill="#f4f1ea", align="center", spacing=8, stroke_width=2, stroke_fill="#151515")
@@ -540,7 +603,7 @@ def run_sideplot(package_path: str | Path, *, force_refresh: bool = False, outpu
         if (probe["width"], probe["height"]) != (1080, 1920): qa_errors.append("unexpected output resolution")
         if abs(probe["fps"] - 30) > .02: qa_errors.append("unexpected output frame rate")
         if probe["video_duration_seconds"] < duration - .5: qa_errors.append("video stream is shorter than the edit timeline")
-        if probe["video_frames"] and probe["video_frames"] < round(duration * 29): qa_errors.append("video stream has too few frames")
+        if probe["video_frames"] < round(duration * 29): qa_errors.append("video stream has too few frames")
         if probe["video_codec"] != "h264" or probe["audio_codec"] != "aac" or not probe["audio_present"]: qa_errors.append("expected H.264 video and AAC audio")
         if abs(probe["duration_seconds"] - duration) > 1.0: qa_errors.append("render duration differs from edit timeline")
         if qa_errors:
@@ -550,7 +613,7 @@ def run_sideplot(package_path: str | Path, *, force_refresh: bool = False, outpu
         _run(["ffmpeg", "-v", "error", "-i", str(master), "-f", "null", "-"])
         report["stage_seconds"]["qa"] = round(time.monotonic() - phase_started, 2)
         report.update({"status": "TEST_ONLY_RENDER" if package.get("test_only") else "READY_FOR_REVIEW", "duration_seconds": probe["duration_seconds"], "media": probe, "qa": "passed", "output_files": ["master.mp4", "instagram_reel.mp4", "youtube_short.mp4", "cover.jpg", "cut_review.jpg", "metadata.json", "asset_manifest.json", "build_report.json", "qa_report.json", "edl.json", "captions.srt"], "tts_characters": sum(len(scene["narration"]) for scene in package["scenes"]), "tts_model": package.get("voice", {}).get("model", "fish-audio/s2.1-pro-free:free"), "elapsed_seconds": round(time.monotonic() - started, 2)})
-        atomic_write_json(work / "qa_report.json", {"status": report["status"], "media": probe, "errors": []})
+        atomic_write_json(work / "qa_report.json", {"status": report["status"], "media": probe, "timeline_duration_seconds": duration, "scene_count": len(scenes), "caption_count": len(captions), "asset_count": len(asset_manifest), "errors": []})
         atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": report["status"], "package": package["_package_path"], "package_sha256": package_digest})
         atomic_write_json(work / "build_report.json", report)
         shutil.rmtree(scratch, ignore_errors=True)

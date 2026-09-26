@@ -8,11 +8,11 @@
 
 **Audit:** `docs/SIDEPLOT_PIPELINE_AUDIT.md`
 **Gap table:** `docs/SIDEPLOT_PIPELINE_GAPS.md`
-**Status:** Planning only. No Sideplot implementation or end-to-end render is claimed by this document.
+**Status:** First implementation delivered. The runnable workflow is documented in [sideplot-workflow.md](sideplot-workflow.md); the eight-scene local fixture reaches `TEST_ONLY_RENDER`. Live Fish/Scribe/Pexels requests and publishable authentic recordings were not used for the fixture. This plan remains the target contract; remaining differences are listed in the workflow and final implementation report.
 
 ## Scope and fixed decisions
 
-- Input format is **JSON v1**, extending the current JSON brief convention. YAML needs another parser and is deferred. CLI: `python run_pipeline.py --package path/to/sideplot_001.json [--resume RUN_ID | --force-refresh]`. Force refresh starts a new run and cannot be combined with resume.
+- Input format is **JSON v1**, extending the current JSON brief convention. YAML needs another parser and is deferred. CLI: `python -m pipeline.sideplot --package path/to/sideplot_001.json [--resume RUN_ID | --force-refresh]`. A dedicated entry point keeps the already-edited `run_pipeline.py` and its existing modes isolated. Force refresh starts a new run and cannot be combined with resume.
 - Sideplot uses the supplied script, hook, scene instructions, authenticity/rights information and metadata. It never calls trend/story generation or viral scoring, and never queues an upload.
 - Format is exactly 1080×1920, 30 FPS, H.264/AAC MP4, 15–60 seconds. `target_duration` and scene `duration_hint` are soft goals. Explicit `start`/`end` are hard constraints: reject them if measured narration cannot fit without clipping. The resolved timeline contains the actual times.
 - Scene narration is generated separately with `fish-audio/s2.1-pro-free:free` by default, preserving the previously selected model. A source recording is a separate audio asset, never used as the narration voice. Voice style defaults to neutral/natural; brand voice reference or configured voice is optional.

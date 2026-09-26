@@ -43,11 +43,14 @@ class SideplotIntegrationTests(unittest.TestCase):
                 pass
 
             words = []
-            flat_words = [word for line in lines for word in re.findall(r"\S+", line)]
-            voice_span = sum(voice_durations.values())
-            for i, word in enumerate(flat_words):
-                start = voice_span * i / len(flat_words)
-                words.append({"type": "word", "text": word, "start": start, "end": start + min(.22, voice_span / len(flat_words))})
+            cursor = 0.0
+            for line in lines:
+                line_words = re.findall(r"\S+", line)
+                per_word = voice_durations[line] / len(line_words)
+                for i, word in enumerate(line_words):
+                    start = cursor + per_word * i
+                    words.append({"type": "word", "text": word, "start": start, "end": start + min(.22, per_word)})
+                cursor += voice_durations[line]
             (root / "word_timing.json").write_text(json.dumps({"words": words}), encoding="utf-8")
 
             assets = [{"id": f"visual_{i+1}", "type": "image", "acquisition": "supplied", "role": "illustrative", "path": f"media/scene_{i+1}.jpg", "license": "test_generated", "author": "Sideplot test"} for i in range(8)]
@@ -63,7 +66,7 @@ class SideplotIntegrationTests(unittest.TestCase):
                 "sound_design": {"source_events": [{"asset_id": "simulated_buzz", "start": 0, "end": 3, "gain_db": -8}], "silence_events": [{"start": 10, "end": 12}]},
                 "branding": {"name": "Sideplot", "logo": "media/logo.png", "logo_position": "top_left"},
                 "cover": {"frame_time": 1.0, "text": "THE SIGNAL THAT NEVER STOPS"},
-                "metadata": {"youtube_title": "The Buzzer", "instagram_caption": "4625 kHz. Still broadcasting."},
+                "metadata": {"youtube_title": "The Buzzer", "youtube_description": "A test package about a signal.", "instagram_caption": "4625 kHz. Still broadcasting.", "instagram_alt_text": "A radio signal test image."},
             }
             package_path = root / "sideplot.json"
             package_path.write_text(json.dumps(package), encoding="utf-8")
@@ -71,9 +74,10 @@ class SideplotIntegrationTests(unittest.TestCase):
             calls = []
 
             def local_voice(provider, text, out):
-                calls.append(text)
+                narration_text = text.split("] ", 1)[-1]
+                calls.append(narration_text)
                 out.parent.mkdir(parents=True, exist_ok=True)
-                duration = voice_durations[text]
+                duration = voice_durations[narration_text]
                 with generators.Sine(220).to_audio_segment(duration=duration * 1000).apply_gain(-24).export(out, format="wav"):
                     pass
                 return TTSResult(out, float(duration), "fixture", "fixture")
@@ -90,6 +94,11 @@ class SideplotIntegrationTests(unittest.TestCase):
 
             self.assertEqual(sorted(path.name for path in output.glob("*.mp4")), ["instagram_reel.mp4", "master.mp4", "youtube_short.mp4"])
             self.assertTrue(all((output / name).is_file() for name in ("cover.jpg", "metadata.json", "asset_manifest.json", "build_report.json", "qa_report.json", "edl.json", "captions.srt")))
+            subtitles = (output / "captions.srt").read_text(encoding="utf-8")
+            phrase_at = subtitles.index("But sometimes")
+            timecode = subtitles.rfind(" --> ", 0, phrase_at)
+            self.assertGreaterEqual(subtitles.rfind("00:00:10,", 0, timecode), 0)
+            self.assertNotIn("THE SIGNAL THAT NEVER STOPS", subtitles)
             probe = probe_media(output / "master.mp4")
             self.assertEqual((probe["width"], probe["height"]), (1080, 1920))
             self.assertAlmostEqual(probe["fps"], 30, places=2)

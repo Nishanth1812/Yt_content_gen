@@ -40,3 +40,12 @@ The two platform MP4s are byte copies of the master until platform-specific enco
 The renderer supports supplied files, researched HTTPS files, approved Pexels stock searches, measured Fish narration, Scribe or supplied word timing, restrained image motion, cuts/fades, text events, optional logo, source audio, music/ambience beds, ducking, silence, cover text, and file-based failed-run resumption. Pexels/direct downloads are size-bounded and HTTPS redirects are checked before following. It does not generate or fabricate evidence.
 
 The Sideplot CLI is `python -m pipeline.sideplot` so the pre-existing `run_pipeline.py` edits and all existing modes remain intact. Video-use's conversational edit step is represented by the persisted EDL and cut review sheet; this unattended package path requires no per-run interactive confirmation.
+
+## Current limits
+
+- Automatic stock search is Pexels video only. Other researched sources must be supplied as local files or direct HTTPS URLs.
+- QA checks the encoded stream, dimensions, frame rate, duration, audio presence, and full decode, and applies FFmpeg loudness normalization. It does not measure caption bounding boxes, speech transcription accuracy when supplied timings are used, or evidence authenticity.
+- Captions use Scribe or supplied timed words. There is no offline caption fallback.
+- Covers use a selected master frame with optional supplied text. Platform exports currently share the same encode.
+- `loop.enabled` requires the same source-audio asset at both ends, adds a 120 ms audio head/tail crossfade, and reports the endpoint sample delta. Review that transition and the visual cut manually; source identity alone cannot guarantee a seamless loop.
+- The build report records TTS character count and stage time; API dollar cost is omitted because provider rates are not configured in this repository.
