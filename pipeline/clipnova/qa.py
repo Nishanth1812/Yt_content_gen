@@ -7,7 +7,7 @@ from pathlib import Path
 
 def validate_clipnova_output(
     video_path: Path,
-    max_duration: float = 59.0,
+    max_duration: float = 30.0,
     target_resolution: tuple[int, int] = (1080, 1920),
     target_fps: float = 30.0,
 ) -> dict:
@@ -105,7 +105,7 @@ def validate_clipnova_output(
     )
 
     reasons: list[str] = []
-    if duration is not None and duration > max_duration + 0.5:
+    if duration is not None and duration > max_duration:
         reasons.append(f"Video too long: {duration:.1f}s (max {max_duration:.1f}s)")
     if resolution is not None and tuple(resolution) != tuple(target_resolution):
         reasons.append(

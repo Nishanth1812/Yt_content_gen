@@ -104,11 +104,45 @@ def _expand_window(
     return start, end
 
 
+def _read_audio_mono(audio_path: Path, sample_rate: int = _FPS) -> np.ndarray:
+    """Decode audio to a mono float array in [-1, 1] using ffmpeg."""
+    import shutil
+    import subprocess
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found on PATH")
+    result = subprocess.run(
+        [
+            ffmpeg,
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-i",
+            str(audio_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            str(sample_rate),
+            "-f",
+            "f32le",
+            "-",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        message = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ffmpeg decode failed: {message}")
+    return np.frombuffer(result.stdout, dtype=np.float32).copy()
+
+
 def detect_highlights_from_audio(
     audio_path: Path,
     clip_id: str,
-    min_duration: float = 5.0,
-    max_duration: float = 60.0,
+    min_duration: float = 15.0,
+    max_duration: float = 30.0,
     min_gap_seconds: float = 5.0,
     energy_threshold: float | None = None,
     max_highlights: int = 1,
@@ -130,15 +164,9 @@ def detect_highlights_from_audio(
     if not audio_path.exists():
         return []
 
-    try:
-        from moviepy.editor import AudioFileClip
-    except ImportError:  # pragma: no cover - environment specific
-        return []
-
     window_seconds = 0.25
     try:
-        with AudioFileClip(str(audio_path)) as audio_clip:
-            mono = audio_clip.to_soundarray(fps=_FPS, nbytes=2).mean(axis=1)
+        mono = _read_audio_mono(audio_path, sample_rate=_FPS)
     except Exception as exc:
         print(f"      Warning: Highlight detection failed for {audio_path}: {exc}")
         return []

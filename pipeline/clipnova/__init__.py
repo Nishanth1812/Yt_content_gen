@@ -1,12 +1,10 @@
 """ClipNova pipeline primitives for viral gaming clip generation."""
 
-from .manifest import ManifestError, ManifestLoadResult, load_manifest
-from .models import ClipRights, ClipSource
+from .models import ClipSource
+from .sources import ClipListError, load_clip_list
 
 __all__ = [
-    "ClipRights",
+    "ClipListError",
     "ClipSource",
-    "ManifestError",
-    "ManifestLoadResult",
-    "load_manifest",
+    "load_clip_list",
 ]

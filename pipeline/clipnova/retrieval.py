@@ -8,13 +8,11 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass
-from datetime import date
 from pathlib import Path
 from typing import Sequence
 
-from .manifest import ALLOWED_RIGHTS_STATUSES
 from .models import ClipSource
-from .providers.base import ClipProvider
+from .providers.base import ClipProvider, _is_under
 
 
 @dataclass(frozen=True)
@@ -30,15 +28,7 @@ class StagedClip:
 class ClipIngestionReport:
     accepted: tuple[StagedClip, ...]
     rejected: tuple[dict, ...]
-    skipped: tuple[dict, ...]
-
-
-def _is_under(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
+    skipped: tuple[StagedClip, ...]
 
 
 def _safe_clip_id(clip_id: str) -> str:
@@ -57,18 +47,6 @@ def _hash_file(path: Path) -> tuple[str, int]:
 
 
 def _validate_source_path(source: ClipSource, allowed_roots: Sequence[Path]) -> Path:
-    rights = source.rights
-    if rights.status not in ALLOWED_RIGHTS_STATUSES:
-        raise ValueError(f"{source.clip_id}: rights status is not authorized")
-    if not source.creator.strip() or not source.source_url.strip():
-        raise ValueError(f"{source.clip_id}: creator and source_url are required")
-    if not rights.license_name.strip() or not rights.proof_reference.strip():
-        raise ValueError(f"{source.clip_id}: rights proof and license are required")
-    if not rights.attribution.strip():
-        raise ValueError(f"{source.clip_id}: rights attribution is required")
-    if rights.expires_at is not None and rights.expires_at < date.today():
-        raise ValueError(f"{source.clip_id}: rights are expired")
-
     candidate = source.local_path.expanduser().resolve()
     if not candidate.exists():
         raise ValueError(f"{source.clip_id}: source file does not exist")
@@ -153,13 +131,7 @@ def run_ingestion(
             rejected.append({"clip_id": source.clip_id, "message": str(exc)})
             continue
         if staged.status == "skipped":
-            skipped.append(
-                {
-                    "clip_id": source.clip_id,
-                    "path": str(staged.path),
-                    "sha256": staged.sha256,
-                }
-            )
+            skipped.append(staged)
         else:
             accepted.append(staged)
     return ClipIngestionReport(tuple(accepted), tuple(rejected), tuple(skipped))
@@ -177,16 +149,20 @@ def write_report(report: ClipIngestionReport, path: Path) -> None:
                 "path": str(item.path),
                 "sha256": item.sha256,
                 "bytes_copied": item.bytes_copied,
-                "creator": item.clip.creator,
-                "game": item.clip.game,
                 "title": item.clip.title,
-                "attribution": item.clip.rights.attribution,
-                "proof_reference": item.clip.rights.proof_reference,
+                "game": item.clip.game,
             }
             for item in report.accepted
         ],
         "rejected": list(report.rejected),
-        "skipped": list(report.skipped),
+        "skipped": [
+            {
+                "clip_id": item.clip.clip_id,
+                "path": str(item.path),
+                "sha256": item.sha256,
+            }
+            for item in report.skipped
+        ],
     }
     with tempfile.NamedTemporaryFile(
         mode="w",

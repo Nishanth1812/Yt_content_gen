@@ -1,16 +1,19 @@
 """ClipNova clip rendering — create vertical 9:16 gaming clips.
 
-Combines gameplay footage, a blurred background, kinetic captions, and a hook
-text overlay into a Shorts-ready clip. All overlays are rendered with PIL to
-avoid a moviepy ImageMagick dependency.
+Combines gameplay footage, a blurred background, a hook text overlay, and
+(optionally) a commentary voiceover into a Shorts-ready clip. All overlays
+are rendered with PIL to avoid a moviepy ImageMagick dependency.
 """
+
+import shutil
+import subprocess
+import tempfile
 
 import numpy as np
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from pipeline.clipnova.captions import CaptionCue
 from pipeline.clipnova.highlights import HighlightWindow
 
 
@@ -48,67 +51,26 @@ def _wrap_text(text: str, font: ImageFont.FreeTypeFont, max_width: int) -> list[
     return lines
 
 
-def _caption_overlay(
-    cue: CaptionCue,
-    width: int,
-    height: int,
-    font_size: int = 40,
-) -> np.ndarray:
-    """Render a full-frame RGBA overlay for one caption cue."""
-    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-
-    font = _load_font(font_size, bold=True)
-    padding = 12
-    max_width = int(width * 0.92)
-    lines = _wrap_text(cue.text, font, max_width - padding * 2)
-    if not lines:
-        return np.asarray(overlay)
-
-    line_height = font_size + 10
-    block_height = line_height * len(lines)
-    y_start = height - block_height - 140  # keep clear of UI, above bottom
-
-    for index, line in enumerate(lines):
-        bbox = draw.textbbox((0, 0), line, font=font)
-        text_width = bbox[2] - bbox[0]
-        x = (width - text_width) // 2
-        y = y_start + index * line_height
-
-        # Rounded translucent backing bar
-        draw.rounded_rectangle(
-            (x - padding, y - 8, x + text_width + padding, y + font_size + 8),
-            radius=10,
-            fill=(0, 0, 0, 150),
-        )
-        # Soft outline for contrast on bright gameplay
-        for dx in (-2, 2):
-            for dy in (-2, 2):
-                draw.text((x + dx, y + dy), line, font=font, fill=(0, 0, 0, 255))
-        draw.text((x, y), line, font=font, fill=(255, 255, 255, 255))
-
-    return np.asarray(overlay)
-
-
 def _hook_overlay(
     text: str,
     width: int,
     height: int,
     font_size: int = 64,
+    top_margin: int = 280,
 ) -> np.ndarray:
-    """Render a bold full-width hook banner near the top."""
+    """Render a bold full-width hook banner in the top safe area."""
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
     font = _load_font(font_size, bold=True)
     padding = 18
-    max_width = int(width * 0.96)
+    max_width = int(width * 0.92)
     lines = _wrap_text(text, font, max_width - padding * 2)
     if not lines:
         return np.asarray(overlay)
 
     line_height = font_size + 12
-    y_start = 40
+    y_start = top_margin
 
     for index, line in enumerate(lines):
         bbox = draw.textbbox((0, 0), line, font=font)
@@ -158,14 +120,95 @@ def _make_clip(
     return clip
 
 
+def _segment_bounds(
+    highlight: HighlightWindow | None,
+    source_duration: float,
+    max_duration: float,
+) -> tuple[float, float]:
+    """Compute the (start, end) segment to cut, hard-capped at max_duration."""
+    start = highlight.start if highlight else 0.0
+    if highlight and highlight.end > start:
+        end = min(highlight.end, source_duration)
+    else:
+        end = source_duration  # whole-clip fallback
+    end = min(end, start + max_duration)
+    return max(0.0, start), max(start + 0.01, end)
+
+
+def _extract_audio_segment(
+    source_path: Path,
+    start: float,
+    end: float,
+    output_path: Path,
+) -> bool:
+    """Cut the game audio for [start, end) to ``output_path`` via ffmpeg."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return False
+    result = subprocess.run(
+        [
+            ffmpeg,
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(source_path),
+            "-ss",
+            f"{start:.3f}",
+            "-t",
+            f"{end - start:.3f}",
+            "-vn",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            str(output_path),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    return result.returncode == 0 and output_path.exists()
+
+
+def _mux_video_audio(
+    video_path: Path,
+    audio_path: Path | None,
+    output_path: Path,
+) -> bool:
+    """Mux a rendered video with an optional audio track via ffmpeg."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return False
+    command = [ffmpeg, "-nostdin", "-loglevel", "error", "-y", "-i", str(video_path)]
+    if audio_path is not None:
+        command += ["-i", str(audio_path)]
+    command += [
+        "-map",
+        "0:v:0",
+        "-c:v",
+        "copy",
+    ]
+    if audio_path is not None:
+        command += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
+    command += [str(output_path)]
+    result = subprocess.run(command, capture_output=True, check=False)
+    return result.returncode == 0 and output_path.exists()
+
+
 def create_viral_gaming_clip(
     source_path: Path,
     output_path: Path,
-    clip_id: str,
+clip_id: str,
     highlight: HighlightWindow | None = None,
-    captions: list[CaptionCue] | None = None,
     hook_text: str | None = None,
-    target_resolution: tuple[int, int] = (1080, 1920),
+    voiceover_path: Path | None = None,
+        game_audio_volume: float = 0.25,
+        voice_volume: float = 1.0,
+        max_duration: float = 30.0,
+        target_resolution: tuple[int, int] = (1080, 1920),
     add_engagement_overlays: bool = True,
 ) -> Path:
     """Create a vertical 9:16 gaming clip from a source video.
@@ -175,8 +218,11 @@ def create_viral_gaming_clip(
         output_path: Where to write the rendered clip.
         clip_id: Identifier used for log messages.
         highlight: Optional window to cut from the source.
-        captions: Timed caption cues to burn in.
         hook_text: Hook banner text (defaults to a clip-specific phrase).
+        voiceover_path: Optional commentary audio to mix over the game audio.
+        game_audio_volume: Volume multiplier for the original game audio.
+        voice_volume: Volume multiplier for the voiceover track.
+        max_duration: Hard cap on the rendered clip length in seconds.
         target_resolution: (width, height) of the output.
         add_engagement_overlays: Whether to include subscribe/watermark bars.
 
@@ -184,16 +230,15 @@ def create_viral_gaming_clip(
         Path to the rendered clip (``output_path``) or the source when the
         render fails and no edit is required.
     """
-    from moviepy.editor import AudioFileClip, VideoFileClip
+    from moviepy.editor import VideoFileClip
 
     width, height = target_resolution
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     with VideoFileClip(str(source_path)) as source:
-        start = highlight.start if highlight else 0.0
-        end = min(highlight.end if highlight else source.duration, source.duration)
-        segment = source.subclip(max(0.0, start), max(start + 0.01, end))
+        start, end = _segment_bounds(highlight, source.duration, max_duration)
+        segment = source.subclip(start, end)
 
         # Blurred background: scaled to fill, heavy gaussian blur.
         background = segment.resize((width, height)).fl_image(
@@ -218,22 +263,10 @@ def create_viral_gaming_clip(
             foreground = segment.crop(x1=0, y1=y0, x2=fw, y2=y0 + new_h)
         foreground = foreground.resize((width, height))
 
-        # Audio: use the segment's own audio (game sound + commentary).
-        audio = segment.audio
-        if audio is not None:
-            foreground = foreground.set_audio(audio)
-
-        # Overlays.
+        # Video only: moviepy renders frames + overlays. Audio is mixed and
+        # muxed afterwards with ffmpeg to avoid moviepy's Windows temp-audio
+        # locking bug.
         overlays: list = []
-        if captions:
-            for cue in captions:
-                cue_start = max(0.0, cue.start - start)
-                cue_end = min(cue.end - start, foreground.duration)
-                if cue_end <= cue_start:
-                    continue
-                array = _caption_overlay(cue, width, height)
-                overlays.append(_make_clip(array, cue_start, cue_end, width, height))
-
         hook = hook_text or f"{clip_id} - viral moment"
         hook_array = _hook_overlay(hook, width, height)
         overlays.append(_make_clip(hook_array, 0.0, min(3.0, foreground.duration), width, height))
@@ -243,20 +276,52 @@ def create_viral_gaming_clip(
 
         composite = _vertical_composite(foreground, background, overlays)
 
+        temp_video: Path | None = None
+        temp_audio: Path | None = None
         try:
-            composite.write_videofile(
-                str(output_path),
-                codec="libx264",
-                audio_codec="aac",
-                bitrate="4000k",
-                fps=30,
-                preset="medium",
-                threads=4,
-                logger=None,
-            )
-        except Exception as exc:
-            print(f"      Warning: Clip render failed for {clip_id}: {exc}")
-            return Path(source_path)
+            with tempfile.TemporaryDirectory(dir=output_path.parent) as temp_dir:
+                temp_video = Path(temp_dir) / "video_only.mp4"
+                try:
+                    composite.write_videofile(
+                        str(temp_video),
+                        codec="libx264",
+                        audio=False,
+                        bitrate="4000k",
+                        fps=30,
+                        preset="medium",
+                        threads=4,
+                        logger=None,
+                    )
+                except Exception as exc:
+                    print(f"      Warning: Clip render failed for {clip_id}: {exc}")
+                    return Path(source_path)
+
+                # Audio: duck the game audio under the voiceover (if any).
+                has_audio = False
+                if voiceover_path is not None:
+                    from pipeline.clipnova.voiceover import mix_audio_files
+
+                    temp_audio = Path(temp_dir) / "mixed.mp3"
+                    if mix_audio_files(
+                        source_path,
+                        voiceover_path,
+                        temp_audio,
+                        game_volume=game_audio_volume,
+                        voice_volume=voice_volume,
+                    ):
+                        has_audio = True
+                if not has_audio:
+                    temp_audio = Path(temp_dir) / "game.mp3"
+                    if _extract_audio_segment(source_path, start, end, temp_audio):
+                        has_audio = True
+
+                if not _mux_video_audio(
+                    temp_video,
+                    temp_audio if has_audio else None,
+                    output_path,
+                ):
+                    print(f"      Warning: Clip mux failed for {clip_id}")
+                    return Path(source_path)
         finally:
             try:
                 composite.close()
@@ -267,7 +332,7 @@ def create_viral_gaming_clip(
 
 
 def _build_watermark(width: int, height: int, duration: float):
-    """Small semi-transparent watermark bar at the bottom edge."""
+    """Small semi-transparent watermark bar in the bottom safe area."""
     from moviepy.editor import ImageClip
 
     bar = Image.new("RGBA", (width, 90), (0, 0, 0, 0))
@@ -283,4 +348,4 @@ def _build_watermark(width: int, height: int, duration: float):
         fill=(255, 255, 255, 200),
     )
     clip = ImageClip(np.asarray(bar), transparent=True).set_duration(duration)
-    return clip.set_position(("center", "bottom"))
+    return clip.set_position(("center", height - 480))

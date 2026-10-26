@@ -6,15 +6,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from ..models import ClipSource
-from .base import ProviderIssue
-
-
-def _is_under(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
+from .base import ProviderIssue, _is_under
 
 
 class LocalClipProvider:

@@ -119,7 +119,7 @@ class TestYouTubeFetch(unittest.TestCase):
         from pipeline.clipnova.used_clips import source_key
 
         def _fake_fetch_youtube(max_clips, max_source_minutes, region, exclude_keys=None):
-            used = source_key(ClipSource(clip_id="used", download_url="https://www.youtube.com/watch?v=used1"))
+            source_key(ClipSource(clip_id="used", download_url="https://www.youtube.com/watch?v=used1"))
             fresh = ClipSource(
                 clip_id="fresh",
                 download_url="https://www.youtube.com/watch?v=fresh1",

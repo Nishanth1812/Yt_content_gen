@@ -16,7 +16,7 @@ from core.config import PipelineConfig
 
 from pipeline.artifacts import ContentLayout, RunManifest, atomic_write_json
 
-from .commentary import CommentaryScript, generate_commentary_script, save_commentary
+from .commentary import generate_commentary_script, save_commentary
 from .download import DownloadError, download_clip
 from .fetch import FetchError, fetch_trending_sources
 from .highlights import HighlightWindow, detect_highlights_from_audio, save_highlight_windows
@@ -220,7 +220,7 @@ class ClipNovaRunner:
                         staged.path,
                         source.clip_id,
                         min_duration=float(getattr(self.config, "clipnova_min_highlight_duration", 15.0)),
-                        max_duration=float(getattr(self.config, "clipnova_max_highlight_duration", 60.0)),
+                        max_duration=float(getattr(self.config, "clipnova_max_highlight_duration", 30.0)),
                         max_highlights=int(getattr(self.config, "clipnova_max_highlights", 1)),
                     )
                     if not highlights:
@@ -319,7 +319,7 @@ class ClipNovaRunner:
                             voiceover_path=voiceover_path,
                             game_audio_volume=float(getattr(self.config, "clipnova_game_audio_volume", 0.25)),
                             voice_volume=float(getattr(self.config, "clipnova_commentary_volume", 1.0)),
-                            max_duration=float(getattr(self.config, "clipnova_max_clip_seconds", 59.0)),
+                            max_duration=float(getattr(self.config, "clipnova_max_clip_seconds", 30.0)),
                             target_resolution=tuple(getattr(self.config, "target_resolution", (1080, 1920))),
                         )
                         if final == staged.path:
@@ -416,7 +416,7 @@ class ClipNovaRunner:
                 if rendered_clips:
                     qa_record = validate_clipnova_output(
                         rendered_clips[0],
-                        max_duration=float(getattr(self.config, "clipnova_max_clip_seconds", 59.0)),
+                        max_duration=float(getattr(self.config, "clipnova_max_clip_seconds", 30.0)),
                         target_resolution=tuple(getattr(self.config, "target_resolution", (1080, 1920))),
                     )
                 atomic_write_json(run_dir / "qa_report.json", qa_record)

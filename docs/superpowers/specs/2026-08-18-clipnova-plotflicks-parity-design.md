@@ -21,6 +21,10 @@ with AI commentary voiceovers. PlotFlicks Shorts mode itself is untouched.
   the source of truth. If an artifact is missing or invalid, that stage is
   re-run.
 - The pipeline remains generate-only. Nothing is uploaded.
+- A clip that has already been rendered in any prior run is never
+  re-discovered by auto-fetch. Clip identity is its `download_url`
+  (YouTube video ID / Twitch clip ID) or, for local sources, the source
+  file path. Only successfully rendered clips are recorded as used.
 
 ## Architecture
 
@@ -59,6 +63,13 @@ New modules:
 - `pipeline/clipnova/qa.py` — `validate_clipnova_output()`: file exists,
   duration within bounds, 1080×1920, fps ≥ 29.5, audio stream present;
   returns a `ValidationResult`-style record and writes `qa_report.json`.
+- `pipeline/clipnova/used_clips.py` — a persistent JSON registry at
+  `Content/ClipNova/used_clips.json`. `used_clip_keys()` loads previously
+  used identities; `record_used_clip(source)` appends a rendered clip's key
+  atomically. `fetch_trending_sources()` gains an `exclude_keys` parameter
+  and drops any source whose `download_url` (or local path) is in the
+  registry before ranking, so previously rendered clips never return. The
+  runner records a clip as used only after its render stage completes.
 
 `run_pipeline.py` wires `--mode clipnova --resume <run_id>` (currently it
 rejects resume), prints a ClipNova banner, and emits the PlotFlicks-style
@@ -86,6 +97,7 @@ Content/
   ClipNova/
     Incoming/   (transient downloads, unchanged)
     Working/    (staged/deduped media, unchanged)
+    used_clips.json   (persistent registry of rendered clip identities)
 ```
 
 ## Packaging details
@@ -107,15 +119,20 @@ Content/
 - `ffmpeg` missing or a failed mix/mux records a warning and the clip is
   rejected from `qa`, mirroring today's fallback-to-source behavior only for
   genuinely fatal renders.
+- If auto-fetch returns only clips already in the used-clips registry, the
+  run reports a useful error (all candidates were already rendered) instead
+  of re-rendering a previous clip.
 
 ## Testing
 
 - Unit tests for the parameterized `RunManifest.create(stages=...)`.
 - Unit tests for `thumbnail.py` (frame extraction, enhancement, variants)
   and `qa.py` (duration/resolution/fps/audio checks) with mocked ffmpeg.
+- Unit tests for `used_clips.py` (registry load/append/atomicity, fetch
+  exclusion) and a runner test proving a rendered clip is recorded once.
 - CLI tests: `--mode clipnova --resume <run_id>` reuses completed stages;
   a failed `render` stage re-runs only from render onward; zero-rendered run
-  exits non-zero.
+  exits non-zero; an all-used auto-fetch exits non-zero with a clear message.
 - Existing 130 ClipNova/PlotFlicks tests stay green.
 
 ## What stays the same

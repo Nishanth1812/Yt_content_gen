@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from pipeline.clipnova.runner import ClipNovaRunner, run_clipnova_complete
+from pipeline.clipnova.runner import run_clipnova_complete
 
 
 def _standard_mocks():

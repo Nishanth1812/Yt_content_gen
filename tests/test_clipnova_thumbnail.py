@@ -40,9 +40,6 @@ class TestExtractClipThumbnail(unittest.TestCase):
 
 class TestGenerateThumbnailVariants(unittest.TestCase):
     def test_writes_red_and_orange_variants(self):
-        import shutil
-        import subprocess
-
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             base = root / "base.jpg"
