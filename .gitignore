@@ -138,6 +138,7 @@ celerybeat.pid
 .env
 .envrc
 .venv
+.venv-impl/
 env/
 venv/
 ENV/
@@ -209,11 +210,23 @@ __marimo__/
 output/ 
 assets/
 
+# Sideplot script builds: media, caches and rendered runs
+sideplot_runs/
+
+
 # Generated local media / validation artifacts
 *.tempTEMP_MPY_*
 *.temp.mp3
 *.temp.wav
 *.temp.mp4
+# fruit test-run logs
+fruit_run_*.log
+# per-run failure scratch directories
+_failed_run*/
+# rendered thumbnail/sheet scratch images
+_*_sheet.jpg
+# truncated-file backups
+*.truncated.bak
 /validation_output.txt
 /validation_results.txt
 /validation_venv.txt
@@ -239,10 +252,15 @@ config.json
 
 # Backend state and queue files
 backend/queue_state.json
+backend/queue_state.*.json
 backend/*.db
+backend/upload_logs/
 
 # Debug and temporary files
 debug_*.py
 debug_*.txt
 debug_*.png
 debug_*.mp4
+
+# Superpowers SDD scratch workspace
+.superpowers/

@@ -1,7 +1,6 @@
 """
 Check video assets for corruption and optionally remove problematic files.
 """
-import os
 from pathlib import Path
 from moviepy.editor import VideoFileClip
 
@@ -17,7 +16,7 @@ def check_video_integrity(video_path):
         for t in test_points:
             if t >= 0 and t < duration:
                 try:
-                    frame = clip.get_frame(t)
+                    clip.get_frame(t)
                 except Exception as e:
                     clip.close()
                     return False, f"Error at {t:.2f}s: {str(e)}"

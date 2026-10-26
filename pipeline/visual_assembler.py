@@ -2,60 +2,11 @@ import os
 import time
 import numpy as np
 from PIL import Image
+from pipeline.effects import create_film_grain, apply_vignette, apply_cinematic_grade
 from pipeline.story_generator import StoryOutput
 
 if not hasattr(Image, 'ANTIALIAS'):
     Image.ANTIALIAS = Image.LANCZOS
-
-
-def create_film_grain(size: tuple, intensity: int = 12) -> np.ndarray:
-    """Create realistic film grain pattern (not random noise)."""
-    # Use Gaussian noise for more natural film grain
-    noise = np.random.normal(0, intensity, (*size[::-1], 3))
-    return noise.astype(np.int16)
-
-
-def apply_vignette(frame: np.ndarray, strength: float = 0.35) -> np.ndarray:
-    """Apply smooth Gaussian vignette with soft edges."""
-    rows, cols = frame.shape[:2]
-    X = np.arange(0, cols)
-    Y = np.arange(0, rows)
-    X, Y = np.meshgrid(X, Y)
-    center_x, center_y = cols / 2, rows / 2
-    # Use Gaussian falloff for smoother vignette
-    sigma = max(rows, cols) * 0.5
-    mask = np.exp(-((X - center_x)**2 + (Y - center_y)**2) / (2 * sigma**2))
-    mask = 1 - (1 - mask) * strength
-    mask = np.dstack([mask] * 3)
-    result = frame * mask
-    return result.astype(np.uint8)
-
-
-def apply_cinematic_grade(frame: np.ndarray) -> np.ndarray:
-    """Apply professional cinematic color grading (teal shadows, orange highlights)."""
-    result = frame.astype(np.float32)
-    
-    # Lift blacks slightly (avoid crushed blacks) - add 8 to shadows
-    result = np.clip(result + 8, 0, 255)
-    
-    # Increase contrast slightly
-    mid = 128
-    result = np.clip((result - mid) * 1.08 + mid, 0, 255)
-    
-    # Teal-orange color grade (subtle)
-    # Add teal to shadows (boost blue, reduce red in dark areas)
-    luminance = np.mean(result, axis=2, keepdims=True)
-    shadow_mask = np.clip(1 - (luminance / 128), 0, 1)
-    highlight_mask = np.clip((luminance - 128) / 127, 0, 1)
-    
-    # Shadows: add teal (reduce red, boost blue slightly)
-    result[:, :, 0] = np.clip(result[:, :, 0] - shadow_mask[:, :, 0] * 6, 0, 255)  # Red
-    result[:, :, 2] = np.clip(result[:, :, 2] + shadow_mask[:, :, 0] * 8, 0, 255)  # Blue
-    
-    # Highlights: add warmth (boost red slightly)
-    result[:, :, 0] = np.clip(result[:, :, 0] + highlight_mask[:, :, 0] * 6, 0, 255)  # Red
-    
-    return result.astype(np.uint8)
 
 
 def print_progress(start_time: float, step: str, total_steps: int, current_step: int):
@@ -65,18 +16,32 @@ def print_progress(start_time: float, step: str, total_steps: int, current_step:
     print(f"      [{current_step}/{total_steps}] {step} | Elapsed: {elapsed:.1f}s | Est. remaining: {remaining:.1f}s", flush=True)
 
 
-def assemble_video(story_output: StoryOutput, visual_path: str, output_path: str, audio_path: str = None) -> str:
+def assemble_video(
+    story_output: StoryOutput,
+    visual_path: str,
+    output_path: str,
+    audio_path: str = None,
+    target_resolution: tuple[int, int] | None = None,
+    target_fps: int | None = None,
+) -> str:
     # Lazy import to avoid WinError 6 on Windows
     from moviepy.editor import VideoFileClip, CompositeVideoClip, concatenate_videoclips
     from core.config import PipelineConfig
-    from pipeline.advanced_visual_assembler import build_kinetic_subtitle_clips
+    from pipeline.advanced_visual_assembler import (
+        TerminalEncodingLogger,
+        build_kinetic_subtitle_clips,
+        run_ffmpeg_with_progress,
+    )
 
     if not os.path.exists(visual_path):
         raise FileNotFoundError(f"Visual asset not found: {visual_path}")
     
     start_time = time.time()
     duration = story_output.duration_seconds
-    target_fps = PipelineConfig.get_video_preset().fps
+    target_fps = int(
+        target_fps
+        or getattr(PipelineConfig, "target_fps", PipelineConfig.get_video_preset().fps)
+    )
     total_steps = 6
     
     print_progress(start_time, "Loading video", total_steps, 1)
@@ -107,8 +72,10 @@ def assemble_video(story_output: StoryOutput, visual_path: str, output_path: str
     
     print_progress(start_time, "Converting to 9:16 portrait", total_steps, 2)
     # Target: 1080x1920 (9:16 aspect ratio for YouTube Shorts)
-    target_width = 1080
-    target_height = 1920
+    target_width, target_height = tuple(
+        target_resolution
+        or getattr(PipelineConfig, "target_resolution", (1080, 1920))
+    )
     target_aspect = target_width / target_height  # 0.5625
     
     # Get source dimensions
@@ -187,54 +154,56 @@ def assemble_video(story_output: StoryOutput, visual_path: str, output_path: str
     
     print_progress(start_time, "Encoding video", total_steps, 6)
     print(f"      Writing to: {Path(output_path).name}", flush=True)
+    print("      Encode: MoviePy render starting (single pass, final quality)...", flush=True)
     
-    # Write to temp file first
+    # Write directly with the final quality settings — yuv420p and faststart
+    # baked into the first (and only) encode pass.
     temp_output = str(Path(output_path).with_suffix('.temp.mp4'))
     
     final.write_videofile(
         temp_output,
         fps=target_fps,
         codec='libx264',
-        preset='veryslow',
+        preset='slow',
         audio_codec='aac',
         audio_bitrate='320k',
-        bitrate='30000k',
-        logger=None,
+        ffmpeg_params=[
+            '-profile:v', 'baseline',  # Maximum compatibility
+            '-level', '5.1',
+            '-pix_fmt', 'yuv420p',     # Required for browser playback
+            '-crf', '10',
+            '-movflags', '+faststart', # Enable progressive download
+        ],
+        logger=TerminalEncodingLogger("MoviePy render").impl,
     )
+    print("      Encode complete", flush=True)
     
-    # Re-encode with ffmpeg to ensure yuv420p and proper compatibility
-    print("      Re-encoding for compatibility...", flush=True)
-    import subprocess
+    # Stream-copy remux only (no re-encode) to guarantee faststart moov placement.
+    print("      Remux pass: FFmpeg stream-copy (faststart)...", flush=True)
     
     ffmpeg_cmd = [
         'ffmpeg', '-y',
         '-i', temp_output,
-        '-c:v', 'libx264',
-        '-profile:v', 'baseline',  # Maximum compatibility
-        '-level', '5.1',
-        '-pix_fmt', 'yuv420p',     # Required for browser playback
-        '-crf', '10',
-        '-preset', 'veryslow',
-        '-r', str(target_fps),
-        '-c:a', 'aac',
-        '-b:a', '320k',
-        '-movflags', '+faststart', # Enable progressive download
+        '-c', 'copy',
+        '-movflags', '+faststart',
         output_path
     ]
     
     try:
-        result = subprocess.run(ffmpeg_cmd, capture_output=True, text=True, timeout=300)
-        if result.returncode == 0:
-            # Remove temp file
+        result_code = run_ffmpeg_with_progress(
+            ffmpeg_cmd,
+            duration=duration,
+            label="FFmpeg remux",
+            timeout=600,
+        )
+        if result_code == 0:
             try:
                 os.remove(temp_output)
             except:
                 pass
-            print("      Re-encoding complete", flush=True)
+            print("      Remux complete", flush=True)
         else:
-            print(f"      Warning: Re-encoding failed, using original")
-            print(f"      FFmpeg error: {result.stderr[:200]}")
-            # Use original temp file
+            print(f"      Warning: Remux failed, using original")
             if os.path.exists(temp_output):
                 os.rename(temp_output, output_path)
     except Exception as e:

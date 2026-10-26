@@ -2,7 +2,6 @@
 Chatterbox TTS Audio Generator - High-quality voice synthesis with CPU support.
 Uses Chatterbox Turbo TTS model with automatic fallback to edge-tts.
 """
-import asyncio
 import contextlib
 import io
 import logging
@@ -11,11 +10,11 @@ import shutil
 import warnings
 from pathlib import Path
 from typing import Optional, Tuple
-import tempfile
 
 os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("TQDM_DISABLE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_XET", "true")
 
 # Suppress deprecation warnings from torch/transformers (these are from Chatterbox dependencies)
 warnings.filterwarnings("ignore", message=".*torch.backends.cuda.sdp_kernel.*")
@@ -27,6 +26,7 @@ warnings.filterwarnings("ignore", category=FutureWarning, module="transformers")
 
 logging.getLogger("transformers").setLevel(logging.ERROR)
 logging.getLogger("torch").setLevel(logging.ERROR)
+logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 
 
 @contextlib.contextmanager
@@ -115,86 +115,38 @@ class ChatterboxAudioGenerator:
             self.use_fallback = True
             return False
         except Exception as e:
-            print(f"      Warning: Chatterbox load failed: {e}")
+            # Chatterbox is an optional enhancement. Keep the production run
+            # clean and let the already-supported Edge TTS fallback continue.
+            print(
+                f"      Chatterbox unavailable ({type(e).__name__}); "
+                "using Edge TTS fallback"
+            )
             self.use_fallback = True
             return False
     
     def _strip_paralinguistic_tags(self, text: str) -> str:
         """
         Comprehensively strip ALL production/stage direction markers from text.
-        
+
         This is a safety net to catch any markers that slip through story generation.
         Removes markers that would be spoken literally by TTS engines:
         - [SFX: ...], [SCENE: ...], [SOUND: ...], [MUSIC: ...]
         - (whispering), (screaming), (pause), (beat)
         - *footsteps*, *door creaks*, *action descriptions*
         - [PAUSE], [BEAT], [character actions]
+
+        Delegates to the shared pipeline.text_cleanup implementation.
         """
-        import re
-        
-        if not text:
-            return text
-        
-        result = text.strip()
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # BRACKETED MARKERS [...]
-        # ═══════════════════════════════════════════════════════════════════════
-        # Sound effects: [SFX: door creaking], [SOUND: thunder], [AUDIO: static]
-        result = re.sub(r'\[(?:SFX|SOUND|AUDIO|MUSIC|SCORE|AMBIENCE):\s*[^\]]*\]\s*', '', result, flags=re.IGNORECASE)
-        
-        # Scene/setting directions: [SCENE: dark room], [SETTING: bedroom]
-        result = re.sub(r'\[(?:SCENE|SETTING|INT|EXT|LOCATION|CUT TO|FADE):\s*[^\]]*\]\s*', '', result, flags=re.IGNORECASE)
-        
-        # Paralinguistic markers: [laugh], [gasp], [pause], [beat], [silence]
-        result = re.sub(r'\[(?:laugh|chuckle|cough|sigh|gasp|whisper|yawn|cry|sob|scream|shout|pause|beat|silence|breathing|footsteps|door|creak|knock|thud|crash|static|wind|rain)\]\s*', '', result, flags=re.IGNORECASE)
-        
-        # Generic bracketed markers (limited length to preserve legitimate content)
-        result = re.sub(r'\[[^\]]{1,50}\]\s*', '', result, flags=re.IGNORECASE)
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # PARENTHESIZED MARKERS (...)
-        # ═══════════════════════════════════════════════════════════════════════
-        # Voice directions: (whispering), (screaming), (softly), (urgently)
-        result = re.sub(r'\((?:whispering|whispered|whisper|screaming|shouting|quietly|softly|urgently|trembling|crying|sobbing|laughing|pause|beat|silence|long pause|dramatic pause|under breath|to self|V\.O\.|voiceover)\)', '', result, flags=re.IGNORECASE)
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # ASTERISK-WRAPPED MARKERS *...*
-        # ═══════════════════════════════════════════════════════════════════════
-        # Action markers: *footsteps*, *door creaks*, *lights flicker*
-        result = re.sub(r'\*[^*]{1,40}\*\s*', '', result)
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # CLEANUP
-        # ═══════════════════════════════════════════════════════════════════════
-        # Remove double spaces
-        result = re.sub(r'\s{2,}', ' ', result)
-        
-        # Remove orphaned punctuation at start
-        result = re.sub(r'^[\s,;:]+', '', result)
-        
-        return result.strip()
+        from pipeline.text_cleanup import strip_production_markers
+        return strip_production_markers(text)
     
     def _preprocess_for_drama(self, text: str) -> str:
-        """Add dramatic pauses using punctuation."""
-        import re
-        
-        pause_words = [
-            'then', 'suddenly', 'but', 'however', 'realized', 'saw', 'heard',
-            'noticed', 'felt', 'knew', 'understood', 'watched', 'waited'
-        ]
-        
-        result = text
-        
-        for word in pause_words:
-            pattern = rf'\b({word})\s+(?=[a-zA-Z])'
-            result = re.sub(pattern, r'\1... ', result, flags=re.IGNORECASE)
-        
-        # Clean up multiple ellipsis
-        result = re.sub(r'\.{4,}', '...', result)
-        result = re.sub(r'\.\s*\.', '.', result)
-        
-        return result
+        """Add dramatic pauses using punctuation.
+
+        Delegates to the shared pipeline.text_cleanup implementation.
+        """
+        from pipeline.text_cleanup import preprocess_script_for_drama
+        return preprocess_script_for_drama(text)
     
     def generate_with_chatterbox(
         self,
@@ -347,13 +299,14 @@ def generate_chatterbox_audio(
 
 def apply_audio_post_processing(input_path: str, output_path: str) -> str:
     """
-    v6.0 BROADCAST MASTERING CHAIN - Professional TTS Quality
+    v6.1 TTS-OPTIMIZED MASTERING CHAIN - Clean, artifact-free audio
     
-    - 3-band vocal EQ (warmth, presence, air)
-    - De-esser for smooth sibilants
-    - Multiband compression for punch
-    - Harmonic exciter for clarity
-    - Limiter for loudness maximization
+    - Gentle low/highpass to remove rumble and harshness
+    - Wide-Q shelving EQ for natural tone shaping
+    - De-ess at 7.5kHz to tame sibilants
+    - Light compression with smooth release
+    - Loudness normalization at -13 LUFS
+    - Clean limiter for peak control
     
     Args:
         input_path: Path to raw TTS audio
@@ -387,27 +340,26 @@ def apply_audio_post_processing(input_path: str, output_path: str) -> str:
     try:
         premium_chain = (
             'highpass=f=80,'
-            'lowpass=f=12000,'
-            'equalizer=f=100:t=q:w=1:g=4,'
-            'equalizer=f=250:t=q:w=1:g=-2,'
-            'equalizer=f=2500:t=q:w=1:g=3,'
-            'equalizer=f=5000:t=q:w=1:g=2,'
-            'equalizer=f=8000:t=q:w=1:g=1,'
-            'highshelf=f=6000:g=-3,'
-            'acompressor=threshold=-20dB:ratio=5:attack=3:release=50:knee=4:makeup=3,'
-            'aexciter=harmonics=3:blend=0.15,'
-            'loudnorm=I=-11:LRA=4:TP=-1,'
-            'alimiter=limit=0.95:attack=0.5:release=50'
+            'lowpass=f=14000,'
+            'equalizer=f=100:t=q:w=2:g=3,'
+            'equalizer=f=250:t=q:w=2:g=-2,'
+            'equalizer=f=2500:t=q:w=2:g=2,'
+            'equalizer=f=5000:t=q:w=2:g=1,'
+            'equalizer=f=7500:t=q:w=2:g=-3,'
+            'acompressor=threshold=-20dB:ratio=4:attack=5:release=70:knee=6:makeup=2,'
+            'loudnorm=I=-13:LRA=5:TP=-1.5,'
+            'alimiter=limit=0.92:attack=1:release=50'
         )
         if run_chain(premium_chain, "      Broadcast mastering applied"):
             return output_path
 
         fallback_chain = (
             'highpass=f=80,'
-            'lowpass=f=12000,'
-            'equalizer=f=2500:t=q:w=1:g=2,'
-            'acompressor=threshold=-20dB:ratio=4:attack=5:release=70,'
-            'loudnorm=I=-12:LRA=5:TP=-1.5'
+            'lowpass=f=14000,'
+            'equalizer=f=2500:t=q:w=2:g=1.5,'
+            'equalizer=f=7500:t=q:w=2:g=-3,'
+            'acompressor=threshold=-20dB:ratio=3.5:attack=5:release=80,'
+            'loudnorm=I=-13:LRA=6:TP=-2'
         )
         if run_chain(fallback_chain, "      Fallback mastering applied"):
             return output_path
@@ -465,7 +417,4 @@ def generate_enhanced_chatterbox_audio(
         )
 
 
-if __name__ == "__main__":
-    print("Chatterbox TTS Audio Generator loaded successfully")
-    print("Features: VIRAL audio optimization with bass boost and mobile EQ")
 

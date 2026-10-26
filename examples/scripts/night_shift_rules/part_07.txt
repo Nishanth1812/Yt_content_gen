@@ -1,0 +1,20 @@
+VOICE: Rule seven. During the 3:33 siren, stay inside the booth.
+VISUAL: emergency siren red light rotating night
+
+VOICE: "Don't stay!" the voice screamed. "Run!"
+VISUAL: dark wall cracked close up
+
+VOICE: I had one second. I ran.
+VISUAL: man running dark parking garage
+
+VOICE: Behind me, the booth roof came down an inch at a time.
+VISUAL: small booth window glass cracking|ceiling lowering dark
+
+VOICE: I would have been inside.
+VISUAL: empty chair dark booth
+
+VOICE: At the gate, a man in a wet suit held out an envelope.
+VISUAL: man in suit rain night street|hand holding envelope
+
+VOICE: Rule eight.
+VISUAL: parking gate barrier night lights

@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "content_id": "sideplot_001",
+  "series": "internet_sideplot",
+  "topic": "UVB-76 / The Buzzer",
+  "platforms": ["instagram_reels", "youtube_shorts"],
+  "target_duration": 33,
+  "format": {"resolution": "1080x1920", "fps": 30},
+  "hook": {
+    "narration": "This sound has been broadcasting from Russia for decades.",
+    "overlay_text": "THE SIGNAL THAT NEVER STOPS"
+  },
+  "voice": {"style": "calm, natural documentary narration"},
+  "scenes": [
+    {"id": "scene_01", "narration": "This sound has been broadcasting from Russia for decades.", "duration_hint": 3, "visual_asset_id": "radio", "transition": "cut"},
+    {"id": "scene_02", "narration": "Radio listeners call it The Buzzer.", "duration_hint": 3, "visual_asset_id": "radio", "transition": "cut"},
+    {"id": "scene_03", "narration": "Twenty-four hours a day, 4625 kilohertz carries this strange signal.", "duration_hint": 4, "visual_asset_id": "spectrum", "transition": "cut", "overlays": [{"text": "4625 kHz", "start": 0.2, "end": 2.5}]},
+    {"id": "scene_04", "narration": "But sometimes... it stops.", "duration_hint": 2, "visual_asset_id": "spectrum", "transition": "cut"},
+    {"id": "scene_05", "narration": "A voice suddenly reads letters, numbers and strange code words.", "duration_hint": 5, "visual_asset_id": "radio", "transition": "cut"},
+    {"id": "scene_06", "narration": "The station is connected to Russia's military communications network — but what the messages actually mean isn't public.", "duration_hint": 6, "visual_asset_id": "map", "transition": "cut"},
+    {"id": "scene_07", "narration": "And the name everyone knows, UVB-76? It was probably a mistranscription.", "duration_hint": 4, "visual_asset_id": "call_sign", "transition": "cut", "overlays": [{"text": "UVB-76  →  UZB76", "start": 0.2, "end": 2.8}]},
+    {"id": "scene_08", "narration": "The signal is still active today. You can literally tune in and hear it.", "duration_hint": 6, "visual_asset_id": "receiver", "transition": "cut"}
+  ],
+  "assets": [
+    {"id": "radio", "type": "image", "acquisition": "supplied", "role": "illustrative", "path": "media/radio_closeup.jpg", "license": "licensed_by_sideplot", "author": "Sideplot"},
+    {"id": "spectrum", "type": "image", "acquisition": "supplied", "role": "graphic", "path": "media/spectrum.jpg", "license": "created_by_sideplot", "author": "Sideplot"},
+    {"id": "map", "type": "image", "acquisition": "supplied", "role": "graphic", "path": "media/russia_map.jpg", "license": "created_by_sideplot", "author": "Sideplot"},
+    {"id": "call_sign", "type": "image", "acquisition": "supplied", "role": "graphic", "path": "media/call_sign.jpg", "license": "created_by_sideplot", "author": "Sideplot"},
+    {"id": "receiver", "type": "image", "acquisition": "supplied", "role": "illustrative", "path": "media/modern_receiver.jpg", "license": "licensed_by_sideplot", "author": "Sideplot"},
+    {"id": "uvb76_buzz", "type": "audio", "acquisition": "supplied", "role": "authentic_source", "path": "media/uvb76_buzz.wav", "license": "permission_documented", "author": "credited_recordist", "provenance_note": "Recording identity and permission records are stored with the supplied original."},
+    {"id": "uvb76_voice", "type": "audio", "acquisition": "supplied", "role": "authentic_source", "path": "media/uvb76_voice.wav", "license": "permission_documented", "author": "credited_recordist", "provenance_note": "Recording identity and permission records are stored with the supplied original."}
+  ],
+  "captions": {"enabled": true, "style": "sideplot_default", "max_words": 5},
+  "sound_design": {
+    "source_events": [
+      {"asset_id": "uvb76_buzz", "scene_id": "scene_01", "offset_start": 0, "offset_end": 2.8, "gain_db": -10, "fade_out": 0.2},
+      {"asset_id": "uvb76_voice", "scene_id": "scene_05", "offset_start": 0, "offset_end": 3.5, "gain_db": -6},
+      {"asset_id": "uvb76_buzz", "scene_id": "scene_08", "offset_start": 0, "offset_end": 3.5, "gain_db": -10, "fade_in": 0.15}
+    ],
+    "silence_events": [{"start": 10, "end": 12, "mute_layers": ["source", "music", "ambience"]}],
+    "duck_db": -12
+  },
+  "branding": {"name": "Sideplot", "handle": "@sideplot", "logo_position": "top_left"},
+  "loop": {"enabled": false},
+  "cover": {"frame_time": 1, "text": "THE SIGNAL THAT NEVER STOPS"},
+  "metadata": {
+    "youtube_title": "This Radio Signal Has Been Broadcasting for Decades",
+    "youtube_description": "The strange story of UVB-76, known to radio listeners as The Buzzer.",
+    "youtube_tags": ["UVB-76", "The Buzzer", "radio mystery"],
+    "instagram_caption": "4625 kHz. It's still broadcasting.",
+    "instagram_hashtags": ["#UVB76", "#Radio", "#InternetMystery"],
+    "instagram_alt_text": "A shortwave radio and spectrum graphic accompany narration about the UVB-76 signal."
+  }
+}

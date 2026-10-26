@@ -6,7 +6,6 @@ when no licensed music assets are available locally.
 import random
 import shutil
 import subprocess
-import tempfile
 import wave
 from pathlib import Path
 from typing import Optional
@@ -113,6 +112,21 @@ class BackgroundMusicMixer:
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(voice_path, output_path)
         return output_path
+
+    def provide_bed(self, duration: float, mood: str, output_path: str) -> Optional[Path]:
+        """Return a library track that fits the mood, else a generated bed.
+
+        Callers that need a guaranteed music bed (Sideplot) should not have to
+        know whether the local library is populated.
+        """
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        track = self.select_music("", duration, mood)
+        if track is not None:
+            shutil.copyfile(track, output_path)
+            return Path(output_path)
+        self._create_procedural_bed(duration, mood, output_path)
+        produced = Path(output_path)
+        return produced if produced.is_file() else None
 
     def _create_procedural_bed(self, duration: float, mood: str, output_path: str) -> Optional[str]:
         if duration <= 0:

@@ -1,12 +1,13 @@
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
 
 
 class Scheduler:
-    def __init__(self, queue_manager, config_file: str = "backend/scheduler_config.json"):
+    def __init__(self, queue_manager, config_file: str = None):
         self.queue_manager = queue_manager
+        if config_file is None:
+            config_file = str(Path(__file__).parent / "scheduler_config.json")
         self.config_file = Path(config_file)
         self.config = self._load_config()
     
@@ -49,16 +50,21 @@ class Scheduler:
             if next_time <= now:
                 next_time += timedelta(days=1)
         
-        if next_time.hour < self.config['posting_window_start']:
-            next_time = next_time.replace(hour=self.config['posting_window_start'])
-        elif next_time.hour >= self.config['posting_window_end']:
-            next_time += timedelta(days=1)
-            next_time = next_time.replace(hour=self.config['posting_window_start'])
-        
-        uploads_on_day = self._count_uploads_on_day(next_time.date())
-        if uploads_on_day >= self.config['max_uploads_per_day']:
-            next_time += timedelta(days=1)
-            next_time = next_time.replace(hour=self.config['posting_window_start'])
+        # Clamp into posting window, pushing to the next day if needed.
+        # Loop so that a pushed day that is itself full moves forward again.
+        for _ in range(14):  # safety bound (won't need more than ~2 weeks)
+            if next_time.hour < self.config['posting_window_start']:
+                next_time = next_time.replace(hour=self.config['posting_window_start'], minute=0, second=0, microsecond=0)
+            elif next_time.hour >= self.config['posting_window_end']:
+                next_time += timedelta(days=1)
+                next_time = next_time.replace(hour=self.config['posting_window_start'], minute=0, second=0, microsecond=0)
+            
+            uploads_on_day = self._count_uploads_on_day(next_time.date())
+            if uploads_on_day >= self.config['max_uploads_per_day']:
+                next_time += timedelta(days=1)
+                next_time = next_time.replace(hour=self.config['posting_window_start'], minute=0, second=0, microsecond=0)
+            else:
+                break
         
         return next_time.isoformat()
     
@@ -76,7 +82,9 @@ class Scheduler:
         now = datetime.now()
         
         for short in scheduled_shorts:
-            if short['status'] != 'scheduled':
+            # Both 'approved' (waiting for its slot) and 'scheduled' are due;
+            # there is no separate transition step between them.
+            if short['status'] not in ('approved', 'scheduled'):
                 continue
             
             upload_time = datetime.fromisoformat(short['scheduled_upload_time'])

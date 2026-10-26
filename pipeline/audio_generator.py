@@ -3,81 +3,33 @@ Enhanced Audio Generator with voice processing and ambient mixing.
 Generates professional voiceovers for YouTube Shorts.
 """
 import asyncio
-import edge_tts
+import os
 import shutil
 from pathlib import Path
-from typing import Optional
+
+from pipeline.text_cleanup import preprocess_script_for_drama
 
 
 # Voice mapping for different archetypes with style options
-# v6.0: EMOTIONAL PACING - slower for dramatic, human-like delivery
+# v7.0: TIGHTER RATES - kept within +/-3% for natural pacing while maintaining emotion
 VOICE_PROFILES = {
-    "Unsettling Mystery": {"voice": "en-US-ChristopherNeural", "rate": "-4%", "pitch": "-4Hz"},
-    "Reddit Confession": {"voice": "en-US-EricNeural", "rate": "-2%", "pitch": "-2Hz"},
-    "Dark Psychology": {"voice": "en-US-AndrewNeural", "rate": "-4%", "pitch": "-3Hz"},
-    "Shocking Reveal": {"voice": "en-US-RogerNeural", "rate": "+3%", "pitch": "+1Hz"},
+    "Unsettling Mystery": {"voice": "en-US-ChristopherNeural", "rate": "-3%", "pitch": "-3Hz"},
+    "Reddit Confession": {"voice": "en-US-EricNeural", "rate": "-1%", "pitch": "-2Hz"},
+    "Dark Psychology": {"voice": "en-US-AndrewNeural", "rate": "-2%", "pitch": "-2Hz"},
+    "Shocking Reveal": {"voice": "en-US-RogerNeural", "rate": "+2%", "pitch": "+1Hz"},
     "Controversial Take": {"voice": "en-US-GuyNeural", "rate": "+2%", "pitch": "-1Hz"},
-    "Social Commentary": {"voice": "en-US-AriaNeural", "rate": "-2%", "pitch": "+0Hz"},
+    "Social Commentary": {"voice": "en-US-AriaNeural", "rate": "-1%", "pitch": "+0Hz"},
     "Motivational Switch": {"voice": "en-US-ChristopherNeural", "rate": "+1%", "pitch": "+2Hz"},
-    "You Won't Believe This": {"voice": "en-US-SteffanNeural", "rate": "+4%", "pitch": "+0Hz"},
-    "Conspiracy Spiral": {"voice": "en-US-EricNeural", "rate": "-5%", "pitch": "-3Hz"},
-    "Creepy Personal Story": {"voice": "en-US-MichelleNeural", "rate": "-6%", "pitch": "-1Hz"},
+    "You Won't Believe This": {"voice": "en-US-SteffanNeural", "rate": "+3%", "pitch": "+0Hz"},
+    "Conspiracy Spiral": {"voice": "en-US-EricNeural", "rate": "-3%", "pitch": "-3Hz"},
+    "Creepy Personal Story": {"voice": "en-US-MichelleNeural", "rate": "-3%", "pitch": "-1Hz"},
 }
 
 DEFAULT_PROFILE = {
     "voice": "en-US-ChristopherNeural",
-    "rate": "-5%",   # Emotional pacing
-    "pitch": "-3Hz",
+    "rate": "-2%",
+    "pitch": "-2Hz",
 }
-
-
-def preprocess_script_for_drama(text: str) -> str:
-    """
-    Add dramatic pauses and pacing to the script text.
-    Edge-TTS respects punctuation for natural pausing.
-    """
-    import re
-    
-    # Words that should have a pause after them for dramatic effect
-    pause_after_words = [
-        'then', 'suddenly', 'but', 'however', 'realized', 'saw', 'heard',
-        'noticed', 'felt', 'knew', 'understood', 'watched', 'waited'
-    ]
-    
-    # Phrases that should have emphasis (add slight pause before)
-    tension_phrases = [
-        "wasn't alone", "behind me", "wasn't there before", "was watching",
-        "was waiting", "in the mirror", "at the door", "in the corner",
-        "from inside", "my name", "wasn't mine", "was gone", "was wrong"
-    ]
-    
-    result = text
-    
-    # Add pause after dramatic words (if not already followed by punctuation)
-    for word in pause_after_words:
-        # Match word not followed by punctuation, add ellipsis for pause
-        pattern = rf'\b({word})\s+(?=[a-zA-Z])'
-        result = re.sub(pattern, r'\1... ', result, flags=re.IGNORECASE)
-    
-    # Add ellipsis before tension phrases for buildup
-    for phrase in tension_phrases:
-        if phrase.lower() in result.lower():
-            # Find the phrase and add pause before (if not already there)
-            pattern = rf'(?<![.…,])\s+({re.escape(phrase)})'
-            result = re.sub(pattern, r'. \1', result, flags=re.IGNORECASE)
-    
-    # Ensure sentence endings have proper pauses
-    twist_endings = ['alone', 'mine', 'me', 'gone', 'there', 'inside']
-    for word in twist_endings:
-        pattern = rf'(\b{word})\.'
-        result = re.sub(pattern, r'\1...', result, flags=re.IGNORECASE)
-    
-    # Clean up any double punctuation
-    result = re.sub(r'\.{4,}', '...', result)
-    result = re.sub(r'\.\s*\.', '.', result)
-    result = re.sub(r',\s*\.', '.', result)
-    
-    return result
 
 
 async def _generate_audio_async(
@@ -92,6 +44,8 @@ async def _generate_audio_async(
     Returns duration in seconds.
     """
     # Create communicate object with SSML-like rate and pitch
+    import edge_tts
+
     communicate = edge_tts.Communicate(
         text, 
         voice,
@@ -128,9 +82,12 @@ def generate_audio(text: str, archetype_name: str, output_path: str) -> float:
     """
     # Get voice profile for archetype
     profile = VOICE_PROFILES.get(archetype_name, DEFAULT_PROFILE)
-    voice = profile["voice"]
-    rate = profile["rate"]
-    pitch = profile["pitch"]
+    # Keep a natural, provider-supported default while allowing a user-owned
+    # voice choice in .env without modifying code. The cache key includes
+    # these values so voice changes never reuse stale audio.
+    voice = os.getenv("PLOTFLICKS_TTS_VOICE", profile["voice"]).strip() or profile["voice"]
+    rate = os.getenv("PLOTFLICKS_TTS_RATE", profile["rate"]).strip() or profile["rate"]
+    pitch = os.getenv("PLOTFLICKS_TTS_PITCH", profile["pitch"]).strip() or profile["pitch"]
     
     # Preprocess text for dramatic effect
     processed_text = preprocess_script_for_drama(text)

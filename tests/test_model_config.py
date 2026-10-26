@@ -1,0 +1,126 @@
+"""Regression tests for provider and renderer compatibility defaults."""
+
+import os
+import tomllib
+import unittest
+from unittest.mock import patch
+
+from core.model_config import get_model
+from core.api_keys import KeyRing
+from core.gemini_client import (
+    _build_openrouter_request,
+    _extract_openrouter_text,
+    _openrouter_embedded_error,
+    ProviderResponseError,
+    generate_gemini_text,
+)
+from pipeline.ai_story_generator import AIConfig
+
+
+class _FakeRing:
+    def __init__(self, key: str):
+        self.key = key
+        self.has_keys = True
+        self.count = 1
+
+    def current(self):
+        return self.key
+
+    def rotate(self):
+        return self.key
+
+
+class TestModelConfig(unittest.TestCase):
+    def test_empty_environment_uses_current_provider_defaults(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OPENROUTER_MODEL", None)
+            os.environ.pop("GROQ_MODEL", None)
+            os.environ.pop("GROQ_FALLBACK_MODEL", None)
+            self.assertEqual(
+                get_model("OPENROUTER_MODEL", "dots-studio/dots-3-note-preview:free"),
+                "dots-studio/dots-3-note-preview:free",
+            )
+            self.assertEqual(get_model("GROQ_MODEL", "openai/gpt-oss-120b"), "openai/gpt-oss-120b")
+            self.assertEqual(get_model("GROQ_FALLBACK_MODEL", "openai/gpt-oss-20b"), "openai/gpt-oss-20b")
+
+    def test_environment_can_override_provider_model(self):
+        with patch.dict(os.environ, {"OPENROUTER_MODEL": " openrouter-test "}):
+            self.assertEqual(
+                get_model("OPENROUTER_MODEL", "dots-studio/dots-3-note-preview:free"),
+                "openrouter-test",
+            )
+
+    def test_story_generator_uses_current_provider_defaults(self):
+        config = AIConfig()
+        self.assertEqual(config.gemini_model, "dots-studio/dots-3-note-preview:free")
+        self.assertEqual(config.groq_model, "openai/gpt-oss-120b")
+        self.assertEqual(config.groq_fallback_model, "openai/gpt-oss-20b")
+
+    def test_openrouter_request_uses_compatible_chat_shape(self):
+        headers, request = _build_openrouter_request(
+            api_key="sk-test",
+            model="z-ai/glm-5.2:free",
+            prompt="hello",
+            max_output_tokens=64,
+        )
+
+        self.assertEqual(headers["Authorization"], "Bearer sk-test")
+        self.assertEqual(request["model"], "z-ai/glm-5.2:free")
+        self.assertEqual(request["messages"], [{"role": "user", "content": "hello"}])
+        self.assertEqual(request["max_tokens"], 64)
+        self.assertEqual(request["reasoning"], {"enabled": False})
+        self.assertNotIn("temperature", request)
+
+    def test_openrouter_error_and_content_shapes_are_not_masked(self):
+        error = _openrouter_embedded_error(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "error",
+                        "message": {"content": None},
+                        "error": {"code": 404, "message": "model unavailable"},
+                    }
+                ]
+            }
+        )
+        self.assertEqual(error, ("code=404, message=model unavailable", 404))
+        self.assertEqual(
+            _extract_openrouter_text(
+                {"choices": [{"message": {"content": [{"text": "hello"}]}}]}
+            ),
+            "hello",
+        )
+
+    def test_placeholder_keys_are_not_reported_as_configured(self):
+        with patch.dict(os.environ, {"TEST_PROVIDER_KEY": "your_provider_key_here"}, clear=False):
+            ring = KeyRing("TEST_PROVIDER_KEY")
+        self.assertFalse(ring.has_keys)
+
+    @patch(
+        "core.gemini_client._request_openrouter",
+        side_effect=ProviderResponseError(
+            "OpenRouter", "model unavailable", status_code=404
+        ),
+    )
+    @patch("core.gemini_client._request_google_gemini", return_value="direct Gemini result")
+    @patch("core.gemini_client.openrouter_keys", return_value=_FakeRing("openrouter-key"))
+    @patch("core.gemini_client.gemini_keys", return_value=_FakeRing("gemini-key"))
+    def test_openrouter_failure_falls_back_to_google_gemini(
+        self, _gemini_keys, _openrouter_keys, google_request, _openrouter_request
+    ):
+        result = generate_gemini_text(None, "hello", model="z-ai/glm-5.2:free")
+
+        self.assertEqual(result, "direct Gemini result")
+        google_request.assert_called_once()
+        self.assertEqual(google_request.call_args.args[0], "gemini-key")
+
+    def test_moviepy_dependency_is_pinned_to_renderer_api(self):
+        with open("pyproject.toml", "rb") as handle:
+            dependencies = tomllib.load(handle)["project"]["dependencies"]
+
+        moviepy_requirement = next(item for item in dependencies if item.startswith("moviepy"))
+        self.assertIn("<2.0", moviepy_requirement)
+
+
+if __name__ == "__main__":
+    unittest.main()
