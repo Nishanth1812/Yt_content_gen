@@ -26,7 +26,7 @@ app = Flask(__name__)
 app.secret_key = os.getenv('FLASK_SECRET_KEY', 'dev_key_do_not_use_in_prod')
 
 # Security: Strict CORS
-CORS(app, resources={r"/api/*": {"origins": os.getenv('CORS_ORIGINS', 'http://localhost:3000').split(',')}})
+CORS(app, resources={r"/api/*": {"origins": os.getenv('CORS_ORIGINS', 'http://localhost:5000').split(',')}})
 
 # Security: HTTP Headers (HSTS, Content Security Policy, etc.)
 # Force HTTPS is disabled for local dev (content_security_policy=None for API mode flexibility)
@@ -51,6 +51,7 @@ def index():
         'service': 'PlotFlicks Backend API',
         'endpoints': [
             '/api/shorts',
+            '/api/stats',
             '/api/schedule'
         ]
     })
@@ -61,6 +62,11 @@ def list_shorts():
     status_filter = request.args.get('status')
     shorts = queue_manager.get_all_shorts(status_filter)
     return jsonify(shorts)
+
+
+@app.route('/api/stats', methods=['GET'])
+def get_stats():
+    return jsonify(queue_manager.get_stats())
 
 
 @app.route('/api/shorts/<short_id>', methods=['GET'])

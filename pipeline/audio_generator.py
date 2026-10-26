@@ -1,62 +1,196 @@
+"""
+Enhanced Audio Generator with voice processing and ambient mixing.
+Generates professional voiceovers for YouTube Shorts.
+"""
 import asyncio
-import edge_tts
+import os
+import shutil
 from pathlib import Path
 
-# Voice mapping for different archetypes
-VOICE_MAPPING = {
-    "The Watcher": "en-US-ChristopherNeural",  # Deep, serious male
-    "The Loop": "en-US-EricNeural",           # Calm, slightly robotic male
-    "The Door": "en-US-GuyNeural",            # Standard male narrator
-    "The Mirror": "en-US-MichelleNeural",     # Soft, eerie female
-    "The Message": "en-US-RogerNeural",       # Older, raspy male
-    "The Visitor": "en-US-SteffanNeural",     # Intense male
-    "The Sound": "en-US-AnaNeural",           # Child-like female (creepy)
-    "The Memory": "en-US-ChristopherNeural",  # Nostalgic male
-    "The Empty Room": "en-US-EricNeural",     # Hollow male
-    "The Following": "en-US-GuyNeural",       # Urgent male
-    "The Glitch": "en-US-EricNeural",         # Digital/Robotic
-    "The Shadow": "en-US-ChristopherNeural",  # Dark male
+from pipeline.text_cleanup import preprocess_script_for_drama
+
+
+# Voice mapping for different archetypes with style options
+# v7.0: TIGHTER RATES - kept within +/-3% for natural pacing while maintaining emotion
+VOICE_PROFILES = {
+    "Unsettling Mystery": {"voice": "en-US-ChristopherNeural", "rate": "-3%", "pitch": "-3Hz"},
+    "Reddit Confession": {"voice": "en-US-EricNeural", "rate": "-1%", "pitch": "-2Hz"},
+    "Dark Psychology": {"voice": "en-US-AndrewNeural", "rate": "-2%", "pitch": "-2Hz"},
+    "Shocking Reveal": {"voice": "en-US-RogerNeural", "rate": "+2%", "pitch": "+1Hz"},
+    "Controversial Take": {"voice": "en-US-GuyNeural", "rate": "+2%", "pitch": "-1Hz"},
+    "Social Commentary": {"voice": "en-US-AriaNeural", "rate": "-1%", "pitch": "+0Hz"},
+    "Motivational Switch": {"voice": "en-US-ChristopherNeural", "rate": "+1%", "pitch": "+2Hz"},
+    "You Won't Believe This": {"voice": "en-US-SteffanNeural", "rate": "+3%", "pitch": "+0Hz"},
+    "Conspiracy Spiral": {"voice": "en-US-EricNeural", "rate": "-3%", "pitch": "-3Hz"},
+    "Creepy Personal Story": {"voice": "en-US-MichelleNeural", "rate": "-3%", "pitch": "-1Hz"},
 }
 
-DEFAULT_VOICE = "en-US-ChristopherNeural"
+DEFAULT_PROFILE = {
+    "voice": "en-US-ChristopherNeural",
+    "rate": "-2%",
+    "pitch": "-2Hz",
+}
 
-async def _generate_audio_async(text: str, voice: str, output_path: str) -> float:
+
+async def _generate_audio_async(
+    text: str, 
+    voice: str, 
+    rate: str,
+    pitch: str,
+    output_path: str
+) -> float:
     """
-    Generates audio using edge-tts and returns the duration in seconds.
+    Generate audio using edge-tts with voice styling.
+    Returns duration in seconds.
     """
-    communicate = edge_tts.Communicate(text, voice)
+    # Create communicate object with SSML-like rate and pitch
+    import edge_tts
+
+    communicate = edge_tts.Communicate(
+        text, 
+        voice,
+        rate=rate,
+        pitch=pitch,
+    )
     await communicate.save(output_path)
     
-    # Calculate duration (approximate or use a library if needed, 
-    # but for now we rely on the file being created)
-    # To get exact duration without extra heavy libs like librosa/pydub, 
-    # we can use moviepy since we already have it.
+    # Get audio duration using moviepy
     try:
         from moviepy.audio.io.AudioFileClip import AudioFileClip
         audioclip = AudioFileClip(output_path)
         duration = audioclip.duration
         audioclip.close()
     except Exception as e:
-        print(f"Warning: Could not determine exact audio duration: {e}")
-        # Fallback estimate: ~15 chars per second? No, that's too rough.
-        # Let's just assume 15s if we fail, or try to read file size.
-        duration = 15.0
+        print(f"      Warning: Could not determine audio duration: {e}")
+        # Fallback: estimate ~12 chars per second for slowed speech
+        duration = len(text) / 10.0
     
     return duration
 
+
 def generate_audio(text: str, archetype_name: str, output_path: str) -> float:
     """
-    Wrapper to run async generation synchronously.
-    Returns the duration of the generated audio in seconds.
-    """
-    voice = VOICE_MAPPING.get(archetype_name, DEFAULT_VOICE)
+    Generate enhanced voiceover audio with archetype-specific styling.
     
-    # Ensure directory exists
+    Args:
+        text: Script to convert to speech
+        archetype_name: Story archetype for voice selection
+        output_path: Path to save audio file
+        
+    Returns:
+        Duration of generated audio in seconds
+    """
+    # Get voice profile for archetype
+    profile = VOICE_PROFILES.get(archetype_name, DEFAULT_PROFILE)
+    # Keep a natural, provider-supported default while allowing a user-owned
+    # voice choice in .env without modifying code. The cache key includes
+    # these values so voice changes never reuse stale audio.
+    voice = os.getenv("PLOTFLICKS_TTS_VOICE", profile["voice"]).strip() or profile["voice"]
+    rate = os.getenv("PLOTFLICKS_TTS_RATE", profile["rate"]).strip() or profile["rate"]
+    pitch = os.getenv("PLOTFLICKS_TTS_PITCH", profile["pitch"]).strip() or profile["pitch"]
+    
+    # Preprocess text for dramatic effect
+    processed_text = preprocess_script_for_drama(text)
+    
+    print(f"      Voice: {voice} | Rate: {rate} | Pitch: {pitch}")
+    
+    # Ensure output directory exists
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     
     try:
-        duration = asyncio.run(_generate_audio_async(text, voice, output_path))
+        duration = asyncio.run(
+            _generate_audio_async(processed_text, voice, rate, pitch, output_path)
+        )
         return duration
     except Exception as e:
-        print(f"Error generating audio: {e}")
+        print(f"      Error generating audio: {e}")
         raise e
+
+
+def apply_audio_processing(input_path: str, output_path: str) -> str:
+    """
+    Apply audio post-processing for professional sound.
+    Uses ffmpeg for normalization and EQ.
+    
+    Args:
+        input_path: Path to raw audio
+        output_path: Path for processed audio
+        
+    Returns:
+        Path to processed audio
+    """
+    import subprocess
+    
+    try:
+        # FFmpeg command for:
+        # 1. Loudness normalization to -14 LUFS (YouTube standard)
+        # 2. Add slight high-pass filter to remove rumble
+        # 3. Add gentle compression for consistent volume
+        cmd = [
+            'ffmpeg', '-y', '-i', input_path,
+            '-af', (
+                'highpass=f=80,'  # Remove low rumble
+                'acompressor=threshold=-20dB:ratio=3:attack=5:release=100,'  # Gentle compression
+                'loudnorm=I=-14:LRA=7:TP=-2'  # YouTube loudness standard
+            ),
+            '-ar', '48000',
+            '-ac', '2',
+            '-acodec', 'pcm_s16le',
+            output_path
+        ]
+        
+        result = subprocess.run(
+            cmd, 
+            capture_output=True, 
+            text=True,
+            timeout=60
+        )
+        
+        if result.returncode == 0:
+            return output_path
+        else:
+            print(f"      Warning: Audio processing failed, using original")
+            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(input_path, output_path)
+            return output_path
+            
+    except Exception as e:
+        print(f"      Warning: Could not process audio ({e}), using original")
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(input_path, output_path)
+        return output_path
+
+
+def generate_enhanced_audio(
+    text: str, 
+    archetype_name: str, 
+    output_path: str,
+    apply_processing: bool = True
+) -> float:
+    """
+    Generate and optionally process voiceover audio.
+    
+    Args:
+        text: Script to convert
+        archetype_name: Archetype for voice styling
+        output_path: Final output path
+        apply_processing: Whether to apply post-processing
+        
+    Returns:
+        Audio duration in seconds
+    """
+    if apply_processing:
+        # Generate to temp file first
+        temp_path = str(Path(output_path).with_suffix('.temp.mp3'))
+        duration = generate_audio(text, archetype_name, temp_path)
+        
+        # Apply processing
+        apply_audio_processing(temp_path, output_path)
+        try:
+            Path(temp_path).unlink(missing_ok=True)
+        except Exception:
+            pass
+        
+        return duration
+    else:
+        return generate_audio(text, archetype_name, output_path)

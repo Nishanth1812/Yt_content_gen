@@ -1,0 +1,13 @@
+{
+  "topic": "Why octopuses change color",
+  "script": "An octopus can change color in a fraction of a second. Special skin cells expand and contract to reveal different pigments. It uses this to blend into its surroundings, signal to other octopuses, and startle predators. The surprising part is that it can do this while apparently asleep.",
+  "brand": {
+    "name": "Curious Minute",
+    "handle": "@curiousminute",
+    "primary_color": "#FFFFFF",
+    "accent_color": "#22D3EE",
+    "font": "Arial"
+  },
+  "cta": "Follow for more curious facts.",
+  "visuals": []
+}

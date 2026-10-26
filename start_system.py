@@ -16,7 +16,6 @@ def main():
     print("🎬 Starting PlotFlicks System...")
     print("--------------------------------")
     
-    # Start Backend
     print("🔹 Launching Backend API (Port 5000)...")
     backend_env = os.environ.copy()
     backend_env["PYTHONPATH"] = root_dir
@@ -26,22 +25,12 @@ def main():
         env=backend_env,
         shell=False
     )
-    
-    # Start Frontend
-    print("🔹 Launching Web UI (Port 3000)...")
-    web_ui_dir = os.path.join(root_dir, "web-ui")
-    frontend = subprocess.Popen(
-        ["npm", "run", "dev"],
-        cwd=web_ui_dir,
-        shell=True
-    )
-    
+
     print("--------------------------------")
-    print("✅ System is running!")
-    print("   Access the App: http://localhost:3000")
-    print("   (Backend API is running internally on port 5000)")
+    print("✅ Backend is running!")
+    print("   API: http://localhost:5000")
     print("--------------------------------")
-    print("Press Ctrl+C to stop all services")
+    print("Press Ctrl+C to stop the backend")
     
     try:
         while True:
@@ -49,22 +38,11 @@ def main():
             if backend.poll() is not None:
                 print("❌ Backend process ended unexpectedly")
                 break
-            if frontend.poll() is not None:
-                print("❌ Frontend process ended unexpectedly")
-                break
     except KeyboardInterrupt:
         pass
     finally:
-        print("\nStopping services...")
+        print("\nStopping backend...")
         backend.terminate()
-        # On Windows, shell=True processes are harder to kill cleanly, 
-        # but terminating the python script usually propagates nicely or leaves them to be closed by user.
-        # For a more robust kill on Windows:
-        if sys.platform == 'win32':
-            subprocess.call(['taskkill', '/F', '/T', '/PID', str(frontend.pid)])
-        else:
-            frontend.terminate()
-            
         backend.wait()
         print("Goodbye! 👋")
 

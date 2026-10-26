@@ -6,57 +6,59 @@ class StoryArchetype:
     name: str
     description: str
     preferred_visual: str
+    content_category: str = "fruit_animated"
+    mood: str = "playful"
+    music_mood: str = "upbeat"
+    visual_mode: str = "animated_fruit"
 
 
 ARCHETYPES = [
     StoryArchetype(
-        name="The Watcher",
-        description="Someone realizes they are being observed from the darkness",
-        preferred_visual="forest",
+        name="Banana HR",
+        description="A talking banana with office authority, deadpan rules, and absurd promotions.",
+        preferred_visual="office_still",
+        content_category="fruit_animated",
+        mood="absurd_deadpan",
+        music_mood="upbeat",
     ),
     StoryArchetype(
-        name="The Loop",
-        description="Events repeat with subtle wrongness each time",
-        preferred_visual="hallway",
+        name="Orange DMV",
+        description="An orange navigating bureaucracy with wrong-place humor; photo IDs with stems.",
+        preferred_visual="dmv_still",
+        content_category="fruit_animated",
+        mood="absurd_deadpan",
+        music_mood="upbeat",
     ),
     StoryArchetype(
-        name="The Door",
-        description="A door that should not exist appears where it never was",
-        preferred_visual="interior",
+        name="Apple Gym",
+        description="An apple on exercise equipment breaking the rules, leaving a juice trail.",
+        preferred_visual="gym_still",
+        content_category="fruit_animated",
+        mood="absurd_energy",
+        music_mood="upbeat",
     ),
     StoryArchetype(
-        name="The Mirror",
-        description="The reflection does something the person did not do",
-        preferred_visual="mirror",
+        name="Grapes Union",
+        description="Grapes rolling with labor demands, picket signs, and juicer rebellion.",
+        preferred_visual="union_still",
+        content_category="fruit_animated",
+        mood="absurd_rebellion",
+        music_mood="upbeat",
     ),
     StoryArchetype(
-        name="The Message",
-        description="A cryptic message appears with no sender",
-        preferred_visual="desk",
+        name="Lemon Weather",
+        description="A cheerful lemon forecasting impossible weather, wearing tiny raincoats.",
+        preferred_visual="weather_still",
+        content_category="fruit_animated",
+        mood="absurd_cheerful",
+        music_mood="upbeat",
     ),
     StoryArchetype(
-        name="The Visitor",
-        description="Something arrives that was not invited",
-        preferred_visual="doorway",
-    ),
-    StoryArchetype(
-        name="The Sound",
-        description="An impossible sound comes from somewhere it should not",
-        preferred_visual="room",
-    ),
-    StoryArchetype(
-        name="The Memory",
-        description="A memory reveals itself to be something else entirely",
-        preferred_visual="window",
-    ),
-    StoryArchetype(
-        name="The Empty Room",
-        description="A room that feels occupied despite being empty",
-        preferred_visual="empty_room",
-    ),
-    StoryArchetype(
-        name="The Following",
-        description="Footsteps match perfectly but no one is there",
-        preferred_visual="path",
+        name="Pineapple Bouncer",
+        description="A pineapple in a suit enforcing absurd door rules while breaking them too.",
+        preferred_visual="club_still",
+        content_category="fruit_animated",
+        mood="absurd_authority",
+        music_mood="upbeat",
     ),
 ]

@@ -1,0 +1,355 @@
+"""Tests for the end-to-end production QA gates.
+
+Every gate is exercised against real media: a synthetic video and a synthetic
+voice track are produced with ffmpeg in a temp directory, so the measured
+gates (loudness, black frames, frozen frames, duration delta) run against
+actual bytes rather than mocks.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+
+import numpy as np
+
+from pipeline.qa.production_qa import (
+    GATE_NAMES,
+    GateResult,
+    QaContext,
+    QaReport,
+    run_production_qa,
+)
+
+
+FFMPEG_CANDIDATES = (
+    r"C:\Users\Devab\AppData\Local\Microsoft\WinGet\Packages"
+    r"\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe"
+    r"\ffmpeg-7.1.1-full_build\bin\ffmpeg.exe",
+)
+
+
+def ffmpeg() -> str:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for candidate in FFMPEG_CANDIDATES:
+        if Path(candidate).is_file():
+            return candidate
+    raise unittest.SkipTest("ffmpeg is not available")
+
+
+def make_tone(path: Path, seconds: float, freq: float = 220.0, rate: int = 48000) -> Path:
+    frames = int(rate * seconds)
+    t = np.linspace(0, seconds, frames, endpoint=False)
+    data = (0.25 * np.sin(2 * np.pi * freq * t) * 32767).astype("<i2")
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(data.tobytes())
+    return path
+
+
+def make_video(path: Path, seconds: float, size: str = "1080x1920", fps: int = 30) -> Path:
+    # `testsrc2` moves every frame; a solid colour would (correctly) trip the
+    # frozen-frame gate, which is exactly what that gate is for.
+    subprocess.run(
+        [
+            ffmpeg(), "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"testsrc2=s={size}:r={fps}:d={seconds}",
+            "-f", "lavfi", "-i", f"sine=frequency=220:duration={seconds}",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-shortest",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return path
+
+
+def shot(start: float, end: float, motion: str = "push_in") -> dict:
+    return {
+        "asset_path": "asset.mp4",
+        "start": start,
+        "end": end,
+        "motion": motion,
+        "transition": "cut",
+        "transition_duration": 0.2,
+        "grade": "default",
+        "source_in": 0.0,
+        "beat_role": "setup",
+        "caption_text": "",
+    }
+
+
+class QaHarness(unittest.TestCase):
+    """Shared synthetic media for the gate tests."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = Path(tempfile.mkdtemp(prefix="prod_qa_"))
+        cls.video = make_video(cls.tmp / "good.mp4", 20.0)
+        cls.audio = make_tone(cls.tmp / "voice.wav", 20.0)
+        cls.short_video = make_video(cls.tmp / "short.mp4", 5.0)
+        cls.small_video = make_video(cls.tmp / "small.mp4", 20.0, size="720x1280")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def base_context(self, **overrides) -> QaContext:
+        captions = [
+            ("The elevator skipped", 0.2, 1.6),
+            ("a floor nobody", 1.6, 2.9),
+            ("could explain", 2.9, 4.2),
+        ]
+        alignment = {
+            "words": [
+                {"text": w, "start": s, "end": e, "confidence": 1.0}
+                for w, s, e in [
+                    ("the", 0.2, 0.4), ("elevator", 0.4, 1.0), ("skipped", 1.0, 1.6),
+                    ("a", 1.6, 1.8), ("floor", 1.8, 2.4), ("nobody", 2.4, 2.9),
+                    ("could", 2.9, 3.3), ("explain", 3.3, 4.2),
+                ]
+            ],
+            "script_ratio": 1.0,
+            "method": "faster-whisper",
+            "audio_duration": 20.0,
+        }
+        shots = [shot(i * 2.0, (i + 1) * 2.0) for i in range(10)]
+        payload = {
+            "video_path": str(self.video),
+            "audio_path": str(self.audio),
+            "captions": captions,
+            "alignment": alignment,
+            "loudness": {"integrated_lufs": -14.0, "true_peak_db": -1.4, "loudness_range": 5.0},
+            "drift": {"score": 0.96, "min_similarity": 0.96, "mean_similarity": 0.97, "max_distance": 0.96, "threshold": 0.8, "method": "speaker-embedding", "passed": True},
+            "script": "The elevator skipped a floor nobody could explain.",
+            "on_screen_hook": "THE ELEVATOR SKIPPED",
+            "hook_audio_end": 1.2,
+            "target_duration": 20.0,
+            "shot_plan": {"shots": shots, "duration": 20.0, "width": 1080, "height": 1920, "fps": 30},
+        }
+        payload.update(overrides)
+        return QaContext(**payload)
+
+    def gate(self, report: QaReport, name: str) -> GateResult:
+        for gate in report.gates:
+            if gate.name == name:
+                return gate
+        self.fail(f"gate {name!r} missing from the report")
+
+
+class TestGateInventory(QaHarness):
+    def test_every_expected_gate_is_evaluated(self):
+        report = run_production_qa(self.base_context())
+        names = [gate.name for gate in report.gates]
+        self.assertEqual(len(names), len(GATE_NAMES))
+        for expected in (
+            "audio.loudness",
+            "audio.true_peak",
+            "audio.voice_drift",
+            "audio.alignment",
+            "sync.duration_delta",
+            "sync.caption_coverage",
+            "sync.caption_overlap",
+            "sync.caption_duration",
+            "sync.hook_timing",
+            "video.resolution",
+            "video.fps",
+            "video.duration",
+            "video.black_frames",
+            "video.frozen_frames",
+            "video.static_shot",
+            "video.shot_coverage",
+            "captions.hook_present",
+            "policy.banned_phrases",
+        ):
+            self.assertIn(expected, names)
+
+    def test_a_healthy_run_passes(self):
+        report = run_production_qa(self.base_context())
+        failures = [g.name for g in report.failures()]
+        self.assertEqual(failures, [], f"unexpected failures: {failures}")
+
+    def test_report_serialises(self):
+        report = run_production_qa(self.base_context())
+        payload = json.loads(report.to_json())
+        self.assertIn("gates", payload)
+        self.assertEqual(len(payload["gates"]), len(report.gates))
+        self.assertIn("passed", payload)
+
+
+class TestVideoGates(QaHarness):
+    def test_short_video_fails_duration(self):
+        context = self.base_context(video_path=str(self.short_video))
+        report = run_production_qa(context)
+        gate = self.gate(report, "video.duration")
+        self.assertFalse(gate.passed)
+        self.assertFalse(report.passed)
+
+    def test_wrong_resolution_fails(self):
+        context = self.base_context(video_path=str(self.small_video))
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "video.resolution").passed)
+
+    def test_audio_video_length_mismatch_fails(self):
+        short_audio = make_tone(self.tmp / "short.wav", 12.0)
+        context = self.base_context(audio_path=str(short_audio))
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "sync.duration_delta").passed)
+
+    def test_long_static_shot_fails(self):
+        shots = [shot(0.0, 6.0, motion="static")] + [shot(6.0 + i * 2.0, 8.0 + i * 2.0) for i in range(6)]
+        context = self.base_context(
+            shot_plan={"shots": shots, "duration": 20.0, "width": 1080, "height": 1920, "fps": 30}
+        )
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "video.static_shot").passed)
+
+    def test_shot_gap_fails_coverage(self):
+        shots = [shot(0.0, 2.0)] + [shot(5.0 + i * 2.0, 7.0 + i * 2.0) for i in range(7)]
+        context = self.base_context(
+            shot_plan={"shots": shots, "duration": 20.0, "width": 1080, "height": 1920, "fps": 30}
+        )
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "video.shot_coverage").passed)
+
+
+class TestAudioGates(QaHarness):
+    def test_loudness_out_of_range_fails(self):
+        context = self.base_context(
+            loudness={"integrated_lufs": -8.0, "true_peak_db": -1.0, "loudness_range": 5.0}
+        )
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "audio.loudness").passed)
+
+    def test_true_peak_over_fails(self):
+        context = self.base_context(
+            loudness={"integrated_lufs": -14.0, "true_peak_db": -0.1, "loudness_range": 5.0}
+        )
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "audio.true_peak").passed)
+
+    def test_voice_drift_over_threshold_fails(self):
+        context = self.base_context(
+            drift={
+                "score": 0.42,
+                "min_similarity": 0.42,
+                "mean_similarity": 0.55,
+                "max_distance": 0.42,
+                "threshold": 0.8,
+                "method": "speaker-embedding",
+                "passed": False,
+            }
+        )
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "audio.voice_drift").passed)
+
+    def test_locked_voice_passes_the_drift_gate(self):
+        context = self.base_context(
+            drift={
+                "score": 0.95,
+                "min_similarity": 0.95,
+                "mean_similarity": 0.97,
+                "max_distance": 0.95,
+                "threshold": 0.8,
+                "method": "speaker-embedding",
+                "passed": True,
+            }
+        )
+        report = run_production_qa(context)
+        self.assertTrue(self.gate(report, "audio.voice_drift").passed)
+
+    def test_weak_alignment_fails(self):
+        alignment = dict(self.base_context().alignment)
+        alignment["script_ratio"] = 0.5
+        context = self.base_context(alignment=alignment)
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "audio.alignment").passed)
+
+
+class TestCaptionGates(QaHarness):
+    def test_uncovered_words_fail_coverage(self):
+        alignment = {
+            "words": [
+                {"text": "orphan", "start": 9.0, "end": 9.5, "confidence": 1.0},
+            ],
+            "script_ratio": 1.0,
+            "method": "faster-whisper",
+            "audio_duration": 20.0,
+        }
+        context = self.base_context(alignment=alignment)
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "sync.caption_coverage").passed)
+
+    def test_overlapping_captions_fail(self):
+        context = self.base_context(
+            captions=[("one", 0.2, 1.6), ("two", 1.2, 2.9), ("three", 2.9, 4.2)]
+        )
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "sync.caption_overlap").passed)
+
+    def test_stale_caption_fails(self):
+        context = self.base_context(
+            captions=[("one", 0.2, 8.0), ("two", 8.0, 9.0), ("three", 9.0, 10.0)]
+        )
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "sync.caption_duration").passed)
+
+    def test_late_hook_fails(self):
+        context = self.base_context(hook_audio_end=2.5, target_duration=6.0)
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "sync.hook_timing").passed)
+
+    def test_hook_inside_the_three_second_cliff_passes(self):
+        context = self.base_context(hook_audio_end=2.52, target_duration=20.0)
+        report = run_production_qa(context)
+        self.assertTrue(self.gate(report, "sync.hook_timing").passed)
+
+    def test_hook_that_eats_the_video_fails(self):
+        # 2.0s is inside the cliff but 20% of a 10s video.
+        context = self.base_context(hook_audio_end=2.0, target_duration=10.0)
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "sync.hook_timing").passed)
+
+    def test_missing_hook_text_fails(self):
+        context = self.base_context(on_screen_hook="")
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "captions.hook_present").passed)
+
+    def test_banned_phrase_fails(self):
+        context = self.base_context(script="The elevator skipped a floor. Subscribe for more.")
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "policy.banned_phrases").passed)
+
+
+class TestGracefulDegradation(QaHarness):
+    def test_missing_alignment_is_a_warning_not_a_failure(self):
+        context = self.base_context(alignment=None)
+        report = run_production_qa(context)
+        gate = self.gate(report, "audio.alignment")
+        self.assertEqual(gate.severity, "warning")
+        self.assertTrue(gate.passed)
+
+    def test_missing_measurements_do_not_raise(self):
+        context = self.base_context(loudness=None, drift=None, alignment=None)
+        report = run_production_qa(context)
+        self.assertEqual(len(report.gates), len(GATE_NAMES))
+
+    def test_every_gate_records_a_measurement(self):
+        report = run_production_qa(self.base_context())
+        for gate in report.gates:
+            self.assertTrue(gate.measured, f"{gate.name} has no measured value")
+            self.assertTrue(gate.expected, f"{gate.name} has no expectation")
+
+
+if __name__ == "__main__":
+    unittest.main()
