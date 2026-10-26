@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from pipeline.audio.timeline import AudioTimeline, TimedNarrationSegment
+from pipeline.audio.timeline import AudioTimeline
 from pipeline.editorial_plan import EditorialBeat, EditorialPlan, build_editorial_plan
 from pipeline.performance_plan import PerformancePlan
 

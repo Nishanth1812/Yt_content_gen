@@ -15,6 +15,7 @@ from typing import Any, Iterable, List, Optional, Sequence
 
 from core.constraints import ContentConstraints
 from pipeline.story_generator import StoryOutput, StoryBlueprint
+from pipeline.trend_alignment import trend_alignment_score
 
 
 # ── Scoring vocabulary ──────────────────────────────────────────────────────
@@ -23,6 +24,16 @@ STRONG_HOOK_TERMS = {
     "worst", "nobody", "never", "wrong", "dangerous", "hate", "weird",
     "missing", "fake", "real", "secret", "pattern", "text", "reply",
     "proof", "lied", "trap", "behind", "watch", "wait", "part",
+}
+
+# The animated-fruit lane is absurd comedy, so the dark-lane curiosity words
+# above rarely appear in a good hook. These lane-specific words still create a
+# clear curiosity gap ("an orange is stuck at the DMV") without loosening the
+# vocabulary for the other categories.
+FRUIT_HOOK_TERMS = {
+    "banana", "orange", "apple", "grapes", "grape", "lemon", "pineapple",
+    "union", "strike", "treadmill", "gym", "dmv", "manager", "boss",
+    "forecast", "weather", "club", "bouncer", "juicer",
 }
 
 WEAK_OPENERS = (
@@ -116,6 +127,7 @@ def _score_declare(
     constraints: ContentConstraints,
     risks: List[str],
     strengths: List[str],
+    extra_terms: Iterable[str] = (),
 ) -> float:
     """
     Score the DECLARE stage — opening hook quality.  (max 15)
@@ -137,7 +149,7 @@ def _score_declare(
     else:
         risks.append("Hook starts with a weak intro pattern.")
 
-    if _contains_any(hook, STRONG_HOOK_TERMS):
+    if _contains_any(hook, STRONG_HOOK_TERMS) or _contains_any(hook, extra_terms):
         score += 4
         strengths.append("Hook uses a strong curiosity or tension word.")
     else:
@@ -353,7 +365,6 @@ def _score_comment_bait(
 ) -> float:
     """Score comment-driving mechanics.  (max 12)"""
     score = 0.0
-    lowered = text.lower()
 
     if blueprint and blueprint.comment_bait:
         score += 3
@@ -471,7 +482,11 @@ def _score_platform_fit(
 
 # ── Orchestrator ────────────────────────────────────────────────────────────
 
-def score_story(story: StoryOutput, constraints: ContentConstraints) -> ViralAudit:
+def score_story(
+    story: StoryOutput,
+    constraints: ContentConstraints,
+    required_trend: str | None = None,
+) -> ViralAudit:
     text = story.voice_script or ""
     sentences = split_sentences(text)
     hook = story.hook_line or (sentences[0] if sentences else "")
@@ -480,8 +495,18 @@ def score_story(story: StoryOutput, constraints: ContentConstraints) -> ViralAud
     strengths: List[str] = []
     risks: List[str] = []
 
+    is_fruit_lane = getattr(story, "content_category", "") == "fruit_animated"
+    extra_hook_terms = FRUIT_HOOK_TERMS if is_fruit_lane else ()
+
     subscores = {
-        "declare": _score_declare(hook, sentences[0] if sentences else hook, constraints, risks, strengths),
+        "declare": _score_declare(
+            hook,
+            sentences[0] if sentences else hook,
+            constraints,
+            risks,
+            strengths,
+            extra_terms=extra_hook_terms,
+        ),
         "blueprint_structure": _score_blueprint_structure(blueprint, risks, strengths),
         "retention": _score_retention(text, sentences, constraints, risks, strengths,
                                      float(getattr(story, "duration_seconds", 0.0) or 0.0)),
@@ -509,7 +534,7 @@ def score_story(story: StoryOutput, constraints: ContentConstraints) -> ViralAud
     if subscores["loop_rewatch"] < 8:
         recommendations.append("End with a line that reframes the opening or demands a rewatch.")
     if subscores["platform_fit"] < 7:
-        recommendations.append("Tighten subtitle timing and keep the Short under ~42 seconds.")
+        recommendations.append("Tighten subtitle timing and keep the Short under 30 seconds.")
 
     metrics = {
         "word_count": count_words(text),
@@ -522,6 +547,7 @@ def score_story(story: StoryOutput, constraints: ContentConstraints) -> ViralAud
         "category": getattr(story, "content_category", "unknown"),
         "has_blueprint": blueprint is not None,
         "stages_present": sum(1 for _, t in blueprint.to_stage_list() if t.strip()) if blueprint else 0,
+        "trend_alignment": round(trend_alignment_score(story, required_trend), 2),
     }
 
     return ViralAudit(
@@ -540,12 +566,32 @@ def score_story(story: StoryOutput, constraints: ContentConstraints) -> ViralAud
 def select_best_story(
     candidates: Sequence[StoryOutput],
     constraints: ContentConstraints,
+    required_trend: str | None = None,
 ) -> tuple[StoryOutput, ViralAudit, List[tuple[StoryOutput, ViralAudit]]]:
     if not candidates:
         raise ValueError("No story candidates were generated")
 
-    scored = [(c, score_story(c, constraints)) for c in candidates]
-    scored.sort(key=lambda item: item[1].score, reverse=True)
+    scored = [
+        (
+            candidate,
+            score_story(
+                candidate,
+                constraints,
+                required_trend=(
+                    str(getattr(candidate, "trend_topic", "") or "").strip()
+                    or required_trend
+                ),
+            ),
+        )
+        for candidate in candidates
+    ]
+    scored.sort(
+        key=lambda item: (
+            float(item[1].metrics.get("trend_alignment", 1.0)),
+            item[1].score,
+        ),
+        reverse=True,
+    )
     best_story, best_audit = scored[0]
     return best_story, best_audit, scored
 

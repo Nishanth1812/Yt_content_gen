@@ -1,6 +1,5 @@
 """Tests for the resumable content artifact layer."""
 
-import json
 import tempfile
 import unittest
 from pathlib import Path

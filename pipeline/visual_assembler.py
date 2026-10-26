@@ -16,7 +16,14 @@ def print_progress(start_time: float, step: str, total_steps: int, current_step:
     print(f"      [{current_step}/{total_steps}] {step} | Elapsed: {elapsed:.1f}s | Est. remaining: {remaining:.1f}s", flush=True)
 
 
-def assemble_video(story_output: StoryOutput, visual_path: str, output_path: str, audio_path: str = None) -> str:
+def assemble_video(
+    story_output: StoryOutput,
+    visual_path: str,
+    output_path: str,
+    audio_path: str = None,
+    target_resolution: tuple[int, int] | None = None,
+    target_fps: int | None = None,
+) -> str:
     # Lazy import to avoid WinError 6 on Windows
     from moviepy.editor import VideoFileClip, CompositeVideoClip, concatenate_videoclips
     from core.config import PipelineConfig
@@ -31,7 +38,10 @@ def assemble_video(story_output: StoryOutput, visual_path: str, output_path: str
     
     start_time = time.time()
     duration = story_output.duration_seconds
-    target_fps = PipelineConfig.get_video_preset().fps
+    target_fps = int(
+        target_fps
+        or getattr(PipelineConfig, "target_fps", PipelineConfig.get_video_preset().fps)
+    )
     total_steps = 6
     
     print_progress(start_time, "Loading video", total_steps, 1)
@@ -62,8 +72,10 @@ def assemble_video(story_output: StoryOutput, visual_path: str, output_path: str
     
     print_progress(start_time, "Converting to 9:16 portrait", total_steps, 2)
     # Target: 1080x1920 (9:16 aspect ratio for YouTube Shorts)
-    target_width = 1080
-    target_height = 1920
+    target_width, target_height = tuple(
+        target_resolution
+        or getattr(PipelineConfig, "target_resolution", (1080, 1920))
+    )
     target_aspect = target_width / target_height  # 0.5625
     
     # Get source dimensions

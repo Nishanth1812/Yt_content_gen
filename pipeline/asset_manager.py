@@ -1,10 +1,11 @@
-import os
 import json
 import random
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional
+
+from core.config import PipelineConfig
 
 
 @dataclass
@@ -21,8 +22,8 @@ class AssetManager:
     # Minimum videos before an asset can be reused (reduced for small pools)
     COOLDOWN_VIDEOS = 5
     
-    def __init__(self, assets_dir: str = "assets/visuals"):
-        self.assets_dir = Path(assets_dir)
+    def __init__(self, assets_dir: str | None = None):
+        self.assets_dir = Path(assets_dir or PipelineConfig.visuals_dir)
         self.index_path = self.assets_dir / "index.json"
         self.index = self._load_index()
     
@@ -325,7 +326,6 @@ class AssetManager:
         self._save_index()
         
         # Show cooldown info
-        usage_history = self.index.get('usage_history', [])
         cooldown_remaining = max(0, self.COOLDOWN_VIDEOS - 1)  # -1 because just added
         print(f"      Selected: {selected['filename']} (cooldown: {cooldown_remaining} videos)")
         
@@ -452,7 +452,7 @@ class AssetManager:
                     slug = "".join(c for c in slug if c.isalnum() or c in ('-', '_'))
                     filename = f"{slug}_{video['id']}.mp4"
                     filepath = self.assets_dir / filename
-
+                    
                     if not filepath.exists():
                         candidates.append((link, filepath, source))
             
@@ -480,7 +480,7 @@ class AssetManager:
                         pass
                 return False
         
-        max_workers = 4
+        max_workers = max(1, int(getattr(PipelineConfig, "asset_download_workers", 4)))
         with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="pexels-dl") as pool:
             futures = {pool.submit(_download_one, c): c for c in candidates}
             for future in as_completed(futures):
@@ -522,7 +522,7 @@ class AssetManager:
                 break
                 
             print(f"Searching Pexels for '{query}'...")
-            url = f"https://api.pexels.com/videos/search?query={query}&per_page=5&orientation=portrait&size=medium"
+            url = f"https://api.pexels.com/v1/videos/search?query={query}&per_page=5&orientation=portrait&size=medium"
             
             try:
                 response = requests.get(url, headers=headers)

@@ -25,13 +25,23 @@ def align_subtitle_script(
 
     timeline_segments = tuple(getattr(timeline, "segments", ()) or ())
     if timeline_segments:
-        aligned = []
-        for index, (text, _start, _end) in enumerate(items):
-            segment = timeline_segments[min(index, len(timeline_segments) - 1)]
-            start = max(0.0, min(target, float(segment.start)))
-            end = max(start, min(target, float(segment.end)))
-            aligned.append((text, start, end))
-        return aligned
+        # A contract may contain sentence captions and a separate, shorter
+        # narration-segment plan. Reusing the final segment for every extra
+        # caption creates overlapping captions. Use measured segment bounds
+        # only for the one-to-one case; otherwise preserve the caption's
+        # relative timing and scale it to the measured track.
+        if len(items) == len(timeline_segments):
+            return [
+                (
+                    text,
+                    max(0.0, min(target, float(segment.start))),
+                    max(
+                        max(0.0, min(target, float(segment.start))),
+                        min(target, float(segment.end)),
+                    ),
+                )
+                for (text, _start, _end), segment in zip(items, timeline_segments)
+            ]
 
     factor = target / source
     aligned: list[tuple[str, float, float]] = []

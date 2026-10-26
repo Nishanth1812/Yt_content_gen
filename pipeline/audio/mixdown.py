@@ -1,0 +1,654 @@
+"""Professional EBU R128 audio mixdown for vertical short-form video.
+
+This module is the single source of truth for loudness in the render
+pipeline. It replaces the four ad-hoc loudness targets that used to live in
+separate mixer modules with one measured, two-pass loudnorm workflow:
+
+* :func:`measure_loudness` - EBU R128 integrated / true-peak / LRA readout.
+* :func:`normalize_loudness` - true two-pass linear loudnorm (voice chain).
+* :func:`build_music_bed` - looped, band-limited, faded music bed.
+* :func:`mix_master` - voice + ducked music + limited SFX, then two-pass
+  loudnorm on the mixed result (never on the voice alone).
+
+All writes are atomic: ffmpeg renders to a temporary file beside the
+destination and :func:`os.replace` publishes it only after success, so a
+crash can never leave a half-written master.
+
+Only ffmpeg/ffprobe are required; no third-party Python dependencies.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+__all__ = [
+    "DEFAULT_TARGET_LUFS",
+    "DEFAULT_TRUE_PEAK_DB",
+    "DEFAULT_LRA",
+    "SAMPLE_RATE",
+    "LoudnessMeasurement",
+    "MixResult",
+    "measure_loudness",
+    "normalize_loudness",
+    "build_music_bed",
+    "mix_master",
+]
+
+DEFAULT_TARGET_LUFS = -14.0
+DEFAULT_TRUE_PEAK_DB = -1.0
+DEFAULT_LRA = 7.0
+SAMPLE_RATE = 48000
+
+#: Integrated loudness reported for digital silence / near-silence (-inf).
+SILENT_LUFS = -70.0
+#: At or below this the source has no usable programme material.
+SILENT_SKIP_THRESHOLD = -60.0
+
+#: Voice bus: rumble filter, de-esser, gentle RMS compressor.
+#: NOTE: acompressor ``threshold`` is a LINEAR amplitude (0.063 ~ -24 dBFS)
+#: and ``makeup`` is a LINEAR multiplier (1.6 ~ +4 dB). Writing
+#: ``threshold=-18dB`` would not parse.
+VOICE_CHAIN = (
+    "highpass=f=85:poles=2,"
+    "deesser=i=0.35:m=0.5:f=0.5,"
+    "acompressor=threshold=0.063:ratio=3:attack=8:release=180:"
+    "makeup=1.6:knee=2.8:detection=rms"
+)
+
+#: Force every bus to one sample rate / layout so sidechaincompress and
+#: amix negotiate cleanly regardless of the TTS or music channel layout.
+BUS_NORMALIZE = (
+    f"aresample={SAMPLE_RATE}:resampler=soxr,"
+    "aformat=sample_fmts=fltp:channel_layouts=stereo"
+)
+
+#: Linear -1.0 dBFS (10 ** (-1/20) == 0.891).
+FINAL_LIMITER = "alimiter=limit=0.891:attack=5:release=50:level=disabled"
+
+#: soxr tail keeps a dynamic-mode loudnorm (192 kHz) at 48 kHz.
+OUTPUT_RESAMPLE = f"aresample={SAMPLE_RATE}:resampler=soxr"
+
+_KNOWN_FFMPEG = (
+    r"C:\Users\Devab\AppData\Local\Microsoft\WinGet\Packages"
+    r"\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe"
+    r"\ffmpeg-7.1.1-full_build\bin\ffmpeg.exe"
+)
+
+_JSON_OBJECT_RE = re.compile(r"\{[^{}]*\}")
+
+
+@dataclass(frozen=True)
+class LoudnessMeasurement:
+    """EBU R128 measurement of one audio file (or one mix bus)."""
+
+    integrated_lufs: float
+    true_peak_db: float
+    loudness_range: float
+    lra_target: float = 0.0
+    normalization_type: str = ""
+
+
+@dataclass(frozen=True)
+class MixResult:
+    """Final master plus the measured level of every contributing bus."""
+
+    path: str
+    duration_seconds: float
+    loudness: LoudnessMeasurement
+    voice_lufs: float = 0.0
+    music_lufs: float = 0.0
+    sfx_lufs: float = 0.0
+
+
+# ---------------------------------------------------------------------------
+# Binary / subprocess helpers
+# ---------------------------------------------------------------------------
+
+
+def _resolve_binary(env_var: str, name: str) -> str:
+    """Resolve ``ffmpeg``/``ffprobe``: env var, PATH, then known install."""
+    override = os.environ.get(env_var, "").strip()
+    if override:
+        if Path(override).is_file():
+            return override
+        raise RuntimeError(f"{env_var} is set to {override!r} but that file does not exist")
+
+    on_path = shutil.which(name)
+    if on_path:
+        return on_path
+
+    known = Path(_KNOWN_FFMPEG)
+    candidate = known.with_name(f"{name}.exe")
+    if candidate.is_file():
+        return str(candidate)
+
+    raise RuntimeError(
+        f"Could not find {name}: set {env_var}, add it to PATH, or install "
+        f"ffmpeg at {known.parent}"
+    )
+
+
+def _ffmpeg_binary() -> str:
+    """Path to the ffmpeg executable (cached by the OS/PATH lookup)."""
+    return _resolve_binary("FFMPEG_BINARY", "ffmpeg")
+
+
+def _ffprobe_binary() -> str:
+    """Path to the ffprobe executable, sitting beside ffmpeg by default."""
+    return _resolve_binary("FFPROBE_BINARY", "ffprobe")
+
+
+def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run a command, capturing text output, raising on failure."""
+    try:
+        return subprocess.run(
+            cmd,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except FileNotFoundError as exc:  # pragma: no cover - environment guard
+        raise RuntimeError(f"Audio tool not found: {cmd[0]}") from exc
+    except subprocess.CalledProcessError as exc:
+        tail = (exc.stderr or exc.stdout or "").strip().splitlines()[-12:]
+        raise RuntimeError(
+            f"ffmpeg failed ({exc.returncode}): " + " | ".join(tail)
+        ) from exc
+
+
+def _run_capture_stderr(cmd: list[str]) -> str:
+    """Run ffmpeg, returning stderr even on success (loudnorm prints there)."""
+    try:
+        result = subprocess.run(
+            cmd,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except FileNotFoundError as exc:  # pragma: no cover - environment guard
+        raise RuntimeError(f"Audio tool not found: {cmd[0]}") from exc
+    except subprocess.CalledProcessError as exc:
+        tail = (exc.stderr or exc.stdout or "").strip().splitlines()[-12:]
+        raise RuntimeError(
+            f"ffmpeg failed ({exc.returncode}): " + " | ".join(tail)
+        ) from exc
+    return result.stderr or ""
+
+
+def _atomic_target(dst: Path) -> Path:
+    """Create a unique temp path beside ``dst`` (same filesystem for replace)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(
+        dir=str(dst.parent), prefix=f".{dst.stem}.", suffix=dst.suffix or ".tmp"
+    )
+    os.close(fd)
+    return Path(name)
+
+
+def _publish(temp: Path, dst: Path) -> None:
+    """Atomically move a finished render into place."""
+    os.replace(temp, dst)
+
+
+def _discard(path: Path) -> None:
+    """Best-effort temp cleanup; never mask the original failure."""
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _to_float(value: object, default: float) -> float:
+    """Parse a loudnorm numeric string, mapping ``-inf``/``nan`` to default."""
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in {"", "-inf", "inf", "nan", "-nan", "n/a"}:
+        return default
+    try:
+        number = float(text)
+    except (TypeError, ValueError):
+        return default
+    if number != number or number in (float("inf"), float("-inf")):
+        return default
+    return number
+
+
+def _last_loudnorm_json(stderr: str) -> dict[str, object]:
+    """Return the last loudnorm JSON object printed on stderr.
+
+    loudnorm emits a pretty-printed block; the surrounding ffmpeg log lines
+    make a full ``json.loads(stderr)`` impossible, so scan for the last
+    brace-delimited object that actually contains ``input_i``.
+    """
+    for match in reversed(_JSON_OBJECT_RE.findall(stderr or "")):
+        try:
+            payload = json.loads(match)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and "input_i" in payload:
+            return payload
+    raise RuntimeError(
+        "Could not parse loudnorm measurement from ffmpeg output"
+    )
+
+
+def _probe_duration(path: Path) -> float:
+    """Container/stream duration in seconds via ffprobe (0.0 if unknown)."""
+    base = [
+        _ffprobe_binary(),
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(path),
+    ]
+    try:
+        out = _run(base).stdout.strip()
+    except RuntimeError:
+        return 0.0
+    duration = _to_float(out, 0.0)
+    return max(0.0, duration)
+
+
+def _loudnorm_filter(
+    target_lufs: float,
+    true_peak_db: float,
+    lra: float,
+    measured: dict[str, object] | None = None,
+    linear: bool = False,
+    print_format: str = "json",
+) -> str:
+    """Build the loudnorm filter string for pass 1 (measure) or pass 2."""
+    parts = [
+        f"I={target_lufs:g}",
+        f"TP={true_peak_db:g}",
+        f"LRA={lra:g}",
+    ]
+    if measured is not None:
+        parts.extend(
+            [
+                f"measured_I={_to_float(measured.get('input_i'), 0.0):g}",
+                f"measured_TP={_to_float(measured.get('input_tp'), 0.0):g}",
+                f"measured_LRA={_to_float(measured.get('input_lra'), 0.0):g}",
+                f"measured_thresh={_to_float(measured.get('input_thresh'), 0.0):g}",
+                f"offset={_to_float(measured.get('target_offset'), 0.0):g}",
+            ]
+        )
+    if linear:
+        parts.append("linear=true")
+    parts.append(f"print_format={print_format}")
+    return "loudnorm=" + ":".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def measure_loudness(path: str | Path) -> LoudnessMeasurement:
+    """Measure EBU R128 loudness of ``path`` with ffmpeg's loudnorm.
+
+    A silent file legitimately measures about -70 LUFS; that value is
+    returned faithfully (``-inf`` is mapped to :data:`SILENT_LUFS`) and is
+    never silently replaced with 0.0. No exception is raised for quiet
+    material - the caller decides what to do with it.
+    """
+    source = Path(path)
+    if not source.is_file():
+        raise FileNotFoundError(f"Audio file not found: {source}")
+
+    cmd = [
+        _ffmpeg_binary(),
+        "-hide_banner",
+        "-nostats",
+        "-i",
+        str(source),
+        "-af",
+        _loudnorm_filter(
+            DEFAULT_TARGET_LUFS, DEFAULT_TRUE_PEAK_DB, DEFAULT_LRA
+        ),
+        "-f",
+        "null",
+        "-",
+    ]
+    payload = _last_loudnorm_json(_run_capture_stderr(cmd))
+
+    return LoudnessMeasurement(
+        integrated_lufs=_to_float(payload.get("input_i"), SILENT_LUFS),
+        true_peak_db=_to_float(payload.get("input_tp"), SILENT_LUFS),
+        loudness_range=_to_float(payload.get("input_lra"), 0.0),
+        lra_target=_to_float(payload.get("target_offset"), 0.0),
+        normalization_type=str(payload.get("normalization_type") or ""),
+    )
+
+
+def normalize_loudness(
+    src: str | Path,
+    dst: str | Path,
+    target_lufs: float = DEFAULT_TARGET_LUFS,
+    true_peak_db: float = DEFAULT_TRUE_PEAK_DB,
+    lra: float = DEFAULT_LRA,
+) -> LoudnessMeasurement:
+    """Two-pass linear loudnorm of ``src`` into 48 kHz stereo ``dst``.
+
+    Pass 1 measures the *processed* voice signal (full :data:`VOICE_CHAIN`
+    prepended). Pass 2 repeats that chain and feeds the measurements back
+    into loudnorm with ``linear=true``. The soxr tail is always appended so
+    a dynamic-mode fallback cannot leave the master at 192 kHz.
+
+    Near-silent input (integrated <= -60 LUFS) is copied unchanged and
+    reported with ``normalization_type="skipped-silent"`` rather than
+    amplified into noise.
+    """
+    source = Path(src)
+    destination = Path(dst)
+    if not source.is_file():
+        raise FileNotFoundError(f"Audio file not found: {source}")
+
+    original = measure_loudness(source)
+    if original.integrated_lufs <= SILENT_SKIP_THRESHOLD:
+        temp = _atomic_target(destination)
+        try:
+            shutil.copyfile(source, temp)
+            _publish(temp, destination)
+        except BaseException:
+            _discard(temp)
+            raise
+        return replace(original, normalization_type="skipped-silent")
+
+    # Pass 1: measure after the voice chain (never the raw source).
+    pass1_cmd = [
+        _ffmpeg_binary(),
+        "-hide_banner",
+        "-nostats",
+        "-i",
+        str(source),
+        "-af",
+        f"{VOICE_CHAIN},{_loudnorm_filter(target_lufs, true_peak_db, lra)}",
+        "-f",
+        "null",
+        "-",
+    ]
+    measured = _last_loudnorm_json(_run_capture_stderr(pass1_cmd))
+
+    temp = _atomic_target(destination)
+    try:
+        # Pass 2: same chain + feedback + linear gain, resampled to 48 kHz.
+        # print_format=json (not summary) so the honoured normalization_type
+        # can be read back and exposed on the result.
+        pass2_chain = (
+            f"{VOICE_CHAIN},"
+            f"{_loudnorm_filter(target_lufs, true_peak_db, lra, measured, linear=True)},"
+            f"{OUTPUT_RESAMPLE}"
+        )
+        cmd = [
+            _ffmpeg_binary(),
+            "-hide_banner",
+            "-nostats",
+            "-y",
+            "-i",
+            str(source),
+            "-af",
+            pass2_chain,
+            "-ar",
+            str(SAMPLE_RATE),
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s24le",
+            str(temp),
+        ]
+        pass2_stderr = _run_capture_stderr(cmd)
+        try:
+            applied = _last_loudnorm_json(pass2_stderr)
+        except RuntimeError:
+            applied = measured
+
+        final = measure_loudness(temp)
+        normalization_type = str(
+            applied.get("normalization_type") or final.normalization_type or ""
+        )
+        result = replace(
+            final,
+            lra_target=_to_float(measured.get("target_offset"), 0.0),
+            normalization_type=normalization_type,
+        )
+        _publish(temp, destination)
+    except BaseException:
+        _discard(temp)
+        raise
+    return result
+
+
+def build_music_bed(
+    src: str | Path,
+    dst: str | Path,
+    duration_seconds: float,
+    fade_in: float = 0.5,
+    fade_out: float = 1.2,
+    gain_db: float = -8.0,
+) -> str:
+    """Loop ``src`` into a band-limited, faded 48 kHz stereo music bed.
+
+    The source is repeated with ``-stream_loop -1`` and cut to
+    ``duration_seconds``; fades are clamped to the bed length so short
+    beds never produce an invalid ``afade`` offset.
+    """
+    source = Path(src)
+    destination = Path(dst)
+    if not source.is_file():
+        raise FileNotFoundError(f"Music source not found: {source}")
+
+    duration = max(float(duration_seconds), 0.05)
+    fade_in_s = max(0.0, min(float(fade_in), duration))
+    fade_out_s = max(0.0, min(float(fade_out), duration))
+    fade_out_start = max(0.0, duration - fade_out_s)
+
+    filters = [
+        "highpass=f=120",
+        "lowpass=f=9000",
+        f"volume={float(gain_db):g}dB",
+        f"afade=t=in:st=0:d={fade_in_s:g}",
+        f"afade=t=out:st={fade_out_start:g}:d={fade_out_s:g}",
+    ]
+
+    temp = _atomic_target(destination)
+    try:
+        cmd = [
+            _ffmpeg_binary(),
+            "-hide_banner",
+            "-nostats",
+            "-y",
+            "-stream_loop",
+            "-1",
+            "-i",
+            str(source),
+            "-t",
+            f"{duration:g}",
+            "-af",
+            ",".join(filters),
+            "-ar",
+            str(SAMPLE_RATE),
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s24le",
+            str(temp),
+        ]
+        _run(cmd)
+        _publish(temp, destination)
+    except BaseException:
+        _discard(temp)
+        raise
+    return str(destination)
+
+
+def _mix_filter_complex(
+    has_music: bool,
+    has_sfx: bool,
+    music_gain_db: float,
+    sfx_gain_db: float,
+) -> str:
+    """Build the validated mix graph for the available buses."""
+    voice_in = f"[0:a]{BUS_NORMALIZE},{VOICE_CHAIN}"
+
+    if not has_music and not has_sfx:
+        return (
+            f"{voice_in}[voice];"
+            f"[voice]{FINAL_LIMITER},{OUTPUT_RESAMPLE}[out]"
+        )
+
+    if has_music and not has_sfx:
+        return (
+            f"{voice_in}[voice0];"
+            "[voice0]asplit=2[voice][sc];"
+            f"[1:a]{BUS_NORMALIZE},highpass=f=120,lowpass=f=9000,"
+            f"volume={float(music_gain_db):g}dB[music];"
+            "[music][sc]sidechaincompress=threshold=0.05:ratio=6:attack=20:"
+            "release=300:knee=2.8:detection=rms:link=average:level_sc=1[ducked];"
+            "[ducked][voice]amix=inputs=2:duration=longest:"
+            "dropout_transition=0:normalize=0[mix];"
+            f"[mix]{FINAL_LIMITER},{OUTPUT_RESAMPLE}[out]"
+        )
+
+    if has_music and has_sfx:
+        return (
+            f"{voice_in}[voice0];"
+            "[voice0]asplit=2[voice][sc];"
+            f"[1:a]{BUS_NORMALIZE},highpass=f=120,lowpass=f=9000,"
+            f"volume={float(music_gain_db):g}dB[music];"
+            "[music][sc]sidechaincompress=threshold=0.05:ratio=6:attack=20:"
+            "release=300:knee=2.8:detection=rms:link=average:level_sc=1[ducked];"
+            f"[2:a]{BUS_NORMALIZE},volume={float(sfx_gain_db):g}dB,"
+            "alimiter=limit=0.5:attack=5:release=50:level=disabled[sfx];"
+            "[ducked][voice][sfx]amix=inputs=3:duration=longest:"
+            "dropout_transition=0:normalize=0[mix];"
+            f"[mix]{FINAL_LIMITER},{OUTPUT_RESAMPLE}[out]"
+        )
+
+    # Voice + SFX only: no duck graph, so no asplit is needed.
+    return (
+        f"{voice_in}[voice];"
+        f"[1:a]{BUS_NORMALIZE},volume={float(sfx_gain_db):g}dB,"
+        "alimiter=limit=0.5:attack=5:release=50:level=disabled[sfx];"
+        "[voice][sfx]amix=inputs=2:duration=longest:"
+        "dropout_transition=0:normalize=0[mix];"
+        f"[mix]{FINAL_LIMITER},{OUTPUT_RESAMPLE}[out]"
+    )
+
+
+def mix_master(
+    voice: str | Path,
+    dst: str | Path,
+    music: str | Path | None = None,
+    sfx: str | Path | None = None,
+    target_lufs: float = DEFAULT_TARGET_LUFS,
+    true_peak_db: float = DEFAULT_TRUE_PEAK_DB,
+    lra: float = DEFAULT_LRA,
+    music_gain_db: float = -2.0,
+    sfx_gain_db: float = -6.0,
+) -> MixResult:
+    """Mix voice + ducked music + limited SFX, then two-pass loudnorm.
+
+    The mix graph is intentionally built with ``asplit`` (sidechaincompress
+    needs a control input) and ``amix=...:normalize=0`` - the default
+    ``normalize=1`` attenuates a 3-input mix by ~9.5 dB, which a later
+    loudnorm would then undo by lifting the noise floor.
+
+    Loudnorm runs on the *mixed* file, never on the voice alone, because the
+    final ``alimiter`` makes a single-pass voice measurement invalid. Each
+    bus is measured separately for reporting only.
+    """
+    voice_path = Path(voice)
+    destination = Path(dst)
+    if not voice_path.is_file():
+        raise FileNotFoundError(f"Voice track not found: {voice_path}")
+
+    music_path = Path(music) if music is not None else None
+    sfx_path = Path(sfx) if sfx is not None else None
+    for label, candidate in (("Music", music_path), ("SFX", sfx_path)):
+        if candidate is not None and not candidate.is_file():
+            raise FileNotFoundError(f"{label} track not found: {candidate}")
+
+    inputs: list[str] = ["-i", str(voice_path)]
+    if music_path is not None:
+        inputs.extend(["-i", str(music_path)])
+    if sfx_path is not None:
+        inputs.extend(["-i", str(sfx_path)])
+
+    graph = _mix_filter_complex(
+        music_path is not None, sfx_path is not None, music_gain_db, sfx_gain_db
+    )
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, mix_name = tempfile.mkstemp(
+        dir=str(destination.parent),
+        prefix=f".{destination.stem}.mix.",
+        suffix=".wav",
+    )
+    os.close(fd)
+    mix_temp = Path(mix_name)
+    mix_duration = 0.0
+    try:
+        cmd = [
+            _ffmpeg_binary(),
+            "-hide_banner",
+            "-nostats",
+            "-y",
+            *inputs,
+            "-filter_complex",
+            graph,
+            "-map",
+            "[out]",
+            "-ar",
+            str(SAMPLE_RATE),
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s24le",
+            str(mix_temp),
+        ]
+        _run(cmd)
+        mix_duration = _probe_duration(mix_temp)
+
+        # Two-pass loudnorm on the MIXED result produces the final master.
+        loudness = normalize_loudness(
+            mix_temp,
+            destination,
+            target_lufs=target_lufs,
+            true_peak_db=true_peak_db,
+            lra=lra,
+        )
+    finally:
+        _discard(mix_temp)
+
+    voice_measure = measure_loudness(voice_path)
+    music_measure = measure_loudness(music_path) if music_path else None
+    sfx_measure = measure_loudness(sfx_path) if sfx_path else None
+
+    duration = _probe_duration(destination)
+    if duration <= 0.0:
+        duration = mix_duration or _probe_duration(voice_path)
+
+    return MixResult(
+        path=str(destination),
+        duration_seconds=duration,
+        loudness=loudness,
+        voice_lufs=voice_measure.integrated_lufs,
+        music_lufs=music_measure.integrated_lufs if music_measure else 0.0,
+        sfx_lufs=sfx_measure.integrated_lufs if sfx_measure else 0.0,
+    )

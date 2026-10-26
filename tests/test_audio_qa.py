@@ -60,6 +60,15 @@ class TestAudioQualityGates(unittest.TestCase):
         result = validate_timeline_bounds(timeline, [("caption", 0.2, 3.8)])
         self.assertTrue(result.passed, result.reason)
 
+    def test_timeline_qa_rejects_overlapping_captions(self):
+        timeline = AudioTimeline(duration_seconds=4.0, segments=())
+        result = validate_timeline_bounds(
+            timeline,
+            [("first", 0.0, 2.0), ("second", 1.5, 3.0)],
+        )
+        self.assertFalse(result.passed)
+        self.assertIn("caption", result.reason.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

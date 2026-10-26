@@ -3,10 +3,9 @@ Enhanced Audio Generator with voice processing and ambient mixing.
 Generates professional voiceovers for YouTube Shorts.
 """
 import asyncio
-import edge_tts
+import os
 import shutil
 from pathlib import Path
-from typing import Optional
 
 from pipeline.text_cleanup import preprocess_script_for_drama
 
@@ -45,6 +44,8 @@ async def _generate_audio_async(
     Returns duration in seconds.
     """
     # Create communicate object with SSML-like rate and pitch
+    import edge_tts
+
     communicate = edge_tts.Communicate(
         text, 
         voice,
@@ -81,9 +82,12 @@ def generate_audio(text: str, archetype_name: str, output_path: str) -> float:
     """
     # Get voice profile for archetype
     profile = VOICE_PROFILES.get(archetype_name, DEFAULT_PROFILE)
-    voice = profile["voice"]
-    rate = profile["rate"]
-    pitch = profile["pitch"]
+    # Keep a natural, provider-supported default while allowing a user-owned
+    # voice choice in .env without modifying code. The cache key includes
+    # these values so voice changes never reuse stale audio.
+    voice = os.getenv("PLOTFLICKS_TTS_VOICE", profile["voice"]).strip() or profile["voice"]
+    rate = os.getenv("PLOTFLICKS_TTS_RATE", profile["rate"]).strip() or profile["rate"]
+    pitch = os.getenv("PLOTFLICKS_TTS_PITCH", profile["pitch"]).strip() or profile["pitch"]
     
     # Preprocess text for dramatic effect
     processed_text = preprocess_script_for_drama(text)

@@ -88,6 +88,7 @@ class StoryOutput:
     mood: str = "dark_cinematic"
     music_mood: str = "tense"
     visual_style: Optional[str] = None
+    visual_mode: str = "stock"
 
     # New blueprint fields
     blueprint: Optional[StoryBlueprint] = None

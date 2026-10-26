@@ -5,10 +5,9 @@ then returns topics with suggested categories so the pipeline can
 pick the strongest trend to create content for.
 """
 
-import os
 import re
-from dataclasses import dataclass, field
-from typing import Optional
+from datetime import date
+from dataclasses import dataclass
 
 
 @dataclass
@@ -18,11 +17,11 @@ class TrendingTopic:
     suggested_category: str = "mystery"
 
 
-TRENDING_PROMPT = """You are a YouTube Shorts trend analyst. Identify what's currently working across ALL Shorts niches right now (June 2026).
+TRENDING_PROMPT = f"""You are a YouTube Shorts trend analyst. Identify what's currently working across ALL Shorts niches right now ({date.today():%B %Y}).
 
 Categories to scan: horror, psychology, mystery, motivation, social commentary, shock, reddit confessions, conspiracy, controversy, creepy_story.
 
-Return 5 topics with the highest potential for retention, CTR, comment engagement, and rewatchability.
+Return 5 distinct topics with the highest current potential for retention, CTR, comment engagement, and rewatchability. Rank them from strongest to weakest. Prefer specific searchable subjects over generic categories. Do not invent a claim that requires verification; describe a trend angle that can be fictionalized safely in the story.
 
 Format each line as:
 1. [Topic 2-6 words] — [why it's working, emotional trigger] — CATEGORY: [one of: mystery/reddit_story/psychology/shock/controversy/social_commentary/motivation/unbelievable/conspiracy/creepy_story]
@@ -51,41 +50,26 @@ def search_trending_topics(provider: str = "gemini") -> list[TrendingTopic]:
 
 
 def _search_via_gemini() -> list[TrendingTopic]:
-    import google.generativeai as genai
-    from core.api_keys import gemini_keys
+    from core.gemini_client import generate_gemini_text
+    from core.model_config import GEMINI_MODEL
 
-    kr = gemini_keys()
-    attempts = max(kr.count, 1) * 2
-
-    for attempt in range(attempts):
-        key = kr.current()
-        if not key:
-            return []
-
-        try:
-            genai.configure(api_key=key)
-            model = genai.GenerativeModel("gemini-2.0-flash")
-            response = model.generate_content(
-                TRENDING_PROMPT,
-                generation_config={"temperature": 0.8, "max_output_tokens": 768},
-            )
-            if response.text:
-                return _parse_trending_response(response.text.strip())
-            return []
-        except Exception as e:
-            if kr.is_ratelimit_error(e) and kr.count > 1:
-                kr.rotate()
-                print(f"      Gemini rate limited, rotating key ({kr.count} keys)")
-                continue
-            print(f"      Trending search error: {e}")
-            return []
-
-    return []
+    try:
+        text = generate_gemini_text(
+            None,
+            TRENDING_PROMPT,
+            model=GEMINI_MODEL,
+            max_output_tokens=768,
+        )
+        return _parse_trending_response(text) if text else []
+    except Exception as error:
+        print(f"      Trending search error (OpenRouter → Gemini fallback): {error}")
+        return []
 
 
 def _search_via_groq() -> list[TrendingTopic]:
     from groq import Groq
     from core.api_keys import groq_keys
+    from core.model_config import GROQ_FAST_MODEL
 
     kr = groq_keys()
     attempts = max(kr.count, 1) * 2
@@ -98,7 +82,7 @@ def _search_via_groq() -> list[TrendingTopic]:
         try:
             client = Groq(api_key=key)
             response = client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+                model=GROQ_FAST_MODEL,
                 messages=[{"role": "user", "content": TRENDING_PROMPT}],
                 temperature=0.8,
                 max_tokens=768,

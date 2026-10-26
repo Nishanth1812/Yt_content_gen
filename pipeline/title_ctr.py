@@ -12,7 +12,7 @@ Provides data-driven title selection based on proven viral patterns:
 Returns: (best_title, title_scores, all_titles)
 """
 import re
-from typing import List, Tuple, Dict
+from typing import Tuple, Dict
 
 
 # Strong hook words that boost CTR (based on YouTube Shorts analytics)

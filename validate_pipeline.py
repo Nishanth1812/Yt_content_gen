@@ -112,7 +112,7 @@ class PipelineValidator:
             test = TextClip("test", fontsize=20, color='white')
             test.close()
             self.passed.append("✓ ImageMagick installed (subtitles enabled)")
-        except Exception as e:
+        except Exception:
             self.warnings.append("ImageMagick not found (subtitles will be disabled)")
     
     def check_core_modules(self):

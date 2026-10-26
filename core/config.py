@@ -2,8 +2,15 @@
 Quality Configuration and Presets for the PlotFlicks Pipeline.
 Centralized settings for encoding, effects, and processing.
 """
+import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List
+
+
+_CONTENT_ROOT = Path(
+    os.getenv("CONTENT_ROOT", r"H:\Personal\Yt videos\Content")
+).expanduser()
 
 
 @dataclass(frozen=True)
@@ -21,15 +28,19 @@ class VideoPreset:
     level: str
     pixel_format: str
     
-    def get_ffmpeg_params(self) -> List[str]:
+    def get_ffmpeg_params(self, codec: str | None = None) -> List[str]:
         """Get FFmpeg parameters for this preset."""
-        return [
+        params = [
             '-profile:v', self.profile,
             '-level', self.level,
             '-pix_fmt', self.pixel_format,
             '-movflags', '+faststart',
-            '-crf', str(self.crf),
         ]
+        if codec == "h264_nvenc":
+            params.extend(['-cq', str(self.crf)])
+        else:
+            params.extend(['-crf', str(self.crf)])
+        return params
 
 
 @dataclass(frozen=True)
@@ -84,11 +95,11 @@ VIDEO_PRESETS: Dict[str, VideoPreset] = {
     "quality": VideoPreset(
         name="Quality",
         codec="libx264",
-        preset="slow",
-        crf=15,
-        video_bitrate="12000k",
+        preset="medium",
+        crf=18,
+        video_bitrate="8000k",
         audio_codec="aac",
-        audio_bitrate="256k",
+        audio_bitrate="192k",
         fps=30,
         profile="high",
         level="4.2",
@@ -174,7 +185,10 @@ AUDIO_PRESETS: Dict[str, AudioPreset] = {
     ),
     "dramatic": AudioPreset(
         name="Dramatic",
-        target_loudness=-16.0,  # Slightly quieter for impact
+        # -14 LUFS is the platform target: YouTube normalises to it, and a
+        # master delivered quieter than that is left alone rather than
+        # lifted, so aiming lower just loses headroom.
+        target_loudness=-14.0,
         compression_threshold="-18dB",
         compression_ratio=4.0,
         highpass_freq=60,
@@ -189,14 +203,142 @@ AUDIO_PRESETS: Dict[str, AudioPreset] = {
 }
 
 
+@dataclass(frozen=True)
+class SideplotProfile:
+    """Editorial, caption and audio defaults for the Sideplot brand.
+
+    Values are the calm documentary defaults: restrained motion, hard cuts,
+    one text overlay at a time, and a music bed that stays under narration.
+    """
+
+    name: str = "sideplot_default"
+    series: str = "internet_sideplot"
+    brand_name: str = "Sideplot"
+    brand_handle: str = "@sideplot"
+
+    # Format and delivery
+    width: int = 1080
+    height: int = 1920
+    fps: int = 30
+    min_duration_seconds: float = 15.0
+    max_duration_seconds: float = 30.0
+    video_crf: int = 21
+    video_preset: str = "veryfast"
+    audio_bitrate: str = "192k"
+    # Single-pass loudnorm lands close to, but not exactly on, its true-peak
+    # target, and AAC adds a little overshoot on top. A limiter after it is
+    # what actually holds the delivered peak under the -1.5 dBTP gate.
+    target_loudness: str = "loudnorm=I=-16:TP=-2.0:LRA=11,alimiter=limit=0.794:attack=5:release=50:level=disabled"
+
+    # Script planning
+    # Calibrated against measured Fish narration on documentary delivery, which
+    # runs slower than conversational estimates. Overestimating here would let a
+    # script through planning only to fail the 30s render gate.
+    words_per_second: float = 2.2
+    max_shot_seconds: float = 3.5
+    min_scene_seconds: float = 1.0
+    # Enough shots for a full 30s video at roughly a 2.5s average cut, which is
+    # the retention rhythm these shorts are built around. A script that needs
+    # more is refused rather than truncated.
+    max_scenes: int = 24
+    min_scenes: int = 4
+    caption_max_words: int = 5
+    overlay_max_chars: int = 20
+    max_overlays: int = 4
+    overlay_scene_gap: int = 3
+
+    # Caption and overlay typography (ASS colours are BGR with alpha prefix)
+    caption_font: str = "Arial"
+    caption_size: int = 48
+    caption_primary: str = "&H00F4F1EA"
+    caption_outline: str = "&H70000000"
+    caption_margin_v: int = 270
+    overlay_font: str = "Arial"
+    overlay_size: int = 64
+    overlay_primary: str = "&H00F4F1EA"
+    overlay_outline: str = "&H70000000"
+    overlay_margin_v: Dict[str, int] = None  # type: ignore[assignment]
+
+    # Sound design
+    music_gain_db: float = -26.0
+    ambience_gain_db: float = -30.0
+    sfx_gain_db: float = -16.0
+    source_gain_db: float = -10.0
+    duck_db: float = -12.0
+    bed_gain_db: float = 0.0
+
+    # Asset sourcing
+    search_providers: tuple = ("wikimedia", "internet_archive", "pexels")
+    video_min_height: int = 720
+    video_preferred_height: int = 1920
+    image_min_width: int = 900
+    min_candidate_score: float = 1.0
+    max_candidates_per_scene: int = 6
+    max_asset_bytes: int = 120 * 1024 * 1024
+    authentic_providers: tuple = ("internet_archive", "wikimedia")
+
+    # What a finished run keeps in its review folder. Everything else is either
+    # an intermediate or a byte copy of the same encode.
+    keep_audio_stems: bool = bool(
+        os.getenv("SIDEPLOT_AUDIO_STEMS", "").lower() in {"1", "true", "yes"}
+    )
+    keep_platform_copies: bool = bool(
+        os.getenv("SIDEPLOT_PLATFORM_COPIES", "").lower() in {"1", "true", "yes"}
+    )
+    keep_preview: bool = os.getenv("SIDEPLOT_PREVIEW", "").lower() in {"1", "true", "yes"}
+
+    def __post_init__(self) -> None:
+        if self.overlay_margin_v is None:
+            object.__setattr__(self, "overlay_margin_v", {"top": 170, "center": 90, "bottom": 430})
+
+    @classmethod
+    def from_env(cls) -> "SideplotProfile":
+        """Apply the small set of operational overrides an operator may need."""
+        overrides: Dict[str, object] = {}
+
+        def _float(name: str, default: float) -> float:
+            try:
+                return float(os.getenv(name, default))
+            except (TypeError, ValueError):
+                return default
+
+        def _int(name: str, default: int) -> int:
+            try:
+                return int(float(os.getenv(name, default)))
+            except (TypeError, ValueError):
+                return default
+
+        if os.getenv("SIDEPLOT_WORDS_PER_SECOND"):
+            overrides["words_per_second"] = _float("SIDEPLOT_WORDS_PER_SECOND", cls.words_per_second)
+        if os.getenv("SIDEPLOT_MAX_SHOT_SECONDS"):
+            overrides["max_shot_seconds"] = _float("SIDEPLOT_MAX_SHOT_SECONDS", cls.max_shot_seconds)
+        if os.getenv("SIDEPLOT_MAX_SCENES"):
+            overrides["max_scenes"] = _int("SIDEPLOT_MAX_SCENES", cls.max_scenes)
+        if os.getenv("SIDEPLOT_CAPTION_MAX_WORDS"):
+            overrides["caption_max_words"] = _int("SIDEPLOT_CAPTION_MAX_WORDS", cls.caption_max_words)
+        if os.getenv("SIDEPLOT_VIDEO_CRF"):
+            overrides["video_crf"] = _int("SIDEPLOT_VIDEO_CRF", cls.video_crf)
+        providers = os.getenv("SIDEPLOT_SEARCH_PROVIDERS", "").strip()
+        if providers:
+            overrides["search_providers"] = tuple(
+                part.strip().lower() for part in providers.split(",") if part.strip()
+            )
+        return cls(**overrides)  # type: ignore[arg-type]
+
+
+# The active Sideplot profile, read once so every stage shares one calibration.
+SIDELPLOT_PROFILE = SideplotProfile.from_env()
+
+
 # Default pipeline configuration
 class PipelineConfig:
     """Configuration for the entire pipeline."""
     
-    # Video settings - ULTRA QUALITY for viral production
-    video_preset: str = "cinema"
+    # Video settings - high quality without paying the cinema preset cost by default
+    video_preset: str = "quality"
     target_resolution: tuple = (1080, 1920)  # 9:16 portrait for Shorts
-    max_duration: int = 60  # seconds
+    target_fps: int = 30
+    max_duration: int = 30  # seconds
     min_duration: int = 15  # seconds
     
     # Effects settings
@@ -204,8 +346,20 @@ class PipelineConfig:
     
     # Audio settings
     audio_preset: str = "dramatic"
-    use_chatterbox: bool = True  # Use Chatterbox TTS (CPU mode)
-    chatterbox_fallback: bool = True  # Fall back to edge-tts on failure
+    # Fish Audio via OpenRouter is the default narration provider. Chatterbox
+    # remains available only when explicitly selected with tts_provider.
+    use_chatterbox: bool = False
+    chatterbox_fallback: bool = os.getenv(
+        "PLOTFLICKS_CHATTERBOX_FALLBACK", "1"
+    ).lower() in {"1", "true", "yes"}
+    tts_provider: str = os.getenv("PLOTFLICKS_TTS_PROVIDER", "openrouter")
+    openrouter_tts_model: str = os.getenv(
+        "OPENROUTER_TTS_MODEL", "fish-audio/s2.1-pro-free:free"
+    )
+    openrouter_tts_response_format: str = os.getenv(
+        "OPENROUTER_TTS_RESPONSE_FORMAT", "mp3"
+    )
+    tts_style_version: str = "natural-sync-v2"
     use_background_music: bool = True
     background_music_volume: float = 0.18
     music_fade_in: float = 0.5
@@ -224,18 +378,97 @@ class PipelineConfig:
     num_clip_segments: int = 8  # More frequent visual changes for Shorts feed retention
     transition_style: str = "mood_based"  # "mood_based", "crossfade", "dip_black", "glitch"
     subtitle_style: str = "kinetic_word_by_word"
+    # Design-system theme used for measured captions and the burned-in hook.
+    caption_theme: str = "default"
+    # Production QA blocks the build on any error-severity gate. ``--qa-warn``
+    # or qa_strict=False downgrades that to a recorded warning.
+    qa_strict: bool = True
+    render_workers: int = 1
+    asset_download_workers: int = 4
+    cache_enabled: bool = True
+    # This workstation is CPU-only. Keep NVENC opt-in so FFmpeg cannot select
+    # a compiled-but-unusable h264_nvenc encoder without an NVIDIA runtime.
+    use_hardware_encoder: bool = False
+    enable_stage_resume: bool = True
+    strict_content_validation: bool = True
+    retain_run_assets: bool = True
+    enable_queue: bool = False
     
     # Output settings
     output_format: str = "mp4"
     extract_thumbnail: bool = True
     thumbnail_timestamp: float = 0.5  # 50% through video
-    content_dir: str = "output/shorts"  # Relative to project root
+    content_root: str = str(_CONTENT_ROOT)
+    content_dir: str = str(_CONTENT_ROOT / "Final Videos")
+    scripts_dir: str = str(_CONTENT_ROOT / "Scripts")
+    final_videos_dir: str = str(_CONTENT_ROOT / "Final Videos")
+
+    # Sideplot output: one folder per finished video, beside the work and the
+    # shared caches so a re-render never re-downloads or re-speaks anything.
+    sideplot_root: str = str(Path(os.getenv("SIDEPLOT_ROOT", str(_CONTENT_ROOT / "Sideplot"))).expanduser())
+    sideplot_videos_dir: str = str(Path(sideplot_root) / "Videos")
+    sideplot_work_dir: str = str(Path(sideplot_root) / "Work")
+    sideplot_cache_dir: str = str(Path(sideplot_root) / "Cache")
+    # A review folder holds the video, the cover and the records, nothing more.
+    # The platform exports are byte copies of one encode, and the WAV stems are
+    # intermediates, so neither is written unless it is asked for.
+    sideplot_platform_copies: bool = SIDELPLOT_PROFILE.keep_platform_copies
+    sideplot_audio_stems: bool = SIDELPLOT_PROFILE.keep_audio_stems
+    sideplot_preview: bool = SIDELPLOT_PROFILE.keep_preview
     
     # Asset directories (relative to project root)
-    assets_dir: str = "assets"
-    music_dir: str = "assets/music"
-    sfx_dir: str = "assets/audio/sfx"
-    visuals_dir: str = "assets/visuals"
+    assets_dir: str = str(_CONTENT_ROOT / "Assets")
+    music_dir: str = str(_CONTENT_ROOT / "Assets" / "library" / "music")
+    sfx_dir: str = str(_CONTENT_ROOT / "Assets" / "library" / "audio" / "sfx")
+    visuals_dir: str = str(_CONTENT_ROOT / "Assets" / "library" / "visuals")
+    cache_dir: str = str(_CONTENT_ROOT / "Assets" / "cache")
+
+# ClipNova keeps source ingestion isolated from the existing Shorts asset
+    # library and final-video folders.
+    clipnova_root: str = str(_CONTENT_ROOT / "ClipNova")
+    clipnova_incoming_dir: str = str(_CONTENT_ROOT / "ClipNova" / "Incoming")
+    clipnova_manifest_dir: str = str(_CONTENT_ROOT / "ClipNova" / "Manifest")
+    clipnova_working_dir: str = str(_CONTENT_ROOT / "ClipNova" / "Working")
+    clipnova_final_videos_dir: str = str(
+        _CONTENT_ROOT / "ClipNova" / "Final Videos"
+    )
+    clipnova_rejected_dir: str = str(_CONTENT_ROOT / "ClipNova" / "Rejected")
+
+    # ClipNova-specific configuration options
+    clipnova_max_highlights: int = 1
+    clipnova_min_highlight_duration: float = 15.0
+    clipnova_max_highlight_duration: float = 30.0
+    clipnova_max_clip_seconds: float = 30.0
+    clipnova_enable_metadata: bool = True
+    clipnova_music_volume: float = 0.1
+    clipnova_highlight_energy_threshold: float = 1.5
+    clipnova_metadata_provider: str = "groq"
+
+    # ClipNova auto-fetch configuration (trending gaming clip discovery)
+    clipnova_max_clips: int = 1
+    clipnova_max_source_minutes: int = 30
+    clipnova_region: str = "US"
+
+    # ClipNova AI commentary voiceover
+    clipnova_enable_commentary: bool = True
+    clipnova_commentary_voice: str = "en-US-ChristopherNeural"
+    clipnova_commentary_volume: float = 1.0
+    clipnova_game_audio_volume: float = 0.25
+    clipnova_commentary_provider: str = "openrouter"
+
+    @classmethod
+    def get_clipnova_dirs(cls, content_root: str | Path | None = None) -> Dict[str, Path]:
+        """Return ClipNova directories, optionally rooted in a test workspace."""
+        root = Path(content_root or cls.content_root).expanduser()
+        clipnova = root / "ClipNova"
+        return {
+            "root": clipnova,
+            "incoming": clipnova / "Incoming",
+            "manifest": clipnova / "Manifest",
+            "working": clipnova / "Working",
+            "final_videos": clipnova / "Final Videos",
+            "rejected": clipnova / "Rejected",
+        }
     
     @classmethod
     def get_video_preset(cls) -> VideoPreset:
@@ -248,6 +481,21 @@ class PipelineConfig:
     @classmethod
     def get_audio_preset(cls) -> AudioPreset:
         return AUDIO_PRESETS[cls.audio_preset]
+
+    @classmethod
+    def get_sideplot_profile(cls) -> SideplotProfile:
+        return SIDELPLOT_PROFILE
+
+    @classmethod
+    def get_sideplot_dirs(cls, sideplot_root: str | Path | None = None) -> Dict[str, Path]:
+        """Return the Sideplot folders, optionally rooted in a test workspace."""
+        root = Path(sideplot_root or cls.sideplot_root).expanduser()
+        return {
+            "root": root,
+            "videos": root / "Videos",
+            "work": root / "Work",
+            "cache": root / "Cache",
+        }
 
 
 # Convenience exports

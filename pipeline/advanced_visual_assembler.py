@@ -11,9 +11,9 @@ import math
 import numpy as np
 from pathlib import Path
 from datetime import datetime
-from typing import List, Tuple, Optional
+from typing import List, Optional
 from dataclasses import dataclass
-from PIL import Image, ImageFilter, ImageDraw, ImageFont, ImageEnhance
+from PIL import Image, ImageFilter, ImageDraw, ImageFont
 from pipeline.effects import create_film_grain, apply_vignette, apply_cinematic_grade
 from pipeline.hooks_config import get_hook_config
 
@@ -34,6 +34,7 @@ except ImportError:
 # ═══════════════════════════════════════════════════════════════════════════════
 _OVERLAY_CACHE = {}
 _SUBTITLE_CACHE = {}
+_GRAIN_CACHE = {}
 
 
 class TerminalEncodingLogger:
@@ -136,10 +137,11 @@ VIRAL_CONFIG = {
     'hook_brightness_flash': 1.20,     # restrained 20% pop for mobile clarity
     'hook_flash_duration': 0.08,       # short enough to read as a cue, not a glitch
     
-    # Aggressive shake for scroll-stopping
-    'hook_shake_enabled': True,
-    'hook_shake_duration': 0.35,       # 350ms (was 300ms)
-    'hook_shake_intensity': 12,        # Increased (was 8) — more noticeable
+    # Keep the hook stable on CPU-rendered footage; hard camera offsets read
+    # as encoding jitter on small mobile screens.
+    'hook_shake_enabled': False,
+    'hook_shake_duration': 0.0,
+    'hook_shake_intensity': 0,
     
     # RGB glitch disabled — hurts quality perception
     'hook_rgb_glitch_enabled': False,
@@ -160,9 +162,9 @@ VIRAL_CONFIG = {
     'pattern_interrupt_enabled': True,
     'pattern_interrupt_base_times': [2.5, 6.5],  # Two deliberate resets, not constant motion
     'pattern_interrupt_randomize': True,
-    'pattern_interrupt_randomize_range': 0.4,               # Tighter variation
-    'pattern_interrupt_type': 'zoom_pulse',                 # Visible effect
-    'pattern_interrupt_duration': 0.15,                     # Slightly longer (was 0.12s)
+    'pattern_interrupt_randomize_range': 0.25,
+    'pattern_interrupt_type': 'subtle_zoom',                # Smooth, low-amplitude effect
+    'pattern_interrupt_duration': 0.16,                     # Eased in and out
     
     # Micro-zooms — active retinal engagement
     'micro_zoom_enabled': True,
@@ -202,13 +204,13 @@ VIRAL_CONFIG = {
     
     # Ken Burns effect — constant micro-motion
     'zoom_drift_enabled': True,
-    'zoom_drift_amount': 0.06,          # 6% (was 5%)
+    'zoom_drift_amount': 0.035,         # 3.5% gentle Ken Burns motion
     'zoom_drift_random': True,
     
     # Tension pulses - visible for impact
     'tension_pulse_enabled': True,
-    'tension_pulse_amount': 1.08,      # 8% zoom - visible tension rise
-    'tension_pulse_duration': 0.12,    # Quick punch
+    'tension_pulse_amount': 1.04,      # 4% maximum zoom pulse
+    'tension_pulse_duration': 0.24,
     
     # Vignette pulse - noticeable
     'vignette_pulse_enabled': True,
@@ -457,24 +459,31 @@ def apply_hook_zoom(frame: np.ndarray, t: float, clip_duration: float,
     Returns:
         Processed frame with all hook effects applied
     """
-    cfg = hook_config if hook_config is not None else VIRAL_CONFIG
+    # Archetype configs are override-only.  Merge them over the complete
+    # renderer defaults so older/custom configs cannot raise KeyError during
+    # frame generation (which otherwise aborts the entire video encode).
+    cfg = dict(VIRAL_CONFIG)
+    if hook_config is not None:
+        cfg.update(hook_config)
     result = frame.copy()
-    hook_duration = cfg['hook_duration']
+    hook_duration = max(float(cfg.get('hook_duration', VIRAL_CONFIG['hook_duration'])), 1e-6)
+    flash_duration = max(float(cfg.get('hook_flash_duration', VIRAL_CONFIG['hook_flash_duration'])), 0.0)
+    shake_duration = max(float(cfg.get('hook_shake_duration', VIRAL_CONFIG['hook_shake_duration'])), 0.0)
     
     # ═══════════════════════════════════════════════════════════════════════════
     # FIRST-FRAME BRIGHTNESS FLASH (scroll-stopper)
     # ═══════════════════════════════════════════════════════════════════════════
-    if t < cfg['hook_flash_duration'] and is_first_clip:
-        flash_progress = t / cfg['hook_flash_duration']
-        brightness = cfg['hook_brightness_flash'] * (1 - flash_progress) + flash_progress
+    if flash_duration > 0 and t < flash_duration and is_first_clip:
+        flash_progress = t / flash_duration
+        brightness = float(cfg.get('hook_brightness_flash', VIRAL_CONFIG['hook_brightness_flash'])) * (1 - flash_progress) + flash_progress
         result = np.clip(result * brightness, 0, 255).astype(np.uint8)
     
     # ═══════════════════════════════════════════════════════════════════════════
     # RGB GLITCH BURST (attention-grabbing)
     # ═══════════════════════════════════════════════════════════════════════════
-    if is_first_clip and cfg['hook_rgb_glitch_enabled']:
-        glitch_start = cfg['hook_rgb_glitch_time']
-        glitch_end = glitch_start + cfg['hook_rgb_glitch_duration']
+    if is_first_clip and bool(cfg.get('hook_rgb_glitch_enabled', False)):
+        glitch_start = float(cfg.get('hook_rgb_glitch_time', 0.0))
+        glitch_end = glitch_start + max(float(cfg.get('hook_rgb_glitch_duration', 0.0)), 0.0)
         if glitch_start <= t < glitch_end:
             # Intense RGB glitch for the burst
             result = apply_aggressive_rgb_glitch(result)
@@ -482,9 +491,9 @@ def apply_hook_zoom(frame: np.ndarray, t: float, clip_duration: float,
     # ═══════════════════════════════════════════════════════════════════════════
     # SHAKE EFFECT (adds energy and motion)
     # ═══════════════════════════════════════════════════════════════════════════
-    if is_first_clip and cfg['hook_shake_enabled'] and t < cfg['hook_shake_duration']:
-        shake_progress = t / cfg['hook_shake_duration']
-        intensity = cfg['hook_shake_intensity'] * (1 - shake_progress)  # Decay shake
+    if is_first_clip and bool(cfg.get('hook_shake_enabled', False)) and shake_duration > 0 and t < shake_duration:
+        shake_progress = t / shake_duration
+        intensity = float(cfg.get('hook_shake_intensity', 0.0)) * (1 - shake_progress)  # Decay shake
         result = apply_shake_effect(result, t, intensity)
     
     # ═══════════════════════════════════════════════════════════════════════════
@@ -495,8 +504,8 @@ def apply_hook_zoom(frame: np.ndarray, t: float, clip_duration: float,
         # Ease-out cubic for smooth but fast deceleration
         eased_progress = 1 - (1 - progress) ** 3
         
-        zoom_start = cfg['hook_zoom_start']
-        zoom_end = cfg['hook_zoom_end']
+        zoom_start = float(cfg.get('hook_zoom_start', VIRAL_CONFIG['hook_zoom_start']))
+        zoom_end = float(cfg.get('hook_zoom_end', VIRAL_CONFIG['hook_zoom_end']))
         zoom_factor = zoom_start + (zoom_end - zoom_start) * eased_progress
         
         result = apply_zoom_to_frame(result, zoom_factor)
@@ -578,7 +587,7 @@ def apply_shake_effect(frame: np.ndarray, t: float, intensity: float) -> np.ndar
     return result
 
 
-def apply_pattern_interrupt(frame: np.ndarray, t: float, total_duration: float, 
+def apply_pattern_interrupt(frame: np.ndarray, t: float, total_duration: float,
                              interrupt_times_cache: list = None) -> np.ndarray:
     """
     Apply visual interrupts at randomized times to recapture wandering attention.
@@ -607,23 +616,36 @@ def apply_pattern_interrupt(frame: np.ndarray, t: float, total_duration: float,
     else:
         interrupt_times = interrupt_times_cache
     
-    interrupt_duration = VIRAL_CONFIG['pattern_interrupt_duration']
+    interrupt_duration = max(float(VIRAL_CONFIG['pattern_interrupt_duration']), 0.01)
     interrupt_type = VIRAL_CONFIG['pattern_interrupt_type']
     
     for interrupt_time in interrupt_times:
         if interrupt_time > total_duration:
             continue
         if interrupt_time <= t < interrupt_time + interrupt_duration:
+            # Do not switch an effect on/off between adjacent frames. A
+            # half-sine envelope reaches zero at both edges, so the viewer
+            # gets a deliberate pulse instead of a visible crop jump.
+            progress = (t - interrupt_time) / interrupt_duration
+            pulse = math.sin(math.pi * max(0.0, min(1.0, progress)))
             if interrupt_type == 'rgb_glitch':
-                return apply_aggressive_rgb_glitch(frame)
+                glitched = apply_aggressive_rgb_glitch(frame)
+                alpha = 0.55 * pulse
+                return np.clip(
+                    frame.astype(np.float32) * (1.0 - alpha)
+                    + glitched.astype(np.float32) * alpha,
+                    0,
+                    255,
+                ).astype(np.uint8)
             elif interrupt_type == 'flash':
-                brightness = 1.25
+                brightness = 1.0 + 0.25 * pulse
                 return np.clip(frame * brightness, 0, 255).astype(np.uint8)
             elif interrupt_type == 'zoom_pulse':
-                return apply_zoom_to_frame(frame, VIRAL_CONFIG['tension_pulse_amount'])
+                amount = float(VIRAL_CONFIG.get('tension_pulse_amount', 1.04))
+                return apply_zoom_to_frame(frame, 1.0 + (amount - 1.0) * pulse)
             elif interrupt_type == 'subtle_zoom':
-                # v6.0: Gentler zoom that doesn't jar viewers
-                return apply_zoom_to_frame(frame, 1.02)  # Only 2% zoom
+                amount = 1.02
+                return apply_zoom_to_frame(frame, 1.0 + (amount - 1.0) * pulse)
     
     return frame
 
@@ -691,7 +713,8 @@ def apply_zoom_drift(frame: np.ndarray, t: float, clip_duration: float,
         return frame
     
     drift_amount = VIRAL_CONFIG['zoom_drift_amount']
-    progress = t / max(clip_duration, 0.1)
+    progress = max(0.0, min(1.0, t / max(clip_duration, 0.1)))
+    progress = progress * progress * (3.0 - 2.0 * progress)
     
     if zoom_in:
         zoom_factor = 1.0 + (drift_amount * progress)
@@ -759,11 +782,15 @@ def calculate_viral_pacing(total_duration: float, num_clips: int,
     if num_clips <= 1:
         return [total_duration]
     
-    cfg = pacing_preset if pacing_preset is not None else VIRAL_CONFIG
-    first_half_pace = cfg['first_half_pace']
-    second_half_pace = cfg['second_half_pace']
-    min_dur = cfg['min_clip_duration']
-    max_dur = cfg['max_clip_duration']
+    # Pacing presets are also override-only.  Merge against the complete
+    # defaults so callers can safely provide only the values they need.
+    cfg = dict(VIRAL_CONFIG)
+    if pacing_preset is not None:
+        cfg.update(pacing_preset)
+    first_half_pace = float(cfg.get('first_half_pace', VIRAL_CONFIG['first_half_pace']))
+    second_half_pace = float(cfg.get('second_half_pace', VIRAL_CONFIG['second_half_pace']))
+    min_dur = max(float(cfg.get('min_clip_duration', VIRAL_CONFIG['min_clip_duration'])), 1e-6)
+    max_dur = max(float(cfg.get('max_clip_duration', VIRAL_CONFIG['max_clip_duration'])), min_dur)
     
     durations = []
     midpoint = num_clips // 2
@@ -891,6 +918,7 @@ def _render_hook_variant(
 
     hx = (width - h_w) // 2
     hy = height - strip_h + 18
+    bar_y = hy + bar_y_offset
 
     # Headline with black outline for readability
     for ox, oy in [(-3, -3), (3, -3), (-3, 3), (3, 3), (0, 4)]:
@@ -900,7 +928,6 @@ def _render_hook_variant(
     if len(headline) > 4:
         bar_w = min(h_w, 240)
         bar_x = (width - bar_w) // 2
-        bar_y = hy + bar_y_offset
         draw.rounded_rectangle(
             [bar_x, bar_y, bar_x + bar_w, bar_y + 4],
             radius=2, fill=(r, g, b, alpha),
@@ -929,8 +956,6 @@ def create_hook_text_overlay(story_output, archetype_name: str, size: tuple) -> 
 
     Returns the better-performing variant based on predicted CTR.
     """
-    from pipeline.effects import apply_cinematic_grade
-
     headline, subheadline = _build_hook_text(story_output, archetype_name)
     impact_font, bold_font = _load_hook_fonts()
 
@@ -1675,17 +1700,29 @@ def build_kinetic_subtitle_clips(
             chunk_weight_total = sum(per_word_weights)
 
             for active_idx, weight in enumerate(per_word_weights):
-                word_duration = max(0.1, chunk_duration * (weight / max(chunk_weight_total, 1)))
+                word_start = word_cursor
+                if active_idx == len(per_word_weights) - 1:
+                    # Close the interval exactly. Independent minimums on
+                    # every word used to push captions beyond the measured
+                    # voice track on short segments.
+                    word_end = chunk_start + chunk_duration
+                else:
+                    word_end = word_cursor + chunk_duration * (
+                        weight / max(chunk_weight_total, 1)
+                    )
+                word_duration = max(0.001, word_end - word_start)
                 txt_clip = create_kinetic_subtitle_clip(
                     chunk_text,
                     active_idx,
                     duration=word_duration,
                     size=(target_width, 320),
+                    active_color=active_color,
+                    font_name=font_name,
                 )
                 txt_clip = txt_clip.set_position(("center", subtitle_y_position))
-                txt_clip = txt_clip.set_start(word_cursor)
+                txt_clip = txt_clip.set_start(word_start)
                 subtitle_clips.append(txt_clip)
-                word_cursor += word_duration
+                word_cursor = word_end
 
             chunk_start += chunk_duration
 
@@ -1737,9 +1774,10 @@ def assemble_advanced_video(
     """
     from moviepy.editor import (
         VideoFileClip, AudioFileClip, CompositeVideoClip,
-        concatenate_videoclips, ImageClip
+        concatenate_videoclips
     )
     from core.config import PipelineConfig
+    from pipeline.encoding import choose_encoder, detect_encoder_names
     
     start_time = time.time()
     total_steps = 6
@@ -1765,8 +1803,26 @@ def assemble_advanced_video(
     print_progress("Processing clips with VIRAL pacing", 2)
     
     # Target dimensions
-    target_width, target_height = 1080, 1920
-    target_fps = PipelineConfig.get_video_preset().fps
+    video_preset = PipelineConfig.get_video_preset()
+    encoder = choose_encoder(
+        detect_encoder_names(),
+        video_preset.codec,
+        getattr(PipelineConfig, "use_hardware_encoder", False),
+        verify_hardware=True,
+    )
+    encoder_preset = "p5" if encoder == "h264_nvenc" else video_preset.preset
+    if encoder == video_preset.codec:
+        print(f"      Software encoder selected: {encoder}")
+    elif encoder != video_preset.codec:
+        print(f"      Hardware encoder selected: {encoder}")
+    target_width, target_height = PipelineConfig.target_resolution
+    target_fps = getattr(PipelineConfig, "target_fps", video_preset.fps)
+    grain_key = (target_width, target_height, 10)
+    if grain_key not in _GRAIN_CACHE:
+        _GRAIN_CACHE[grain_key] = create_film_grain(
+            (target_width, target_height), intensity=grain_key[2]
+        )
+    film_grain = _GRAIN_CACHE[grain_key]
     
     # Calculate viral pacing - faster cuts in first half.
     # Category-aware preset overrides the generic VIRAL_CONFIG pacing.
@@ -1774,19 +1830,28 @@ def assemble_advanced_video(
     category = getattr(story_output, "content_category", "mystery")
     pacing_preset = get_pacing_preset(category)
     timeline_beats = tuple(getattr(edit_timeline, "beats", ()) or ())
-    if timeline_beats and clips:
-        source_clips = clips
-        clips = [
-            ClipSegment(
-                path=beat.asset_path or source_clips[index % len(source_clips)].path,
-                start_time=0.0,
-                duration=max(0.05, float(beat.end) - float(beat.start)),
-                theme=source_clips[index % len(source_clips)].theme,
-                intensity=source_clips[index % len(source_clips)].intensity,
-            )
-            for index, beat in enumerate(timeline_beats)
+    reveal_beat = next(
+        (
+            beat
+            for beat in timeline_beats
+            if str(getattr(beat, "effect", "")).strip().lower() == "reveal"
+        ),
+        None,
+    )
+    if timeline_beats:
+        segment_durations = [
+            max(0.05, float(beat.end) - float(beat.start))
+            for beat in timeline_beats[: len(clips)]
         ]
-        segment_durations = [clip.duration for clip in clips]
+        if len(segment_durations) < len(clips):
+            segment_durations.extend(
+                calculate_viral_pacing(
+                    max(0.05, duration - sum(segment_durations)),
+                    len(clips) - len(segment_durations),
+                    pacing_preset,
+                )
+            )
+        print(f"      Beat-driven pacing: {[f'{d:.1f}s' for d in segment_durations]}")
     else:
         segment_durations = calculate_viral_pacing(duration, len(clips), pacing_preset)
     print(f"      Viral pacing ({category}): {[f'{d:.1f}s' for d in segment_durations]}")
@@ -1840,7 +1905,19 @@ def assemble_advanced_video(
             
             # Store transition point
             if i < len(clips) - 1:
-                transition = select_transition_for_mood(clip_segment.intensity, archetype_name)
+                if i < len(timeline_beats):
+                    effect = str(getattr(timeline_beats[i], "effect", "none"))
+                    transition = {
+                        "reveal": TransitionEffect(type="dip_black", duration=0.25),
+                        "hook_zoom": TransitionEffect(type="zoom", duration=0.2),
+                        "push_in": TransitionEffect(type="zoom", duration=0.25),
+                        "pattern_interrupt": TransitionEffect(type="crossfade", duration=0.2),
+                    }.get(
+                        effect,
+                        TransitionEffect(type="crossfade", duration=0.2),
+                    )
+                else:
+                    transition = select_transition_for_mood(clip_segment.intensity, archetype_name)
                 transition_points.append(transition)
                 
         except Exception as e:
@@ -1905,8 +1982,7 @@ def assemble_advanced_video(
             result = apply_cinematic_grade(frame)
             result = apply_final_polish(result)
 
-            grain = create_film_grain((frame.shape[1], frame.shape[0]), intensity=10)
-            result = np.clip(result.astype(np.int16) + grain, 0, 255).astype(np.uint8)
+            result = np.clip(result.astype(np.int16) + film_grain, 0, 255).astype(np.uint8)
             result = apply_vignette(result, strength=0.35)
 
             if VIRAL_CONFIG['hidden_shadow_enabled']:
@@ -1935,14 +2011,19 @@ def assemble_advanced_video(
         # ═══════════════════════════════════════════════════════════════════════
         frame = apply_hook_zoom(frame, t, clip_duration, is_first_clip=True, hook_config=hook_config)
         frame = apply_pattern_interrupt(frame, t, clip_duration, interrupt_times_cache=interrupt_times)
-        frame = apply_reveal_flash(frame, t, clip_duration)
+        frame = apply_reveal_flash(
+            frame,
+            t,
+            clip_duration,
+            enabled=(not timeline_beats or reveal_beat is not None),
+            reveal_time=(float(reveal_beat.start) if reveal_beat is not None else None),
+        )
         frame = apply_zoom_drift(frame, t, clip_duration, zoom_in=zoom_in_direction)
 
         result = apply_cinematic_grade(frame)
         result = apply_final_polish(result)
 
-        grain = create_film_grain((frame.shape[1], frame.shape[0]), intensity=10)
-        result = np.clip(result.astype(np.int16) + grain, 0, 255).astype(np.uint8)
+        result = np.clip(result.astype(np.int16) + film_grain, 0, 255).astype(np.uint8)
         result = apply_vignette(result, strength=0.3)
 
         if VIRAL_CONFIG['hidden_shadow_enabled']:
@@ -2006,58 +2087,49 @@ def assemble_advanced_video(
     
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     
-    # Write directly with the final ULTRA QUALITY settings — yuv420p, faststart,
-    # and near-lossless CRF baked into the first (and only) encode pass.
+    # Encode once with the configured quality profile. The temp file preserves
+    # atomic output semantics without the old second full-media remux pass.
     temp_output = str(Path(output_path).with_suffix('.temp.mp4'))
-    
-    final.write_videofile(
-        temp_output,
-        fps=target_fps,
-        codec='libx264',
-        preset='slow',
-        audio_codec='aac',
-        audio_bitrate='320k',
-        ffmpeg_params=[
-            '-profile:v', 'high',      # High profile for better quality
-            '-level', '5.1',           # Higher level for HD+
-            '-pix_fmt', 'yuv420p',     # Required for browser playback
-            '-crf', '10',              # Near-lossless quality
-            '-maxrate', '36M',
-            '-bufsize', '48M',
-            '-movflags', '+faststart', # Enable progressive download
-        ],
-        logger=TerminalEncodingLogger("MoviePy render").impl,
-    )
-    print("      Encode complete")
 
-    # Stream-copy remux only (no re-encode) to guarantee faststart moov placement.
-    # This takes seconds instead of a full second encode.
-    print("      Remux pass: FFmpeg stream-copy (faststart)...")
-    ffmpeg_cmd = [
-        'ffmpeg', '-y',
-        '-i', temp_output,
-        '-c', 'copy',
-        '-movflags', '+faststart',
-        output_path
-    ]
-    
-    try:
-        result_code = run_ffmpeg_with_progress(
-            ffmpeg_cmd,
-            duration=duration,
-            label="FFmpeg remux",
-            timeout=600,
+    def _write_video(selected_encoder: str, selected_preset: str) -> None:
+        final.write_videofile(
+            temp_output,
+            fps=target_fps,
+            codec=selected_encoder,
+            preset=selected_preset,
+            audio_codec=video_preset.audio_codec,
+            audio_bitrate=video_preset.audio_bitrate,
+            ffmpeg_params=video_preset.get_ffmpeg_params(selected_encoder),
+            logger=TerminalEncodingLogger("MoviePy render").impl,
         )
-        if result_code == 0:
-            os.remove(temp_output)
-            print("      Remux complete")
-        else:
-            print("      Warning: Remux failed, keeping MoviePy output")
-            os.replace(temp_output, output_path)
-    except Exception as e:
-        print(f"      Warning: FFmpeg remux failed: {e}")
-        if os.path.exists(temp_output):
-            os.replace(temp_output, output_path)
+
+    try:
+        _write_video(encoder, encoder_preset)
+    except Exception as encode_error:
+        error_text = str(encode_error).lower()
+        nvenc_failed = encoder == "h264_nvenc" and any(
+            marker in error_text
+            for marker in ("nvcuda.dll", "nvenc", "cuda", "cannot load")
+        )
+        if not nvenc_failed:
+            raise
+
+        # FFmpeg can pass the encoder-list check while the NVIDIA runtime is
+        # unavailable. Remove the partial file and finish on CPU instead.
+        try:
+            if os.path.exists(temp_output):
+                os.remove(temp_output)
+        except OSError:
+            pass
+        encoder = "libx264"
+        encoder_preset = video_preset.preset
+        print(
+            "      NVENC unavailable (nvcuda.dll could not load); "
+            "retrying encode with CPU libx264"
+        )
+        _write_video(encoder, encoder_preset)
+    print("      Encode complete")
+    os.replace(temp_output, output_path)
     
     # Cleanup
     for clip in processed_clips:

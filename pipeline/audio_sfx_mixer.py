@@ -8,13 +8,12 @@ Features:
 - Audio ducking during key moments
 - Heartbeat layer for suspense
 """
-import os
 import shutil
 import subprocess
 import tempfile
 import wave
 from pathlib import Path
-from typing import Optional, List, Tuple
+from typing import Optional
 import random
 
 import numpy as np

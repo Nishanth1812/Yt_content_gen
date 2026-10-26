@@ -14,7 +14,10 @@ import os
 import random
 import time
 import threading
-from typing import Optional, Callable, Any
+from typing import Optional
+
+from core.gemini_client import generate_gemini_text
+from core.model_config import GEMINI_MODEL, GROQ_MODEL
 
 
 class KeyRing:
@@ -99,8 +102,13 @@ class AIMetaGenerator:
             from core.api_keys import groq_keys
             self.key_rings["groq"] = groq_keys()
         if "gemini" in self.providers:
-            from core.api_keys import gemini_keys
-            self.key_rings["gemini"] = gemini_keys()
+            from core.api_keys import gemini_keys, openrouter_keys
+            # The shared adapter tries OpenRouter first and direct Google
+            # Gemini second. This ring only drives the router's retry loop.
+            openrouter_ring = openrouter_keys()
+            self.key_rings["gemini"] = (
+                openrouter_ring if openrouter_ring.has_keys else gemini_keys()
+            )
     
     def generate_with_rotation(
         self,
@@ -182,7 +190,7 @@ class AIMetaGenerator:
             from groq import Groq
             client = Groq(api_key=key)
             response = client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+                model=GROQ_MODEL,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -194,19 +202,16 @@ class AIMetaGenerator:
         return None
     
     def _call_gemini(self, key: str, prompt: str, temperature: float, max_tokens: int) -> Optional[str]:
-        """Call Gemini LLM with given key."""
+        """Call the OpenRouter-first Gemini route with direct Gemini failover."""
         try:
-            import google.generativeai as genai
-            genai.configure(api_key=key)
-            model = genai.GenerativeModel("gemini-2.0-flash")
-            response = model.generate_content(
+            return generate_gemini_text(
+                None,
                 prompt,
-                generation_config={"temperature": temperature, "max_output_tokens": max_tokens},
+                model=GEMINI_MODEL,
+                max_output_tokens=max_tokens,
             )
-            if response.text:
-                return response.text.strip()
         except Exception as e:
-            print(f"      Gemini call error: {e}")
+            print(f"      OpenRouter → Gemini call error: {e}")
         return None
     
     def _try_fallback(

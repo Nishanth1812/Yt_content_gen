@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from core.config import PipelineConfig
-from pipeline.artifacts import ContentLayout, RunManifest, atomic_write_json, atomic_write_text, slugify
+from pipeline.artifacts import ContentLayout, RunManifest, atomic_write_json, atomic_write_text
 from pipeline.audio.openrouter_tts import OpenRouterTTSConfig
 from pipeline.audio.scribe import captions_from_transcript, transcribe_audio, write_srt
 from pipeline.audio.timeline import AudioTimeline
@@ -199,8 +199,8 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
 
         active_stage = "scripts"
         story, archetype = build_brief_story(brief)
-        if not 0.0 < story.duration_seconds <= 60.0:
-            raise ValueError("The supplied script must fit a 60-second short")
+        if not 0.0 < story.duration_seconds <= 30.0:
+            raise ValueError("The supplied script must fit a 30-second short")
         if not manifest.is_complete("scripts"):
             begin("scripts")
             atomic_write_json(paths["scripts"] / "selected_script.json", serialize_story(story))
@@ -271,6 +271,9 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
                     "fallback_used": False,
                 },
             )
+
+        if audio_duration > 30.0:
+            raise ValueError(f"Measured narration is {audio_duration:.1f}s; maximum is 30s")
 
         asset_stage = manifest.data["stages"]["assets"]
         active_stage = "assets"
@@ -401,7 +404,6 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
             package["thumbnail"] = str(thumbnail_path)
             finish("package", package)
 
-        qa_stage = manifest.data["stages"]["qa"]
         active_stage = "qa"
         if manifest.is_resumable("qa"):
             qa_report = json.loads((final_dir / "qa_report.json").read_text(encoding="utf-8"))
@@ -413,7 +415,7 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
                 getattr(PipelineConfig, "target_fps", PipelineConfig.get_video_preset().fps)
             )
             fps_ok = abs(probed["fps"] - expected_fps) <= 1.0
-            duration_ok = 0.0 < probed["duration_seconds"] <= 60.0
+            duration_ok = 0.0 < probed["duration_seconds"] <= 30.0
             audio_ok = probed["audio_present"]
             caption_bounds_ok = all(
                 start >= 0.0 and end > start and end <= audio_duration + 0.25

@@ -1,10 +1,16 @@
-"""OpenRouter speech provider for expressive Fish Audio narration."""
+"""OpenRouter speech provider for expressive Fish Audio narration.
+
+The live endpoint accepts only ``mp3`` or ``pcm`` as ``response_format``;
+``wav`` is rejected with HTTP 400 and headerless PCM must never be written
+under an ``.mp3`` extension (nothing downstream can decode that).
+"""
 
 from __future__ import annotations
 
 import base64
 import mimetypes
 import os
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -14,38 +20,74 @@ import requests
 
 DEFAULT_MODEL = "fish-audio/s2.1-pro-free:free"
 DEFAULT_ENDPOINT = "https://openrouter.ai/api/v1/audio/speech"
+#: The only formats the live API documents; anything else is a 400.
+SUPPORTED_RESPONSE_FORMATS = frozenset({"mp3", "pcm"})
+DEFAULT_RESPONSE_FORMAT = "mp3"
 MAX_REFERENCE_BYTES = 15 * 1024 * 1024
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
+#: Headerless PCM is 24 kHz, 16-bit, mono (OpenAI-compatible speech output).
+PCM_SAMPLE_RATE = 24000
+PCM_SAMPLE_WIDTH = 2
+PCM_CHANNELS = 1
+CANONICAL_WAV_SAMPLE_RATE = 48000
+CANONICAL_WAV_CHANNELS = 2
+
+
+def _normalise_response_format(value: Any) -> str:
+    """Coerce any requested format to one the API actually accepts."""
+    text = str(value or "").strip().lower()
+    return text if text in SUPPORTED_RESPONSE_FORMATS else DEFAULT_RESPONSE_FORMAT
 
 
 @dataclass(frozen=True)
 class OpenRouterTTSConfig:
     model: str = DEFAULT_MODEL
     voice: str = ""
-    response_format: str = "mp3"
+    response_format: str = DEFAULT_RESPONSE_FORMAT
     endpoint: str = DEFAULT_ENDPOINT
     timeout_seconds: float = 60.0
     reference_audio: str = ""
     reference_text: str = ""
+    #: The rejected ``OPENROUTER_TTS_RESPONSE_FORMAT`` value, if any. Kept so
+    #: a bad env var is visible in the run instead of silently disappearing.
+    response_format_fallback: str = ""
+
+    def __post_init__(self) -> None:
+        requested = str(self.response_format or "").strip().lower()
+        if requested not in SUPPORTED_RESPONSE_FORMATS:
+            object.__setattr__(self, "response_format", DEFAULT_RESPONSE_FORMAT)
+            if not self.response_format_fallback:
+                object.__setattr__(
+                    self, "response_format_fallback", requested or "invalid"
+                )
 
     @classmethod
     def from_env(cls) -> "OpenRouterTTSConfig":
-        response_format = os.getenv("OPENROUTER_TTS_RESPONSE_FORMAT", "mp3").strip().lower()
-        if response_format not in {"mp3", "pcm", "wav"}:
-            response_format = "mp3"
+        # Pass the raw value through: ``__post_init__`` owns the fallback so a
+        # rejected format is always recorded (and therefore printed) here.
+        raw_format = str(
+            os.getenv("OPENROUTER_TTS_RESPONSE_FORMAT", DEFAULT_RESPONSE_FORMAT) or ""
+        ).strip()
         try:
             timeout = max(1.0, min(180.0, float(os.getenv("OPENROUTER_TTS_TIMEOUT", "60"))))
         except ValueError:
             timeout = 60.0
-        return cls(
+        config = cls(
             model=os.getenv("OPENROUTER_TTS_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL,
             voice=os.getenv("OPENROUTER_TTS_VOICE", "").strip(),
-            response_format=response_format,
+            response_format=raw_format,
             endpoint=os.getenv("OPENROUTER_TTS_ENDPOINT", DEFAULT_ENDPOINT).strip() or DEFAULT_ENDPOINT,
             timeout_seconds=timeout,
             reference_audio=os.getenv("OPENROUTER_TTS_REFERENCE_AUDIO", "").strip(),
             reference_text=os.getenv("OPENROUTER_TTS_REFERENCE_TEXT", "").strip(),
         )
+        if config.response_format_fallback:
+            print(
+                "      OPENROUTER_TTS_RESPONSE_FORMAT="
+                f"{config.response_format_fallback!r} is not supported "
+                f"(use one of {sorted(SUPPORTED_RESPONSE_FORMATS)}); using 'mp3'"
+            )
+        return config
 
 
 @dataclass(frozen=True)
@@ -86,7 +128,8 @@ def build_speech_payload(text: str, config: OpenRouterTTSConfig) -> dict[str, An
     payload: dict[str, Any] = {
         "model": config.model,
         "input": spoken_text,
-        "response_format": config.response_format,
+        # Never forward an unsupported format, even for a hand-built config.
+        "response_format": _normalise_response_format(config.response_format),
     }
     if config.voice:
         payload["voice"] = config.voice
@@ -105,6 +148,70 @@ def measure_audio_duration(path: Path) -> float:
     return len(audio) / 1000.0
 
 
+def _ffmpeg_binary() -> str | None:
+    """Resolve ffmpeg without duplicating the known-install search path."""
+    try:
+        from pipeline.audio.mixdown import _ffmpeg_binary as resolve
+
+        return resolve()
+    except Exception:  # noqa: BLE001 - the caller raises a clear error
+        return None
+
+
+def pcm_to_wav(
+    raw_path: str | Path,
+    wav_path: str | Path,
+    sample_rate: int = PCM_SAMPLE_RATE,
+    channels: int = PCM_CHANNELS,
+) -> str:
+    """Wrap headerless PCM in a canonical 48 kHz WAV using ffmpeg.
+
+    Raises ``RuntimeError`` naming the source file when ffmpeg is missing or
+    refuses the payload; raw PCM is never left masquerading as an mp3.
+    """
+    source = Path(raw_path)
+    destination = Path(wav_path)
+    ffmpeg = _ffmpeg_binary()
+    if ffmpeg is None:
+        raise RuntimeError(
+            f"Cannot convert raw PCM narration {source} to WAV: ffmpeg not found"
+        )
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "s16le",
+        "-ar",
+        str(int(sample_rate)),
+        "-ac",
+        str(int(channels)),
+        "-i",
+        str(source),
+        "-ar",
+        str(CANONICAL_WAV_SAMPLE_RATE),
+        "-ac",
+        str(CANONICAL_WAV_CHANNELS),
+        "-c:a",
+        "pcm_s16le",
+        str(destination),
+    ]
+    try:
+        subprocess.run(command, check=True, capture_output=True, timeout=300)
+    except Exception as error:  # noqa: BLE001 - re-raised with the file name
+        raise RuntimeError(
+            f"Cannot convert raw PCM narration {source} to WAV: {error}"
+        ) from error
+    if not destination.is_file() or destination.stat().st_size <= 0:
+        raise RuntimeError(
+            f"Cannot convert raw PCM narration {source} to WAV: empty output"
+        )
+    return str(destination)
+
+
 class OpenRouterTTSProvider:
     """Small injectable provider wrapper around OpenRouter's raw audio API."""
 
@@ -120,12 +227,25 @@ class OpenRouterTTSProvider:
         self._requester = requester
         self._duration_reader = duration_reader
 
+    def _request_targets(self, output: Path) -> tuple[Path, Path | None, Path | None]:
+        """Return ``(payload_path, pcm_path, wav_path)`` for this format.
+
+        The returned ``payload_path`` always carries an extension that matches
+        its real content: ``.mp3`` for encoded audio, ``.pcm`` for raw PCM.
+        """
+        response_format = _normalise_response_format(self.config.response_format)
+        if response_format == "pcm":
+            raw = output.with_suffix(".pcm")
+            return raw, raw, output.with_suffix(".wav")
+        return output.with_suffix(".mp3"), None, None
+
     def synthesize(self, text: str, output_path: str | Path) -> TTSResult:
         if not self._api_key:
             raise RuntimeError("OpenRouter TTS is not configured")
 
         output = Path(output_path)
         output.parent.mkdir(parents=True, exist_ok=True)
+        payload_path, pcm_path, wav_path = self._request_targets(output)
         response = self._requester(
             self.config.endpoint,
             headers={
@@ -137,7 +257,9 @@ class OpenRouterTTSProvider:
         )
         status_code = int(getattr(response, "status_code", 0) or 0)
         if status_code < 200 or status_code >= 300:
-            raise RuntimeError(f"OpenRouter TTS request failed with HTTP {status_code}")
+            detail = (getattr(response, "text", "") or "")[:400].strip()
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(f"OpenRouter TTS request failed with HTTP {status_code}{suffix}")
 
         content = bytes(getattr(response, "content", b"") or b"")
         if not content:
@@ -145,21 +267,57 @@ class OpenRouterTTSProvider:
         if len(content) > MAX_RESPONSE_BYTES:
             raise RuntimeError("OpenRouter TTS response exceeded the 20 MiB limit")
 
-        temporary = output.with_name(f".{output.name}.partial")
-        try:
-            temporary.write_bytes(content)
-            duration = float(self._duration_reader(temporary))
-            if duration <= 0.0:
-                raise RuntimeError("OpenRouter TTS returned audio with no duration")
-            temporary.replace(output)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
-
         headers = getattr(response, "headers", {}) or {}
         generation_id = str(headers.get("X-Generation-Id", ""))
+        final_path = payload_path
+
+        if pcm_path is not None:
+            # Headerless PCM: keep the raw bytes in a .pcm file, then wrap
+            # them in a WAV so every downstream decoder sees real audio.
+            raw_partial = pcm_path.with_name(f".{pcm_path.name}.partial")
+            wav_partial = (
+                wav_path.with_name(f".{wav_path.name}.partial.wav")
+                if wav_path is not None
+                else payload_path
+            )
+            succeeded = False
+            try:
+                raw_partial.write_bytes(content)
+                raw_partial.replace(pcm_path)
+                pcm_to_wav(pcm_path, wav_partial)
+                duration = float(self._duration_reader(wav_partial))
+                if duration <= 0.0:
+                    raise RuntimeError("OpenRouter TTS returned audio with no duration")
+                wav_partial.replace(wav_path if wav_path is not None else payload_path)
+                final_path = wav_path if wav_path is not None else payload_path
+                succeeded = True
+            finally:
+                for leftover in (raw_partial, wav_partial):
+                    try:
+                        if leftover.exists() and leftover != final_path:
+                            leftover.unlink()
+                    except OSError:
+                        pass
+                if succeeded:
+                    try:
+                        if pcm_path.exists():
+                            pcm_path.unlink()
+                    except OSError:
+                        pass
+        else:
+            temporary = payload_path.with_name(f".{payload_path.name}.partial")
+            try:
+                temporary.write_bytes(content)
+                duration = float(self._duration_reader(temporary))
+                if duration <= 0.0:
+                    raise RuntimeError("OpenRouter TTS returned audio with no duration")
+                temporary.replace(payload_path)
+            finally:
+                if temporary.exists():
+                    temporary.unlink()
+
         return TTSResult(
-            path=output,
+            path=final_path,
             duration_seconds=duration,
             provider="openrouter",
             model=self.config.model,

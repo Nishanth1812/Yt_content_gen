@@ -45,11 +45,37 @@ class TestHooksConfig(unittest.TestCase):
         cfg = get_hook_config("Shocking Reveal")
         self.assertIn("hook_duration", cfg)
         self.assertEqual(cfg["hook_duration"], 0.3)
+        self.assertIn("hook_rgb_glitch_enabled", cfg)
+        self.assertFalse(cfg["hook_rgb_glitch_enabled"])
 
     def test_get_hook_config_unknown_archetype(self):
         cfg = get_hook_config("Nonexistent Archetype")
         self.assertIn("hook_duration", cfg)
         self.assertEqual(cfg["hook_duration"], 0.5)
+
+    def test_hook_config_returns_an_independent_complete_copy(self):
+        first = get_hook_config("Shocking Reveal")
+        first["hook_duration"] = 999
+
+        second = get_hook_config("Shocking Reveal")
+        self.assertEqual(second["hook_duration"], 0.3)
+        self.assertIn("hook_invert_enabled", second)
+
+    def test_hook_renderer_accepts_partial_archetype_override(self):
+        import numpy as np
+        from pipeline.advanced_visual_assembler import apply_hook_zoom
+
+        frame = np.zeros((32, 32, 3), dtype=np.uint8)
+        rendered = apply_hook_zoom(
+            frame,
+            0.1,
+            1.0,
+            is_first_clip=True,
+            hook_config={"hook_duration": 0.3},
+        )
+
+        self.assertEqual(rendered.shape, frame.shape)
+        self.assertEqual(rendered.dtype, frame.dtype)
 
 
 class TestPacingConfig(unittest.TestCase):
@@ -60,6 +86,18 @@ class TestPacingConfig(unittest.TestCase):
     def test_get_pacing_preset_unknown_category(self):
         cfg = get_pacing_preset("does-not-exist")
         self.assertIn("pattern_interrupt_base_times", cfg)
+
+    def test_pacing_renderer_accepts_partial_override(self):
+        from pipeline.advanced_visual_assembler import calculate_viral_pacing
+
+        durations = calculate_viral_pacing(
+            4.0,
+            4,
+            {"first_half_pace": 0.4},
+        )
+
+        self.assertEqual(len(durations), 4)
+        self.assertAlmostEqual(sum(durations), 4.0, places=6)
 
 
 class TestViralScoring(unittest.TestCase):

@@ -30,7 +30,12 @@ def _wav_duration(path: Path) -> float:
 
 def _audio_duration(path: Path) -> float:
     if path.suffix.lower() == ".wav":
-        return _wav_duration(path)
+        try:
+            return _wav_duration(path)
+        except (wave.Error, EOFError, OSError):
+            # FFmpeg/Pydub may write WAVE_FORMAT_EXTENSIBLE files that the
+            # stdlib wave reader rejects even though the media is valid.
+            pass
 
     try:
         from pydub import AudioSegment
@@ -119,6 +124,7 @@ def validate_timeline_bounds(
             )
         previous_end = end
 
+    previous_caption_end = 0.0
     for index, caption in enumerate(captions):
         try:
             text, start, end = _caption_values(caption)
@@ -129,5 +135,11 @@ def validate_timeline_bounds(
         if start < 0.0 or end > duration or end <= start:
             label = text[:40] or str(index)
             return AudioQAResult(False, f"Caption bounds exceed audio duration: {label}")
+        if start < previous_caption_end - 1e-6:
+            return AudioQAResult(
+                False,
+                f"Caption {index} overlaps the previous caption",
+            )
+        previous_caption_end = end
 
     return AudioQAResult(True, "Audio timeline and captions are within bounds")

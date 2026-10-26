@@ -69,6 +69,8 @@ class TestScheduler(unittest.TestCase):
 
     def test_process_pending_uploads_uploads_approved(self):
         from datetime import datetime, timedelta
+        from unittest.mock import patch
+
         sid = self.qm.add_short({
             "id": "due_1",
             "titles": ["Test"],
@@ -76,8 +78,10 @@ class TestScheduler(unittest.TestCase):
         })
         past = (datetime.now() - timedelta(hours=1)).isoformat()
         self.qm.update_short_status(sid, "approved", scheduled_upload_time=past)
-        self.scheduler.process_pending_uploads()
-        # Mock uploader writes a log and returns True -> status 'uploaded'
+        with patch("backend.youtube_uploader.upload_to_youtube", return_value=True) as mock_upload:
+            self.scheduler.process_pending_uploads()
+            mock_upload.assert_called_once()
+        # Mock uploader returns True -> status 'uploaded'
         self.assertEqual(self.qm.get_short(sid)["status"], "uploaded")
 
     def tearDown(self):

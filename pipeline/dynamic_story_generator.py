@@ -402,22 +402,354 @@ CATEGORY_BANKS = {
             "I still do not know what I saw that night.",
         ],
     },
+    "surreal": {
+        "declare": [
+            "The wrong door opened at 12:01.",
+            "Every shadow in the city pointed upward.",
+            "The little moon in my pocket started ticking.",
+            "At midnight, the hallway forgot my name.",
+        ],
+        "assess": [
+            "I thought it was a glitch until the lights blinked back.",
+            "At first, everyone treated it like a normal Tuesday.",
+            "The impossible rule seemed harmless for one minute.",
+            "Nobody noticed because the strange part looked beautiful.",
+        ],
+        "isolate": [
+            "Then the floor opened a door into yesterday.",
+            "Then the smallest shadow started moving first.",
+            "Then the ticking began answering my questions.",
+            "Then the hallway grew one extra door behind me.",
+        ],
+        "process": [
+            "Every attempt to fix it made the world more specific.",
+            "After that, the rule stopped applying to everyone else.",
+            "The safer choice kept making the impossible worse.",
+            "That is when the beautiful part started feeling dangerous.",
+        ],
+        "build": [
+            "The whole room changed when I broke the rule.",
+            "That is when the tiny moon finally went dark.",
+            "The answer was hiding in the first impossible detail.",
+            "By then, the world was waiting for me to choose.",
+        ],
+        "reveal": [
+            "The door was the way back in. Would you step through?",
+            "The shadow was leading me home. Did you notice when?",
+            "I was the missing first frame. Would you rewind?",
+            "Watch the corner again. Would you open it twice?",
+        ],
+    },
 }
 
 
-def _build_beats(category: str) -> List[NarrativeBeat]:
-    """Build a 6-beat narrative progression from the category bank."""
+STAGE_ORDER = ["declare", "assess", "isolate", "process", "build", "reveal"]
+BEAT_DURATIONS = [2.0, 2.2, 2.4, 2.6, 3.0, 3.2]
+
+
+# The animated-fruit lane is a coherent mini-sitcom, not a random-line bank.
+# Each entry below is one complete six-beat story (declare -> reveal) starring a
+# single fruit in a single setting. Beats never reference a different fruit, so
+# mixing stages from different entries is impossible by construction.
+FRUIT_STORY_TEMPLATES: dict[str, list[list[str]]] = {
+    "Banana HR": [
+        [
+            "Your new manager is a banana.",
+            "The banana scheduled a meeting about peel breaks.",
+            "Nobody laughed, so the banana tightened its tie.",
+            "By lunch, the banana banned desk snacking.",
+            "Then the banana promoted the stapler to vice president.",
+            "Would you quit or work for a banana boss?",
+        ],
+        [
+            "The banana runs this office now.",
+            "Every banana memo ends with one single rule.",
+            "No one questioned the banana's new coffee tax.",
+            "Then the banana fired the printer for smirking.",
+            "By five, the banana owned the entire floor.",
+            "Which fruit should replace this banana?",
+        ],
+        [
+            "The banana hired itself as your boss.",
+            "The banana's first rule was no questions before coffee.",
+            "Then the banana demanded a bigger office chair.",
+            "Nobody told the banana chairs are not for fruit.",
+            "By five, the banana controlled every meeting.",
+            "Would you take orders from a banana?",
+        ],
+        [
+            "The banana runs your morning meeting.",
+            "The banana's first rule bans all desk snacks.",
+            "Nobody mentioned the banana's missing peel.",
+            "Then the banana promoted a stapler again.",
+            "By five the banana owned the snack drawer.",
+            "Would you survive one week with this banana?",
+        ],
+    ],
+    "Orange DMV": [
+        [
+            "An orange is stuck at the DMV.",
+            "The orange waited since doors opened at 8.",
+            "The clerk asked the orange to peel for its photo.",
+            "The orange blinked, and the camera caught its stem.",
+            "Then the orange failed the eye test for having none.",
+            "Would you approve this orange licence?",
+        ],
+        [
+            "The orange grabbed a DMV number.",
+            "Number 42 finally called the orange after twenty minutes.",
+            "The clerk demanded the orange remove its peel.",
+            "The orange refused and kept its tiny stem.",
+            "Then the photo showed an orange with no face.",
+            "Should the DMV approve this orange?",
+        ],
+        [
+            "The orange queued all morning.",
+            "The orange brought every form except the right one.",
+            "The clerk squinted at the orange's blank face.",
+            "Then the orange signed the form with a stem.",
+            "The photo machine gave up on the orange.",
+            "Would you hire this orange as your driver?",
+        ],
+        [
+            "An orange joined the DMV queue.",
+            "The orange brought a peel and no forms.",
+            "The clerk asked the orange to smile.",
+            "The orange blinked with its whole stem.",
+            "Then the orange failed the eye test again.",
+            "Would you approve this orange licence?",
+        ],
+    ],
+    "Apple Gym": [
+        [
+            "There is an apple on the treadmill.",
+            "The apple signed up for the hardest class.",
+            "The trainer said no apple on the machines.",
+            "The apple ran at 10 miles per hour anyway.",
+            "The apple's juice trail reached the smoothie bar.",
+            "What is your apple doing at the gym?",
+        ],
+        [
+            "An apple just joined your gym.",
+            "The apple skipped stretching and went straight to the weights.",
+            "The apple bench-pressed a whole fruit bowl.",
+            "Every apple rep squeezed out a little more juice.",
+            "Then the apple flexed and bruised itself.",
+            "Would you spot this apple?",
+        ],
+        [
+            "The apple broke the gym rules.",
+            "Rule one forbids apples on treadmills.",
+            "The apple jogged straight past the sign.",
+            "The treadmill wobbled under the apple's crunch.",
+            "Then the apple claimed the squat rack forever.",
+            "Could you outrun this apple?",
+        ],
+        [
+            "The apple signed up for cardio today.",
+            "The apple ignored every warning sign.",
+            "The trainer told the apple to slow down.",
+            "The apple ran faster out of pure spite.",
+            "Then the apple bruised both its knees.",
+            "Would you spot this stubborn apple?",
+        ],
+    ],
+    "Grapes Union": [
+        [
+            "The grapes formed a union this morning.",
+            "The grapes' demands were simple: dental and shade.",
+            "Then the grapes rolled into the juicer anyway.",
+            "The juicer paused to negotiate with the grapes.",
+            "Every grape held a tiny picket sign.",
+            "Would your fruit join this grape union?",
+        ],
+        [
+            "The grapes are officially on strike.",
+            "No grape will be pressed until demands are met.",
+            "The manager offered the grapes a bigger bowl.",
+            "The grapes rejected it and rolled to the door.",
+            "Then the blender backed down from the grapes.",
+            "Would you cross a grape picket line?",
+        ],
+        [
+            "A bunch of grapes declared a strike.",
+            "The grapes' list started with shorter stems.",
+            "Then the vineyard ignored the grapes' tiny signs.",
+            "The grapes rolled slowly toward the exit.",
+            "By noon the whole aisle had joined the grapes.",
+            "Would you lead the next grape strike?",
+        ],
+        [
+            "The grapes held a vote this morning.",
+            "Every grape wanted a longer lunch.",
+            "The manager ignored the grapes completely.",
+            "Then the grapes stopped the whole conveyor.",
+            "By noon the grapes ran the packing line.",
+            "Would you join the grapes on strike?",
+        ],
+    ],
+    "Lemon Weather": [
+        [
+            "The lemon forecasts impossible weather today.",
+            "Expect a light drizzle of pure lemon juice.",
+            "Then the lemon forecast called for indoor thunderstorms.",
+            "The lemon wore a tiny raincoat on air.",
+            "By noon the lemon predicted a rainbow of zest.",
+            "Would you trust a lemon forecast?",
+        ],
+        [
+            "Your weather lemon is back on air.",
+            "Today the lemon brings sour winds and sticky clouds.",
+            "The lemon promised sunshine in every peel.",
+            "Then the lemon sneezed and changed the forecast.",
+            "The whole studio smelled like lemon rain.",
+            "What weather would your lemon predict?",
+        ],
+        [
+            "The lemon just broke the weather report.",
+            "The lemon announced snow made entirely of zest.",
+            "The lemon's tiny raincoat was purely decorative.",
+            "Then the lemon forecast a week of fog.",
+            "Nobody questioned the cheerful little lemon.",
+            "Would you trust this lemon forecast?",
+        ],
+        [
+            "The lemon is live on air.",
+            "The lemon promised hail made of zest.",
+            "Then the lemon changed the forecast twice.",
+            "The lemon's umbrella was purely decorative.",
+            "By noon the lemon predicted sour sunshine.",
+            "What weather would this lemon promise?",
+        ],
+    ],
+    "Pineapple Bouncer": [
+        [
+            "A pineapple guards the club door.",
+            "The pineapple's only rule is no shoes, no entry.",
+            "Then the pineapple let in a barefoot guest.",
+            "The pineapple broke its own rule twice.",
+            "By midnight the pineapple was dancing inside.",
+            "Would you get past this pineapple?",
+        ],
+        [
+            "The pineapple is working the door.",
+            "No one enters the pineapple's club without a suit.",
+            "Then the pineapple let in anyone with a nice hat.",
+            "The pineapple checked no IDs and broke every rule.",
+            "The pineapple waved itself straight inside.",
+            "Should this pineapple be fired?",
+        ],
+        [
+            "The pineapple owns this club door.",
+            "The pineapple's rulebook is exactly one page long.",
+            "Then the pineapple ignored its own list.",
+            "The pineapple let in everyone and charged nobody.",
+            "By two, the pineapple was the party.",
+            "Would you dance with this pineapple?",
+        ],
+        [
+            "The pineapple checks every guest tonight.",
+            "The pineapple's rule list is one page.",
+            "Then the pineapple waved in a barefoot guest.",
+            "The pineapple broke its own rule immediately.",
+            "By two the pineapple danced on the door.",
+            "Would you trust this pineapple with the club?",
+        ],
+    ],
+}
+
+
+# Per-archetype beat banks for the animated-fruit lane.  Each of the six fruit
+# archetypes gets its own six-stage bank and every line in a bank names ONLY
+# that archetype's fruit, so `_build_beats` can never pull a foreign fruit into
+# a story (the old shared CATEGORY_BANKS["fruit_animated"] mixed all six).  A
+# bank is the transpose of the coherent stories above: line ``i`` of every
+# stage is exactly the complete six-beat story at index ``i``.
+FRUIT_ARCHETYPE_BANKS: dict[str, dict[str, list[str]]] = {
+    name: {
+        stage: [variant[index] for variant in variants]
+        for index, stage in enumerate(STAGE_ORDER)
+    }
+    for name, variants in FRUIT_STORY_TEMPLATES.items()
+}
+
+
+def fruit_bank_for(archetype_name: str | None) -> dict[str, list[str]] | None:
+    """Return the per-stage beat bank for a fruit archetype name, or None."""
+    if not archetype_name:
+        return None
+    return FRUIT_ARCHETYPE_BANKS.get(archetype_name)
+
+
+def _select_fruit_beats(
+    archetype_name: str | None, seed: int | None = None
+) -> List[Tuple[str, str]] | None:
+    """Pick one coherent six-beat story from the archetype's own bank.
+
+    Falls back to ``None`` for archetypes outside the animated-fruit lane so
+    the caller can use the shared category bank instead.
+    """
+    bank = fruit_bank_for(archetype_name)
+    if not bank:
+        return None
+    variant_count = min(len(bank[stage]) for stage in STAGE_ORDER)
+    chooser = random.Random(seed) if seed is not None else random
+    index = chooser.randrange(variant_count)
+    return [(bank[stage][index], stage) for stage in STAGE_ORDER]
+
+
+
+def select_fruit_template(
+    archetype_name: str, seed: int | None = None
+) -> List[str] | None:
+    """Pick one complete six-beat fruit story for an archetype.
+
+    ``seed`` makes the choice deterministic (useful for tests); without a seed
+    the shared ``random`` module is used so repeat runs vary between the
+    internally-coherent variants.
+    """
+    beats = _select_fruit_beats(archetype_name, seed=seed)
+    if beats is None:
+        return None
+    return [text for text, _stage in beats]
+
+
+def _build_beats(
+    category: str,
+    archetype: StoryArchetype | None = None,
+    seed: int | None = None,
+    archetype_name: str | None = None,
+) -> List[NarrativeBeat]:
+    """Build a 6-beat narrative progression for a category.
+
+    Fruit stories select the bank by ARCHETYPE NAME (not the shared category)
+    so every beat comes from a single-fruit bank and the script always names
+    its own fruit.  ``archetype_name`` is optional and defaults to the passed
+    ``archetype``, so existing callers keep working unchanged.
+    """
+    name = archetype_name or (archetype.name if archetype is not None else None)
+    if category == "fruit_animated":
+        fruit_beats = _select_fruit_beats(name, seed=seed)
+        if fruit_beats:
+            return [
+                NarrativeBeat(
+                    text=text,
+                    duration=BEAT_DURATIONS[i],
+                    intensity=min(5, 2 + i),
+                    stage=stage,
+                )
+                for i, (text, stage) in enumerate(fruit_beats)
+            ]
+
     bank = CATEGORY_BANKS.get(category, CATEGORY_BANKS["mystery"])
-    durations = [2.0, 2.2, 2.4, 2.6, 3.0, 3.2]
-    stage_order = ["declare", "assess", "isolate", "process", "build", "reveal"]
 
     lines = []
-    for i, stage in enumerate(stage_order):
+    for stage in STAGE_ORDER:
         text = random.choice(bank[stage])
         lines.append((text, stage))
 
     return [
-        NarrativeBeat(text=text, duration=durations[i], intensity=min(5, 2 + i), stage=stage)
+        NarrativeBeat(text=text, duration=BEAT_DURATIONS[i], intensity=min(5, 2 + i), stage=stage)
         for i, (text, stage) in enumerate(lines)
     ]
 
@@ -446,13 +778,24 @@ def _build_blueprint(beats: List[NarrativeBeat], category: str, archetype: Story
             stage_map[beat.stage] = beat.text
 
     # Extract engagement mechanics from the beats and category
-    hook_text = beats[0].text if beats else ""
     reveal_text = beats[-1].text if beats else ""
+
+    if category == "fruit_animated":
+        # The reveal beat is already the story's comment-bait question and the
+        # isolate beat carries the concrete visual prop, so keep them grounded
+        # in this specific fruit story instead of the generic category copy.
+        concrete_detail = stage_map.get("isolate", reveal_text)
+        comment_bait = reveal_text or f"Which fruit is next on the {archetype.name.lower()} shift?"
+        loop_trigger = f"Watch the {archetype.name.split()[0].lower()} in the background on the second play."
+    else:
+        concrete_detail = reveal_text
+        comment_bait = f"Would you have noticed the {category.replace('_', ' ')} detail?"
+        loop_trigger = f"The opening hits different after the {stage_map.get('reveal', 'reveal')[:40].lower()}"
 
     return StoryBlueprint(
         topic=category.replace("_", " ").title(),
         emotional_hook_type="curiosity" if category in ("mystery", "shock", "unbelievable", "conspiracy")
-        else "recognition" if category in ("psychology", "social_commentary")
+        else "recognition" if category in ("psychology", "social_commentary", "fruit_animated")
         else "fear" if category in ("creepy_story")
         else "injustice" if category in ("reddit_story", "controversy")
         else "recognition",
@@ -463,9 +806,9 @@ def _build_blueprint(beats: List[NarrativeBeat], category: str, archetype: Story
         process=stage_map.get("process", ""),
         build=stage_map.get("build", ""),
         reveal=stage_map.get("reveal", ""),
-        concrete_detail=reveal_text,
-        comment_bait=f"Would you have noticed the {category.replace('_', ' ')} detail?",
-        loop_trigger=f"The opening hits different after the {stage_map.get('reveal', 'reveal')[:40].lower()}",
+        concrete_detail=concrete_detail,
+        comment_bait=comment_bait,
+        loop_trigger=loop_trigger,
         archetype_name=archetype.name,
         content_category=category,
         mood=archetype.mood,
@@ -474,9 +817,21 @@ def _build_blueprint(beats: List[NarrativeBeat], category: str, archetype: Story
     )
 
 
-def generate_dynamic_story(archetype: StoryArchetype, constraints: ContentConstraints) -> StoryOutput:
+def generate_dynamic_story(
+    archetype: StoryArchetype,
+    constraints: ContentConstraints,
+    trend_topic: str | None = None,
+    seed: int | None = None,
+) -> StoryOutput:
     category = getattr(archetype, "content_category", "mystery")
-    beats = _build_beats(category)
+    beats = _build_beats(
+        category, archetype=archetype, seed=seed, archetype_name=archetype.name
+    )
+    clean_trend = " ".join(str(trend_topic or "").split()).strip()
+    if clean_trend and len(beats) >= 2:
+        hook_topic = " ".join(clean_trend.split()[:6])
+        beats[0].text = f"{hook_topic} changed everything."
+        beats[1].text = f"At first, {clean_trend} looked completely normal."
     voice_script = " ".join(beat.text for beat in beats)
 
     while len(voice_script.split()) > constraints.max_word_count and len(beats) > 4:
@@ -490,6 +845,8 @@ def generate_dynamic_story(archetype: StoryArchetype, constraints: ContentConstr
     subtitle_script, total_duration = _beats_to_subtitles(beats, target_duration=target_duration)
 
     blueprint = _build_blueprint(beats, category, archetype)
+    if clean_trend:
+        blueprint.topic = clean_trend
 
     hook_text = beats[0].text if beats else "Watch this closely."
 
@@ -502,12 +859,12 @@ def generate_dynamic_story(archetype: StoryArchetype, constraints: ContentConstr
         mood=archetype.mood,
         music_mood=archetype.music_mood,
         visual_style=archetype.preferred_visual,
+        visual_mode=archetype.visual_mode,
         blueprint=blueprint,
+        trend_topic=clean_trend,
         emotional_hook_type=blueprint.emotional_hook_type,
         comment_bait=blueprint.comment_bait,
         loop_trigger=blueprint.loop_trigger,
         concrete_detail=blueprint.concrete_detail,
     )
-
-
 

@@ -2,7 +2,6 @@
 Chatterbox TTS Audio Generator - High-quality voice synthesis with CPU support.
 Uses Chatterbox Turbo TTS model with automatic fallback to edge-tts.
 """
-import asyncio
 import contextlib
 import io
 import logging
@@ -11,7 +10,6 @@ import shutil
 import warnings
 from pathlib import Path
 from typing import Optional, Tuple
-import tempfile
 
 os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -117,7 +115,12 @@ class ChatterboxAudioGenerator:
             self.use_fallback = True
             return False
         except Exception as e:
-            print(f"      Warning: Chatterbox load failed: {e}")
+            # Chatterbox is an optional enhancement. Keep the production run
+            # clean and let the already-supported Edge TTS fallback continue.
+            print(
+                f"      Chatterbox unavailable ({type(e).__name__}); "
+                "using Edge TTS fallback"
+            )
             self.use_fallback = True
             return False
     

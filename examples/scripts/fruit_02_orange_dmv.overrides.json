@@ -1,0 +1,21 @@
+{
+  "platforms": ["instagram_reels", "youtube_shorts"],
+  "hook_text": "ORANGE AT THE DMV",
+  "voice_style": "bored government clerk narrator",
+  "caption_max_words": 4,
+  "scenes": {
+    "1": {
+      "still": "orange",
+      "visual": "a real orange still holding a numbered ticket at a DMV counter",
+      "use_asset": "./assets/fruits/orange_ticket_still.jpg",
+      "text": "NUMBER FORTY-TWO"
+    },
+    "2": {
+      "still": "orange",
+      "visual": "the same orange still in a photo-ID frame with a stem for a nose",
+      "use_asset": "./assets/fruits/orange_id_still.jpg",
+      "text": "PHOTO ID: STEM",
+      "hold_after": 0.5
+    }
+  }
+}

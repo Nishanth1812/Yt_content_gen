@@ -83,10 +83,27 @@ HOOK_CONFIGS = {
         'hook_shake_enabled': True,
         'hook_shake_duration': 0.35,
         'hook_shake_intensity': 12,
+        # Optional effects must still be present when an archetype only
+        # overrides the basic hook timing/zoom settings.
+        'hook_rgb_glitch_enabled': False,
+        'hook_rgb_glitch_time': 0.0,
+        'hook_rgb_glitch_duration': 0.0,
+        'hook_invert_enabled': False,
+        'hook_invert_duration': 0.0,
+        'hook_text_enabled': True,
+        'hook_text_duration': 2.5,
     },
 }
 
 
 def get_hook_config(archetype_name: str) -> dict:
-    """Get hook configuration for a given archetype."""
-    return HOOK_CONFIGS.get(archetype_name, HOOK_CONFIGS['default'])
+    """Get a complete, independent hook configuration for an archetype.
+
+    Archetype entries are intentionally override-only.  Merge them over the
+    default instead of returning the shared dictionary so older/custom
+    entries cannot make the renderer crash on an optional setting or mutate
+    the global configuration for later videos.
+    """
+    config = dict(HOOK_CONFIGS['default'])
+    config.update(HOOK_CONFIGS.get(archetype_name, {}))
+    return config

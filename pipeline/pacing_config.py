@@ -93,5 +93,7 @@ PACING_PRESETS = {
 
 
 def get_pacing_preset(category: str) -> dict:
-    """Get pacing preset for a given content category."""
-    return PACING_PRESETS.get(category, PACING_PRESETS['default'])
+    """Get a complete, independent pacing preset for a content category."""
+    config = dict(PACING_PRESETS['default'])
+    config.update(PACING_PRESETS.get(category, {}))
+    return config

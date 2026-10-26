@@ -65,5 +65,30 @@ class TestAudioTimeline(unittest.TestCase):
         self.assertEqual(captions[1], ("The timestamp changed.", 1.0, 3.0))
         self.assertTrue(all(0.0 <= item[1] <= item[2] <= 3.0 for item in captions))
 
+    def test_caption_count_mismatch_scales_without_reusing_final_segment(self):
+        timeline = build_audio_timeline(
+            PerformancePlan(
+                segments=(
+                    NarrationSegment("hook", "The door opened.", beat_role="hook"),
+                    NarrationSegment("reveal", "The timestamp changed.", beat_role="reveal"),
+                )
+            ),
+            {"hook": 1.0, "reveal": 3.0},
+        )
+
+        captions = align_subtitle_script(
+            [
+                ("The door opened.", 0.0, 1.0),
+                ("The timestamp changed.", 1.0, 2.0),
+                ("Would you rewind?", 2.0, 3.0),
+            ],
+            source_duration=3.0,
+            audio_duration=4.0,
+            timeline=timeline,
+        )
+
+        self.assertEqual(len(captions), 3)
+        self.assertTrue(all(captions[index][2] <= captions[index + 1][1] for index in range(2)))
+
 if __name__ == "__main__":
     unittest.main()
