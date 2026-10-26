@@ -215,12 +215,21 @@ def validate_package(
     if isinstance(captions, dict):
         if captions.get("style", "sideplot_default") != "sideplot_default":
             errors.append("captions.style: only sideplot_default is supported")
+        if captions.get("timing", "scribe") not in {"scribe", "narration", "file"}:
+            errors.append("captions.timing: expected scribe, narration, or file")
+        if captions.get("timing") == "file" and not captions.get("word_timing_file"):
+            errors.append("captions.timing: 'file' requires captions.word_timing_file")
         try:
             words = int(captions.get("max_words", 5))
             if not 3 <= words <= 7:
                 raise ValueError
         except (TypeError, ValueError):
             errors.append("captions.max_words: must be between 3 and 7")
+        emphasis = captions.get("emphasis_words", [])
+        if not isinstance(emphasis, list) or any(not isinstance(word, str) for word in emphasis):
+            errors.append("captions.emphasis_words: expected a list of words")
+        elif len(emphasis) > 8:
+            errors.append("captions.emphasis_words: at most 8 words")
         if captions.get("word_timing_file"):
             timing_path = (base / str(captions["word_timing_file"])).resolve()
             if not timing_path.is_relative_to(base):
@@ -250,7 +259,7 @@ def validate_package(
                         start, end = float(event["start"]), float(event["end"])
                         if start < 0 or end <= start:
                             raise ValueError
-                        if end > (float(data.get("target_duration")) if isinstance(data.get("target_duration"), (int, float)) else 60):
+                        if end > (float(data.get("target_duration")) if isinstance(data.get("target_duration"), (int, float)) else 30):
                             errors.append(f"{prefix}.end: exceeds target_duration")
                     except (TypeError, ValueError, KeyError):
                         errors.append(f"{prefix}: start/end must be a positive, ordered pair")
