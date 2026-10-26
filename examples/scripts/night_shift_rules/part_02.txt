@@ -1,0 +1,17 @@
+VOICE: Rule two. Never press floor four.
+VISUAL: elevator buttons close up
+
+VOICE: I didn't touch it. The elevator doors opened anyway. Empty. Then it sank below three.
+VISUAL: elevator doors opening empty|elevator interior flickering light
+
+VOICE: On the monitors, a fourth screen I had never noticed. Rows of cars. Every headlight pointed at the camera.
+VISUAL: security camera monitors dark room|rows of car headlights dark parking garage
+
+VOICE: Then the radio crackled.
+VISUAL: old radio dial close up|radio static
+
+VOICE: Rule three: if the radio says your name, turn it off.
+VISUAL: flashlight beam dark concrete wall
+
+VOICE: It said my name.
+VISUAL: radio speaker close up dark

@@ -26,6 +26,15 @@ _ROLE_POLICIES = {
     },
 }
 _DEFAULT_POLICY = ("cut", "none", "kinetic", 0.03)
+# The opening beat always uses the hook policy, even for pipelines (clipnova)
+# that do not declare one, so the first frame punches in.
+_HOOK_POLICY = ("cut", "hook_zoom", "hook", 0.05)
+# The closing beat always lands on the pipeline's payoff role.
+_FINAL_ROLE_BY_PIPELINE = {"plotflicks": "reveal", "clipnova": "payoff"}
+# Beats shorter than this cannot carry a caption card or a readable cut.
+MIN_BEAT_SECONDS = 0.3
+# Tolerance used when checking that consecutive beats touch exactly.
+_CONTIGUITY_TOLERANCE_SECONDS = 1e-3
 
 
 @dataclass(frozen=True)
@@ -77,10 +86,10 @@ class EditorialPlanValidationResult:
 
 def _make_beat(pipeline: str, role: str, start: float, end: float) -> EditorialBeat:
     normalized_role = str(role or "context").strip().lower() or "context"
-    transition, effect, caption_style, motion_limit = _ROLE_POLICIES[pipeline].get(
-        normalized_role,
-        _DEFAULT_POLICY,
-    )
+    policy = _ROLE_POLICIES[pipeline].get(normalized_role)
+    if policy is None:
+        policy = _HOOK_POLICY if normalized_role == "hook" else _DEFAULT_POLICY
+    transition, effect, caption_style, motion_limit = policy
     return EditorialBeat(
         start=start,
         end=end,
@@ -97,7 +106,12 @@ def build_editorial_plan(
     duration_seconds: float,
     intervals: Iterable[tuple[str, float, float]],
 ) -> EditorialPlan:
-    """Normalize editorial intervals into a renderer-safe plan."""
+    """Normalize editorial intervals into a renderer-safe plan.
+
+    Caller roles are preserved, except that the plan always opens on a hook and
+    always closes on the pipeline's payoff role.  A single-beat plan keeps the
+    hook: there is no room to stage both a hook and a reveal.
+    """
     normalized_pipeline = str(pipeline).strip().lower()
     if normalized_pipeline not in _PIPELINES:
         raise ValueError(f"Unsupported editorial pipeline: {pipeline!r}")
@@ -112,7 +126,18 @@ def build_editorial_plan(
         beats.append(_make_beat(normalized_pipeline, role, start, end))
 
     if not beats:
-        beats.append(_make_beat(normalized_pipeline, "context", 0.0, duration))
+        beats.append(_make_beat(normalized_pipeline, "hook", 0.0, duration))
+
+    if beats[0].role != "hook":
+        beats[0] = _make_beat(normalized_pipeline, "hook", beats[0].start, beats[0].end)
+    final_role = _FINAL_ROLE_BY_PIPELINE[normalized_pipeline]
+    if len(beats) > 1 and beats[-1].role != final_role:
+        beats[-1] = _make_beat(
+            normalized_pipeline,
+            final_role,
+            beats[-1].start,
+            beats[-1].end,
+        )
 
     return EditorialPlan(
         pipeline=normalized_pipeline,
@@ -136,10 +161,22 @@ def validate_editorial_plan(plan: EditorialPlan | None) -> EditorialPlanValidati
     for index, beat in enumerate(plan.beats):
         if not 0.0 <= beat.start < beat.end <= plan.duration_seconds:
             errors.append(f"beat {index} is outside the plan duration")
+        if beat.end - beat.start < MIN_BEAT_SECONDS:
+            errors.append(
+                f"beat {index} is shorter than {MIN_BEAT_SECONDS:g}s"
+            )
         if not beat.role:
             errors.append(f"beat {index} has no role")
         if not 0.0 <= beat.motion_limit <= 0.10:
             errors.append(f"beat {index} has an invalid motion limit")
+
+    for index in range(1, len(plan.beats)):
+        previous = plan.beats[index - 1]
+        current = plan.beats[index]
+        if current.start < previous.end - _CONTIGUITY_TOLERANCE_SECONDS:
+            errors.append(f"beat {index} overlaps beat {index - 1}")
+        elif current.start > previous.end + _CONTIGUITY_TOLERANCE_SECONDS:
+            errors.append(f"beat {index} does not continue beat {index - 1}")
 
     if errors:
         return EditorialPlanValidationResult(False, errors[0], tuple(errors))

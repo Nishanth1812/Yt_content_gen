@@ -1,0 +1,20 @@
+VOICE: Rule four. The woman in the red coat is a customer. Never ask where she parked.
+VISUAL: woman red coat night parking garage
+
+VOICE: Her coat was dripping. It wasn't raining.
+VISUAL: red coat water drips close up|dry dark parking garage
+
+VOICE: "Do you know where I parked?" she asked me.
+VISUAL: woman face in shadow window booth
+
+VOICE: The rule never said what to do if she asks you.
+VISUAL: flashlight beam dark concrete wall
+
+VOICE: "Take your time," I whispered.
+VISUAL: man in booth window nervous night
+
+VOICE: Her heels clicked into the dark. Then stopped, right behind my booth wall.
+VISUAL: high heels walking dark concrete|concrete wall close up shadow
+
+VOICE: 3 AM. Rule five.
+VISUAL: wall clock 3 AM night

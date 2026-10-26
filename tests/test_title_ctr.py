@@ -77,6 +77,49 @@ class TestSelectBestTitle(unittest.TestCase):
         self.assertEqual(best_title, "Only one title")
 
 
+class TestScoringPenaltiesAndRewards(unittest.TestCase):
+    """Over-length, duplicates, shouting and filler lose; specificity wins."""
+
+    def test_overlong_title_is_penalized(self):
+        short = score_title("POV: nobody noticed the 3AM rule break", "mystery")["score"]
+        long_title = ("Nobody noticed the rule break at 3AM " * 4).strip()
+        self.assertLess(score_title(long_title, "mystery")["score"], short)
+
+    def test_duplicate_words_are_penalized(self):
+        clean = score_title("Nobody noticed the 3AM rule break", "mystery")["score"]
+        dupe = score_title("Nobody nobody nobody noticed the break", "mystery")["score"]
+        self.assertLess(dupe, clean)
+
+    def test_generic_filler_loses_to_concrete_noun_and_open_loop(self):
+        filler = score_title("Watch this twice", "mystery")["score"]
+        specific = score_title("POV: nobody noticed the 3AM rule break", "mystery")["score"]
+        self.assertGreater(specific, filler)
+        self.assertTrue(score_title("POV: nobody noticed the 3AM rule break")["has_concrete_noun"])
+        self.assertTrue(score_title("POV: nobody noticed the 3AM rule break")["has_open_loop"])
+        self.assertFalse(score_title("Weird crazy yes")["has_open_loop"])
+
+    def test_all_caps_shouting_beyond_one_word_is_penalized(self):
+        shouting = score_title("NOBODY SAW THIS RULE BREAK", "mystery")["score"]
+        calm = score_title("Nobody saw this rule break at 3AM", "mystery")["score"]
+        self.assertLess(shouting, calm)
+
+    def test_hook_verbatim_repeat_is_penalized_in_selection(self):
+        hook = "Nobody warned me about this trap"
+        titles = [hook, "POV: nobody noticed the 3AM trap"]
+        best, _ = select_best_title(titles, "mystery", hook_line=hook)
+        self.assertNotEqual(best, hook)
+        self.assertIn(best, titles)
+        # The penalty itself: a verbatim repeat loses 6 points, others don't.
+        from pipeline import title_ctr as tc
+        base = score_title(hook, "mystery")["score"]
+        penalized = dict(score_title(hook, "mystery"))
+        tc._hook_repeat_penalty(penalized, hook, hook)
+        self.assertEqual(penalized["score"], max(0.0, base - 6))
+        untouched = dict(score_title(hook, "mystery"))
+        tc._hook_repeat_penalty(untouched, "POV: nobody noticed the 3AM trap", hook)
+        self.assertEqual(untouched["score"], base)
+
+
 class TestGenerateCtrOptimizedTitles(unittest.TestCase):
     def test_shape_and_best_title_membership(self):
         result = generate_ctr_optimized_titles(

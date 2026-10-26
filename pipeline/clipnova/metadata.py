@@ -1,22 +1,63 @@
-"""ClipNova metadata generation — viral title/description/tags for gaming clips.
+"""ClipNova metadata generation — credible, search-friendly titles/descriptions/tags.
 
-Generates engagement-optimized metadata using AI and template patterns.
+Titles describe what actually happened (game + moment), tags are ordered and
+deterministic, and descriptions carry real timestamps instead of fake hype.
 """
 
+import json
+import random
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Dict
-import random
+from typing import Dict, Iterable, List, Optional
 
 from pipeline.artifacts import atomic_write_json
 from pipeline.clipnova.models import ClipSource
 from pipeline.clipnova.highlights import HighlightWindow
 
+_TITLE_MAX_CHARS = 60
+
+# Words that read as clickbait spam and must never appear in a generated title.
+_SPAM_WORDS = {"viral", "insane", "unbelievable", "you won't", "you wont", "shocking", "omg"}
+
+# Generic filler dropped when condensing a source title into a short moment.
+_MOMENT_STOPWORDS = {
+    "a", "an", "and", "best", "clip", "clips", "every", "gaming", "game",
+    "highlight", "highlights", "his", "how", "in", "insane", "is", "it",
+    "lol", "moments", "moment", "my", "of", "on", "shorts", "short", "the",
+    "this", "to", "video", "vs", "was", "with", "won", "wont", "you",
+}
+
+# Title tokens (lowercased) that map to an event category.
+_EVENT_KEYWORDS = {
+    "clutch": ("clutch", "clutched", "clutches", "clutching"),
+    "fail": ("fail", "fails", "failed", "failing", "wasted"),
+    "funny": ("funny", "laughs", "laughing", "comedy", "roast", "random"),
+    "ace": ("ace", "aces", "aced", "1v5", "1v4", "1v3"),
+    "comeback": ("comeback", "comebacks", "reverse", "sweep", "overtime"),
+}
+
+_EVENT_TAG = {
+    "clutch": "#clutch",
+    "fail": "#fail",
+    "funny": "#funny",
+    "ace": "#ace",
+    "comeback": "#comeback",
+}
+
+_EVENT_NOUN = {
+    "clutch": "clutch play",
+    "fail": "fail",
+    "funny": "funny moment",
+    "ace": "ace",
+    "comeback": "comeback",
+}
+
 
 @dataclass(frozen=True)
 class ClipMetadata:
-    """Generated metadata for a viral gaming clip."""
+    """Generated metadata for a gaming clip."""
     clip_id: str
     title: str
     description: str
@@ -28,44 +69,29 @@ class ClipMetadata:
 
     @property
     def youtube_compatible_title(self) -> str:
-        """Title optimized for YouTube Shorts."""
-        if len(self.title) > 100:
-            return self.title[:97] + "..."
-        return self.title
+        """Title cut to YouTube's limit on a word boundary, never with '...'."""
+        return _fit_on_word_boundary(self.title, 100)
 
     @property
     def youtube_compatible_description(self) -> str:
-        """Description optimized for SEO and watch time."""
-        lines = [self.description]
-        if self.hook_text:
-            lines.append(f"\n🎮 {self.hook_text}")
-        lines.append("\n#Shorts #Gaming #Viral")
-        return "\n".join(lines)
+        """Description as-is: it already carries its own (non-duplicated) hashtags."""
+        return self.description
 
 
 class ViralMetadataGenerator:
-    """Generates viral-optimized metadata for gaming clips."""
+    """Generates credible, search-friendly metadata for gaming clips."""
 
     def __init__(self, game_database: Optional[Dict[str, List[str]]] = None):
-        """Initialize with optional game database for game-specific terms.
-        
+        """Initialize with optional game database for game-specific hashtags.
+
         Args:
             game_database: Mapping of game names to relevant hashtags/tags
         """
         self.game_database = game_database or {}
-        self._viral_patterns = [
-            "🔥 {title} 🔥",
-            "{title} - INSANE moment!",
-            "{title} | Gaming fails to believe",
-            "VIRAL {title} | You won't believe this",
-            "{title} ⚡ How did they pull that off?"
-        ]
-        self._hashtag_templates = [
-            ["#Shorts", "#Gaming", "#Viral", "#Clutch"],
-            ["#Gaming", "#Twitch", "#ESports", "#Viral"],
-            ["#ClutchPlay", "#GamingMemes", "#EpicGaming", "#Shorts"],
-            ["#Reaction", "#GamePlay", "#Entertainment", "#Viral"]
-        ]
+
+    # ------------------------------------------------------------------ #
+    # Entry point
+    # ------------------------------------------------------------------ #
 
     def generate_metadata(
         self,
@@ -74,43 +100,29 @@ class ViralMetadataGenerator:
         highlights: Optional[List[HighlightWindow]] = None,
         provider: str = "groq"
     ) -> ClipMetadata:
-        """
-        Generate viral-optimized metadata for a clip.
-        
+        """Generate metadata for a clip (deterministic for the same clip_id/source).
+
         Args:
             clip_id: Clip identifier
             clip_source: Original clip source data
             highlights: Detected highlight segments
-            provider: AI provider to use
-        
+            provider: AI provider to use (reserved for future LLM enrichment)
+
         Returns:
-            ClipMetadata with viral-optimized fields
+            ClipMetadata with title, description, tags, keywords filled in
         """
-        # Generate title
-        title = self._generate_title(clip_source, provider)
-        
-        # Generate description
-        description = self._generate_description(
-            clip_source, highlights, provider
-        )
-        
-        # Generate tags
-        tags = self._generate_tags(clip_source, highlights)
-        
-        # Generate category
+        seed = f"{clip_id}|{clip_source.title}|{clip_source.game}"
+        rng = random.Random(seed)
+
+        event = self._detect_event(clip_source, highlights)
+        title = self._generate_title(clip_source, event, rng)
+        description = self._generate_description(clip_source, highlights, event)
+        tags = self._generate_tags(clip_source, highlights, event)
         category = self._generate_category(clip_source)
-        
-        # Generate keywords
-        keywords = self._generate_keywords(clip_source, highlights)
-        
-        # Generate hook text for overlay
-        hook_text = self._generate_hook_text(clip_source, highlights)
-        
-        # Estimate engagement score
-        engagement_score = self._estimate_engagement_score(
-            title, tags, clip_source
-        )
-        
+        keywords = self._generate_keywords(clip_source, event)
+        hook_text = self._generate_hook_text(clip_source, event, rng)
+        engagement_score = self._estimate_engagement_score(title, tags, clip_source, event)
+
         return ClipMetadata(
             clip_id=clip_id,
             title=title,
@@ -122,200 +134,294 @@ class ViralMetadataGenerator:
             estimated_engagement_score=engagement_score
         )
 
-    def _generate_title(self, source: ClipSource, provider: str) -> str:
-        """Generate a viral-optimized title."""
-        # Base terms from source
-        base_terms = [source.title]
-        
-        # Add game
-        base_terms.append(f"in {source.game}")
-        
-        # Use template
-        title_template = random.choice(self._viral_patterns)
-        title = title_template.format(title=source.title)
-        
-        # Clean and validate
-        title = self._clean_text(title)
-        
-        # Ensure it's not too long
-        if len(title) > 100:
-            title = title[:97] + "..."
-        
+    # ------------------------------------------------------------------ #
+    # Titles
+    # ------------------------------------------------------------------ #
+
+    def _generate_title(self, source: ClipSource, event: Optional[str], rng: random.Random) -> str:
+        """Build a title (<60 chars) from game + what happened."""
+        game = self._display_game(source)
+        moment = self._short_moment(source.title)
+
+        if event == "fail":
+            patterns = [
+                f"That did NOT go to plan in {game}",
+                f"The fail that ended the {game} match",
+                f"{game} fail: {moment}" if moment else "",
+                f"{game} had other plans for this player",
+            ]
+        elif event == "funny":
+            patterns = [
+                f"{game} comedy gold: {moment}" if moment else "",
+                f"He really did that in {game}",
+                f"The funniest {game} clip of the day",
+            ]
+        elif event == "ace":
+            patterns = [
+                f"{game}: {moment} (no way)" if moment else "",
+                f"Clutch of the day in {game}",
+                f"He really did that in {game}",
+            ]
+        elif moment:
+            patterns = [
+                f"{game}: {moment} (no way)",
+                f"{game}: {moment}",
+                f"He really did that in {game}",
+                f"That {game} moment said everything",
+            ]
+        else:
+            patterns = [
+                f"He really did that in {game}",
+                f"Clutch of the day in {game}",
+                f"That {game} moment said everything",
+            ]
+
+        pattern = rng.choice([p for p in patterns if p])
+        title = self._clean_text(pattern)
+        title = _fit_on_word_boundary(title, _TITLE_MAX_CHARS)
         return title
 
-    def _generate_description(self, source: ClipSource,
-                            highlights: Optional[List[HighlightWindow]], provider: str) -> str:
-        """Generate a description that maximizes watch time."""
-        lines = []
-        
-        # Opening hook
-        lines.append(f"🔥 {source.title} 🔥\n")
-        
-        # Game context
-        lines.append(f"Game: {source.game}\n")
-        
-        # Brief description
-        action_words = ["Clutch", "Insane", "Epic", "Legendary", "Unbelievable", "Crazy"]
-        action = random.choice(action_words)
-        lines.append(f"What just happened? {action} moments you need to see!\n")
-        
-        # Key moments if available
-        if highlights:
-            lines.append("🎯 Key Highlights:")
-            for i, h in enumerate(highlights[:3], 1):
-                seconds = h.duration
-                minutes = int(seconds // 60)
-                secs = int(seconds % 60)
-                time_str = f"{minutes:02d}:{secs:02d}" if minutes > 0 else f"{secs:02d}s"
-                lines.append(f"  {i}. 📍 {time_str} - Viral moment detected")
+    def _short_moment(self, title: str) -> str:
+        """Condense a source title into a few meaningful words."""
+        words = [word for word in re.findall(r"[A-Za-z0-9']+", title or "")]
+        keep = [
+            word for word in words
+            if word.lower().strip("'") not in _MOMENT_STOPWORDS
+        ]
+        short = keep[:6]
+        return " ".join(short)
+
+    # ------------------------------------------------------------------ #
+    # Description
+    # ------------------------------------------------------------------ #
+
+    def _generate_description(
+        self,
+        source: ClipSource,
+        highlights: Optional[List[HighlightWindow]],
+        event: Optional[str],
+    ) -> str:
+        """Credible description: one info line, real timestamps, one soft CTA, 3 hashtags."""
+        game = self._display_game(source)
+        noun = _EVENT_NOUN.get(event)
+        lead = (
+            f"{_EVENT_NOUN.get(event, 'Standout moment').capitalize()} in {game}"
+            if event
+            else f"A {game} moment worth rewatching"
+        )
+        if source.tags:
+            lead += f" — {', '.join(source.tags[:3])}"
+        # Keyword-rich first sentence naming game and event.
+        first_line = f"{lead}: {self._short_moment(source.title) or noun or 'headline play'}, full clip below."
+
+        lines = [first_line]
+
+        usable = [h for h in (highlights or []) if h.end > h.start]
+        if usable:
             lines.append("")
-        
-        # Call to action
-        lines.append("👆 Press follow for more viral gaming content!")
-        lines.append("❤️ Hit like if this freaked you out!")
-        lines.append("🔔 Hit subscribe for daily gaming highlights!")
-        
+            lines.append("Timestamps:")
+            for index, highlight in enumerate(usable[:3], 1):
+                label = noun or "highlight"
+                lines.append(f"{index:02d}:{self._format_time(highlight.start)} — {label}")
+
+        lines.append("")
+        lines.append(f"More {game} shorts like this land on the channel every week.")
+
+        hashtags = [tag for tag in self._generate_tags(source, highlights, event) if tag.startswith("#")][:3]
+        if hashtags:
+            lines.append("")
+            lines.append(" ".join(hashtags))
+
         return "\n".join(lines)
 
-    def _generate_tags(self, source: ClipSource,
-                      highlights: Optional[List[HighlightWindow]]) -> List[str]:
-        """Generate optimized tags for discovery."""
-        tags = []
-        
-        # Core viral tags
-        tags.extend(["#Shorts", "#Gaming", "#Viral", "#ClutchPlay"])
-        
-        # Game-specific tags
-        game_tags = self.game_database.get(source.game, [])
-        tags.extend(game_tags[:3])  # Limit game tags
-        
-        # Event-specific tags
-        event_tags = []
-        if "clutch" in source.title.lower():
-            event_tags.extend(["#ClutchPlay", "#GameChanging"])
-        if "reaction" in source.title.lower():
-            event_tags.extend(["#Reaction"])
-        if "kill" in source.title.lower() or "elimination" in source.title.lower():
-            event_tags.extend(["#Elimination", "#Victory"])
-        if "final" in source.title.lower() or "ending" in source.title.lower():
-            event_tags.extend(["#Finale", "#Conclusion"])
-        
-        tags.extend(event_tags)
-        
-        # Randomize order
-        random.shuffle(tags)
-        
-        # Remove duplicates while preserving order
-        seen = set()
-        unique_tags = []
+    @staticmethod
+    def _format_time(seconds: float) -> str:
+        """Format seconds as a m:ss timestamp."""
+        minutes = int(seconds // 60)
+        secs = int(seconds % 60)
+        return f"{minutes}:{secs:02d}"
+
+    # ------------------------------------------------------------------ #
+    # Tags
+    # ------------------------------------------------------------------ #
+
+    def _generate_tags(
+        self,
+        source: ClipSource,
+        highlights: Optional[List[HighlightWindow]],
+        event: Optional[str] = None,
+    ) -> List[str]:
+        """Ordered, deduped tags: #shorts, game, event(s), broad reach."""
+        tags: List[str] = ["#shorts"]
+
+        # Game hashtag (lowercase, no camel case, no separators).
+        if source.game:
+            game_tag = re.sub(r"[^a-z0-9]+", "", source.game.lower())
+            if game_tag:
+                # Respect curated entries from the game database first.
+                db_tags = [
+                    self._normalize_tag(tag)
+                    for tag in self.game_database.get(source.game, [])
+                    if self._normalize_tag(tag)
+                ]
+                tags.extend(db_tags[:5])
+                if game_tag not in [t.lower() for t in tags]:
+                    tags.append(f"#{game_tag}")
+
+        # 1-2 event tags keyed off title words / highlight type.
+        for candidate in self._event_candidates(source, highlights):
+            tag = _EVENT_TAG.get(candidate)
+            if tag and tag not in [t.lower() for t in tags]:
+                tags.append(tag)
+
+        # Broad discovery tags.
+        for long_tag in ("#gaming", "#gamingclips"):
+            if long_tag not in [t.lower() for t in tags]:
+                tags.append(long_tag)
+
+        return self._dedupe_tags(tags)[:8]
+
+    @staticmethod
+    def _normalize_tag(tag: str) -> str:
+        """Force a database entry into #no-space lowercase form."""
+        stripped = str(tag).strip()
+        if not stripped:
+            return ""
+        if stripped.startswith("#"):
+            return "#" + re.sub(r"[^A-Za-z0-9]+", "", stripped[1:]).lower()
+        return "#" + re.sub(r"[^A-Za-z0-9]+", "", stripped).lower()
+
+    @staticmethod
+    def _dedupe_tags(tags: Iterable[str]) -> List[str]:
+        seen: set[str] = set()
+        unique: List[str] = []
         for tag in tags:
-            if tag not in seen:
-                seen.add(tag)
-                unique_tags.append(tag)
-        
-        # Limit to 15 tags (YouTube limit is 500 characters, keep it efficient)
-        return unique_tags[:15]
+            key = tag.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(tag)
+        return unique
 
-    def _generate_category(self, source: ClipSource) -> str:
-        """Determine YouTube category for the clip."""
-        categories = ["Gaming", "Entertainment", "Sports", "Action & Adventure"]
-        
-        # Select based on game type
-        if "esports" in source.title.lower() or "competitive" in source.title.lower():
-            return "Gaming"
-        elif "reaction" in source.title.lower():
-            return "Entertainment"
-        else:
-            return random.choice(categories)
+    # ------------------------------------------------------------------ #
+    # Keywords
+    # ------------------------------------------------------------------ #
 
-    def _generate_keywords(self, source: ClipSource,
-                          highlights: Optional[List[HighlightWindow]]) -> List[str]:
-        """Generate SEO-friendly keywords."""
-        keywords = []
-        
-        # Core keywords
-        keywords.extend([
-            "viral gaming",
-            "Shorts highlight",
-            "gaming moment",
-            f"{source.game} clip"
-        ])
-        
-        # Source-specific keywords
-        keywords.extend(["viral gaming", "gaming highlights"])
-        
-        # Highlight-based keywords
-        if highlights:
-            for h in highlights:
-                duration = h.duration
-                if duration < 10:
-                    keywords.append("quick highlight")
-                elif duration < 30:
-                    keywords.append("medium highlight")
-                else:
-                    keywords.append("full gameplay highlight")
-        
-        # Deduplicate
+    def _generate_keywords(self, source: ClipSource, event: Optional[str]) -> List[str]:
+        """Search-intent phrases, deduped."""
+        subject = source.game.strip().lower() or "gaming"
+        keywords = [
+            f"{subject} clutch",
+            f"{subject} best moments",
+            f"{subject} shorts",
+        ]
+        if event:
+            keywords.append(f"{subject} {event}")
+        if subject != "gaming":
+            keywords.append("gaming shorts")
         return list(dict.fromkeys(keywords))[:10]
 
-    def _generate_hook_text(self, source: ClipSource,
-                           highlights: Optional[List[HighlightWindow]]) -> str:
-        """Generate hook text for on-screen overlay."""
-        hook_options = [
-            f"🔥 {source.title} 🔥",
-            f"⚡ INSANE {source.game} moment!",
-            f"🎯 CLUTCH PLAY in {source.game}!",
-            f"👀 You won't believe this {source.game} clip!",
-            f"😱 GAME OVER?! This {source.game} moment will blow your mind!"
-        ]
-        
-        return random.choice(hook_options)
+    # ------------------------------------------------------------------ #
+    # Category / hooks / scoring
+    # ------------------------------------------------------------------ #
 
-    def _estimate_engagement_score(self, title: str, tags: List[str], 
-                                  source: ClipSource) -> float:
-        """Estimate viral engagement score (0-100)."""
-        score = 50.0  # Base score
-        
-        # Title factors
-        if len(title) < 50 and len(title) > 10:
+    def _generate_category(self, source: ClipSource) -> str:
+        """YouTube category, deterministic."""
+        lower = (source.title or "").lower()
+        if "reaction" in lower:
+            return "Entertainment"
+        return "Gaming"
+
+    def _generate_hook_text(
+        self, source: ClipSource, event: Optional[str], rng: random.Random
+    ) -> str:
+        """Short on-screen overlay text, deterministic, no hype spam."""
+        game = self._display_game(source)
+        moment = self._short_moment(source.title)
+        options = [
+            f"{game}: {moment}" if moment else f"{game} did it again",
+            f"No way that just happened in {game}",
+            f"Watch this {game} play" if not event else f"{game} {event or 'play'} of the day",
+        ]
+        return rng.choice(options)
+
+    def _estimate_engagement_score(
+        self, title: str, tags: List[str], source: ClipSource, event: Optional[str]
+    ) -> float:
+        """Estimate engagement quality (0-100), deterministic."""
+        score = 55.0
+        # Concise titles actually get read on Shorts.
+        if 10 <= len(title) <= _TITLE_MAX_CHARS:
             score += 15.0
-        if any(word in title.lower() for word in ["🔥", "⚡", "👀", "😱"]):
-            score += 10.0
-        
-        # Tag factors
-        if len(tags) >= 10:
-            score += 10.0
-        
-        # Content factors
-        if "clutch" in title.lower() or "clutch" in source.title.lower():
+        if event == "clutch":
             score += 20.0
-        elif "insane" in title.lower() or "epic" in title.lower():
-            score += 15.0
-        
-        # Game factors
-        if source.game in self.game_database:
-            score += 5.0
-        
+        elif event in {"ace", "comeback", "funny", "fail"}:
+            score += 10.0
+        if source.game and source.game in self.game_database:
+            score += 10.0
         return min(100.0, max(0.0, score))
 
-    def _clean_text(self, text: str) -> str:
-        """Clean text by removing problematic characters."""
-        # Remove extra whitespace
-        text = re.sub(r'\s+', ' ', text)
-        
-        # Remove special characters except basic punctuation
-        text = re.sub(r'[^\w\s.,!?-]', '', text)
-        
-        # Capitalize first letter
-        text = text[0].upper() + text[1:] if text else text
-        
-        return text.strip()
+    # ------------------------------------------------------------------ #
+    # Helpers
+    # ------------------------------------------------------------------ #
+
+    def _display_game(self, source: ClipSource) -> str:
+        """Human game name or a neutral fallback."""
+        game = source.game.strip()
+        return game if game else "gaming"
+
+    def _detect_event(
+        self, source: ClipSource, highlights: Optional[List[HighlightWindow]]
+    ) -> Optional[str]:
+        """Pick at most one event category for the clip."""
+        for candidate in self._event_candidates(source, highlights):
+            return candidate
+        return None
+
+    @staticmethod
+    def _event_candidates(
+        source: ClipSource, highlights: Optional[List[HighlightWindow]]
+    ) -> Iterable[str]:
+        """Events detected in title words and highlight types, best match first."""
+        haystack = " ".join(re.findall(r"[A-Za-z0-9']+", source.title or "")).lower()
+        for highlight in highlights or []:
+            haystack += f" {str(highlight.type).lower()}"
+        # Prefer the most specific match order? Keep dict order: clutch, fail,
+        # funny, ace, comeback — first detected wins.
+        for event, words in _EVENT_KEYWORDS.items():
+            if any(word in haystack for word in words):
+                yield event
+
+    @staticmethod
+    def _clean_text(text: str) -> str:
+        """Normalize whitespace and strip characters that break metadata."""
+        text = re.sub(r"\s+", " ", text)
+        # Keep basic punctuation, quotes, colons and parentheses.
+        text = re.sub(r"[^\w\s.,!?()':-]", "", text)
+        text = text.strip()
+        if text:
+            text = text[0].upper() + text[1:]
+        return text
+
+
+def _fit_on_word_boundary(text: str, max_chars: int) -> str:
+    """Cut ``text`` to ``max_chars`` on a word boundary, without a dangling '...'."""
+    text = text.strip()
+    if len(text) <= max_chars:
+        return text
+    cut = text[: max_chars + 1]
+    if " " in cut:
+        text = cut[: cut.rfind(" ")].rstrip()
+    else:
+        text = cut[:max_chars]
+    # Never leave dangling filler characters behind.
+    return text.rstrip(" .,;:-" + "'" )
 
 
 def save_metadata(metadata: ClipMetadata, output_path: Path) -> None:
     """Save generated metadata to JSON file atomically."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    
+
     data = {
         "clip_id": metadata.clip_id,
         "title": metadata.title,
@@ -325,9 +431,9 @@ def save_metadata(metadata: ClipMetadata, output_path: Path) -> None:
         "keywords": list(metadata.keywords),
         "hook_text": metadata.hook_text,
         "estimated_engagement_score": metadata.estimated_engagement_score,
-        "generated_at": str(random.randint(1000000000, 9999999999))
+        "generated_at": datetime.now(timezone.utc).isoformat()
     }
-    
+
     atomic_write_json(output_path, data)
 
 
@@ -354,12 +460,10 @@ def load_metadata(input_path: Path) -> Optional[ClipMetadata]:
     """Load metadata from JSON file."""
     if not input_path.exists():
         return None
-    
-    import json
-    
+
     with open(input_path, 'r', encoding='utf-8') as f:
         data = json.load(f)
-    
+
     return ClipMetadata(
         clip_id=data["clip_id"],
         title=data["title"],

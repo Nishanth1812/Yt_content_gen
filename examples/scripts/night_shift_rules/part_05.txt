@@ -1,0 +1,17 @@
+VOICE: Rule five. At 3 AM, count every car. It must match your log.
+VISUAL: parking garage cars row night|clicker counter hand
+
+VOICE: My log said thirteen. I counted fourteen.
+VISUAL: parked cars row dark garage
+
+VOICE: Rule five had one more line, smaller: if the count is wrong, do not look for the extra car.
+VISUAL: dim parking garage corridor flickering light
+
+VOICE: I walked back to the booth. I did not look.
+VISUAL: man walking away dark parking garage
+
+VOICE: A horn blared three times outside my window.
+VISUAL: car headlights glare window night
+
+VOICE: Then something started knocking inside the wall.
+VISUAL: concrete wall close up|knocking on wall dark

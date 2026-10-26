@@ -77,6 +77,38 @@ PACING_PRESETS = {
         'tension_pulse_amount': 1.025,
     },
 
+    # ══════════════════════════════════════════════════════════════
+    # GENERIC STORY LANE - Narrative shorts without a tuned category
+    # Conservative: quick first half, breathing room for the payoff.
+    # ══════════════════════════════════════════════════════════════
+    'story': {
+        'min_clip_duration': 0.6,
+        'max_clip_duration': 1.6,
+        'first_half_pace': 0.8,
+        'second_half_pace': 1.2,
+        'pattern_interrupt_base_times': [2.5, 6.0],
+        'micro_zoom_interval': 1.0,
+        'micro_zoom_amount': 0.02,
+        'tension_pulse_enabled': True,
+        'tension_pulse_amount': 1.02,
+    },
+
+    # ══════════════════════════════════════════════════════════════
+    # ANIMATED FRUIT LANE - Absurd comedy beats read fast
+    # (content_category emitted by the fruit archetypes)
+    # ══════════════════════════════════════════════════════════════
+    'fruit_animated': {
+        'min_clip_duration': 0.6,
+        'max_clip_duration': 1.6,
+        'first_half_pace': 0.9,
+        'second_half_pace': 1.3,
+        'pattern_interrupt_base_times': [2.0, 5.0],
+        'micro_zoom_interval': 0.9,
+        'micro_zoom_amount': 0.02,
+        'tension_pulse_enabled': True,
+        'tension_pulse_amount': 1.02,
+    },
+
     # Default fallback
     'default': {
         'min_clip_duration': 0.5,

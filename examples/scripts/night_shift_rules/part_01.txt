@@ -1,0 +1,20 @@
+VOICE: My first night as a parking attendant, I found ten rules taped inside the booth.
+VISUAL: parking attendant booth night|dark booth window interior night
+
+VOICE: Rule one: log every car. Even the ones nobody is driving.
+VISUAL: clipboard log sheet close up|parking garage entrance night
+
+VOICE: At 2 AM, a gray sedan rolled up to the gate. Driver's seat empty.
+VISUAL: gray car headlights empty parking garage night|car approaching parking barrier night
+
+VOICE: I wrote it down. The gate lifted by itself.
+VISUAL: parking barrier gate lifting night
+
+VOICE: Rule two: never press floor four.
+VISUAL: elevator buttons close up
+
+VOICE: The garage has three floors.
+VISUAL: empty parking garage levels concrete
+
+VOICE: The elevator just lit up four.
+VISUAL: elevator button glowing orange close up

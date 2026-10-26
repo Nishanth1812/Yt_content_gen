@@ -1,0 +1,20 @@
+VOICE: Rule six. If something knocks inside the wall, knock twice back.
+VISUAL: knuckles knocking wall close up
+
+VOICE: I did. Silence. Then three slow knocks.
+VISUAL: concrete wall close up dark
+
+VOICE: "Is it six yet?" a thin voice asked. "I've been in here since 2019. I wrote the rules."
+VISUAL: crack in wall dark close up|old wall peeling paint
+
+VOICE: A pause.
+VISUAL: empty dark corridor
+
+VOICE: "Rule seven is a lie."
+VISUAL: flashlight beam dark concrete wall
+
+VOICE: The siren on the roof began to wail.
+VISUAL: emergency siren red light rotating night
+
+VOICE: 3:33 AM.
+VISUAL: digital clock 3:33 close up

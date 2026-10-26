@@ -31,7 +31,7 @@ from pipeline.sideplot_assets import (
     search_authentic_audio,
 )
 from pipeline.sideplot_media import run_command
-from pipeline.sideplot_planner import ScriptPlan, ScenePlan, plan_from_file
+from pipeline.sideplot_planner import ScriptPlan, ScenePlan, _detect_genre, plan_from_file
 from pipeline.sideplot_runner import run_sideplot
 
 
@@ -40,6 +40,13 @@ _PUBLISHABLE_LICENSES = {"public_domain", "cc_by", "cc_by_sa"}
 _SFX_RECIPES: dict[str, str] = {
     "radio_static": "anoisesrc=color=brown:amplitude=0.9:duration={duration},highpass=f=180,lowpass=f=4200,afade=t=out:st={fade}:d={fade}",
     "transmission_click": "anoisesrc=color=white:amplitude=1:duration={duration},highpass=f=1600,afade=t=out:st=0:d={duration}",
+}
+
+
+# Fish Audio delivery cue per story beat; fiction gets a real emotional arc, documentary stays level.
+_EMOTION_BY_PROFILE: dict[str, dict[str, str]] = {
+    "story": {"hook": "serious", "setup": "calm", "escalation": "worried", "turn": "scared", "reveal": "whispering", "reframe": "sad", "payoff": "serious"},
+    "documentary": {"hook": "serious", "reveal": "serious", "payoff": "serious"},
 }
 
 
@@ -457,6 +464,10 @@ def _build_package(
     scenes: tuple[ScenePlan, ...] = applied["scenes"]
     by_scene = {asset.scene_id: asset for asset in assets if asset.scene_id}
     scene_specs: list[dict[str, Any]] = []
+    voice_override = applied["overrides"].get("voice")
+    fiction = bool(_detect_genre(" ".join(scene.narration for scene in scenes))[1].get("fiction"))
+    emotion_profile = (voice_override or {}).get("emotion_profile") if isinstance(voice_override, Mapping) else None
+    emotions = _EMOTION_BY_PROFILE.get(emotion_profile or ("story" if fiction else "documentary"), _EMOTION_BY_PROFILE["documentary"])
     for index, scene in enumerate(scenes):
         asset = by_scene.get(scene.scene_id)
         if asset is None:
@@ -477,6 +488,7 @@ def _build_package(
             spec["visual_motion"] = scene.motion if asset.media_type == "image" else "static"
         if scene.hold_after > 0:
             spec["hold_after"] = scene.hold_after
+        spec["emotion"] = emotions.get(scene.purpose, "calm")
         if overlays:
             spec["overlays"] = overlays
         scene_specs.append(spec)
@@ -550,6 +562,10 @@ def _build_package(
         )
 
     metadata = dict(plan.metadata)
+    # A hand-written title/tags/caption in overrides.json beats generated copy.
+    custom = applied["overrides"].get("metadata")
+    if isinstance(custom, Mapping):
+        metadata.update({key: value for key, value in custom.items() if key in metadata})
     package: dict[str, Any] = {
         "schema_version": 1,
         "content_id": plan.content_id,
@@ -557,7 +573,7 @@ def _build_package(
         "topic": plan.topic,
         "platforms": list(applied["overrides"].get("platforms", ["instagram_reels", "youtube_shorts"])),
         "target_duration": plan.target_duration,
-        "format": {"resolution": f"{profile.width}x{profile.height}", "fps": profile.fps},
+        "format": {"resolution": f"{profile.width}x{profile.height}", "fps": profile.fps, "look": applied["overrides"].get("look", "noir" if fiction else "cinematic")},
         "voice": {"style": applied["overrides"].get("voice_style", "calm documentary narration")},
         "scenes": scene_specs,
         "assets": asset_specs,
@@ -574,7 +590,6 @@ def _build_package(
         "cover": {"frame_time": round(min(1.0, max(0.3, plan.target_duration * 0.05)), 2)},
         "metadata": metadata,
     }
-    voice_override = applied["overrides"].get("voice")
     if isinstance(voice_override, Mapping):
         package["voice"].update({key: value for key, value in voice_override.items() if isinstance(value, str)})
     hook_text = applied["overrides"].get("hook_text") or plan.hook_overlay

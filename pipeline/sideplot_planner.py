@@ -18,6 +18,8 @@ from typing import Any, Iterable, Mapping
 
 from core.config import SIDELPLOT_PROFILE, SideplotProfile
 from pipeline.artifacts import slugify
+from pipeline.social_metadata import _fit, _is_tag_word, _tokens
+from pipeline.title_ctr import MAX_TITLE_LEN, STRONG_HOOK_WORDS, select_best_title
 
 
 _SENTENCE_BREAK = re.compile(r"(?<=[.!?…])\s+")
@@ -298,10 +300,13 @@ def parse_script(text: str) -> tuple[ScriptBeat, ...]:
         pending_timecode = ""
         narration_lines = []
 
+    blank_seen = False
     for raw_line in lines:
         line = raw_line.strip()
         if not line:
+            blank_seen = True
             continue
+        was_blank, blank_seen = blank_seen, False
         timecode_match = _TIMECODE.match(line)
         if timecode_match:
             flush()
@@ -313,6 +318,9 @@ def parse_script(text: str) -> tuple[ScriptBeat, ...]:
             key = _ANNOTATION_KEYS[key_match.group(1).lower()]
             value = key_match.group(2).strip()
             if key == "narration":
+                # A VOICE line after a blank line opens a new beat, so each block keeps its own VISUAL.
+                if was_blank and narration_lines:
+                    flush()
                 narration_lines.append(value)
             elif key in {"visual", "sfx", "emphasis"}:
                 parts = [part.strip() for part in re.split(r"[/,|]", value) if part.strip()]
@@ -454,6 +462,11 @@ def plan_script(
             f"Estimated narration is {target_duration:.1f}s; the Sideplot minimum is {profile.min_duration_seconds:.0f}s."
         )
     resolved_id = _clean(content_id) or f"{slugify(resolved_topic, 40)}_{_script_digest(full_text)}"
+    # Series/part info drives the "(Part N)" title suffix and the "Part N of M"
+    # description line, so it is resolved once here and handed to _metadata.
+    display_series, plan_part, plan_total = _series_parts(
+        _clean(series) or profile.series, resolved_id, resolved_topic
+    )
     plan = ScriptPlan(
         content_id=resolved_id,
         topic=resolved_topic,
@@ -462,7 +475,9 @@ def plan_script(
         scenes=tuple(scenes),
         hook_overlay=scenes[0].text_overlay if scenes else "",
         emphasis_words=emphasis_words,
-        metadata=_metadata(resolved_topic, scenes, entities),
+        metadata=_metadata(
+            resolved_topic, scenes, entities, series=display_series, part=plan_part, total_parts=plan_total
+        ),
         retention=retention,
         authentic_audio_requests=tuple(
             f"{scene.scene_id}: {scene.narration}" for scene in scenes if scene.authentic_audio
@@ -925,32 +940,325 @@ def _retention_report(scenes: list[ScenePlan], profile: SideplotProfile) -> dict
     }
 
 
-def _metadata(topic: str, scenes: list[ScenePlan], entities: tuple[str, ...]) -> dict[str, Any]:
-    """Honest, specific platform copy derived from the script itself."""
-    hook = scenes[0].narration if scenes else topic
-    title = _clean(hook).rstrip(".")
-    if len(title) > 70:
-        title = title[:67].rstrip() + "…"
-    description = " ".join(_clean(scene.narration) for scene in scenes[:4])
-    fact = _short_fact(hook)
-    caption = f"{fact}. {_clean(hook).rstrip('.')}" if fact and any(c.isdigit() for c in fact) else _clean(hook).rstrip(".")
-    hashtags = []
-    for entity in entities:
-        slug = re.sub(r"[^A-Za-z0-9]+", "", entity)
-        if not slug or f"#{slug}" in hashtags:
+_TITLE_LIMIT = MAX_TITLE_LEN
+_DESCRIPTION_TAG_COUNT = 3
+
+# Words that slip past generic tag filters but still read as junk in a tag.
+_TAG_NOISE = frozenset({"behind", "alone", "away", "somebody", "around"})
+
+_SERIES_FRACTION = re.compile(r"^(?P<name>.*?)\s*(?P<part>\d+)\s*/\s*(?P<total>\d+)$")
+_PART_PATTERNS = (
+    re.compile(r"(?:\(\s*part\s*|(?<![a-z])part[\s_-])(\d{1,3})\)?\s*$", re.IGNORECASE),
+    re.compile(r"[\s_-]p\s?(\d{1,3})$", re.IGNORECASE),
+)
+
+_QUESTION_DEFAULT = "Tell me in the comments: what would you have done?"
+
+_DEFAULT_GENRE: tuple[str, dict[str, Any]] = (
+    "storytime",
+    {
+        "yt": ("story", "storytime"),
+        "ig": ("#storytime", "#shortstory", "#storytelling"),
+        "question": _QUESTION_DEFAULT,
+        "category": "mystery",
+        "fiction": False,
+        "display": "storytime",
+    },
+)
+
+# Small keyword map: which story worlds does the script itself name? A phrase
+# may contain spaces; matching is word-boundary based. Order breaks ties.
+_GENRE_LIBRARY: tuple[tuple[str, tuple[str, ...], dict[str, Any]], ...] = (
+    (
+        "horror",
+        (
+            "horror", "creepy", "scary", "terrifying", "terrified", "afraid", "scream", "screamed",
+            "screaming", "blood", "ghost", "ghosts", "haunted", "nightmare", "demon", "demonic",
+            "chilling", "eerie", "dread", "monster", "shadow", "shadows", "whisper", "whispers",
+            "footsteps", "unopened", "stalking", "stalker", "midnight", "timestamp", "tomorrow",
+            "possession", "possessed", "ritual", "curse", "knocking", "siren", "dripping",
+            "elevator", "haunting", "unsettling", "creeping",
+        ),
+        {
+            "yt": ("horror", "creepy", "scary story", "horror story"),
+            "ig": ("#creepystory", "#scarystories", "#horrorstorytime", "#storytime"),
+            "question": "Tell me in the comments: would you have done the same?",
+            "category": "shock",
+            "fiction": True,
+            "display": "horror",
+        },
+    ),
+    (
+        "true crime",
+        (
+            "murder", "murdered", "killer", "killers", "crime", "criminal", "criminals", "victim",
+            "victims", "kidnapped", "kidnapping", "stolen", "robbery", "burglary", "detective",
+            "homicide", "autopsy", "forensic", "alibi", "suspect", "interrogation",
+        ),
+        {
+            "yt": ("true crime", "crime", "cold case"),
+            "ig": ("#truecrime", "#crimestory", "#storytime"),
+            "question": "Tell me in the comments: what would you have done?",
+            "category": "mystery",
+            "fiction": False,
+            "display": "true crime",
+        },
+    ),
+    (
+        "sci-fi",
+        (
+            "alien", "aliens", "spaceship", "spacecraft", "ufo", "ufos", "extraterrestrial",
+            "wormhole", "dimension", "dimensions", "multiverse", "simulation", "simulated",
+            "robot", "robots", "android", "cyborg", "spacetime", "teleport", "interstellar",
+            "time travel", "future self", "alternate reality",
+        ),
+        {
+            "yt": ("sci-fi", "science fiction", "sci-fi story"),
+            "ig": ("#scifi", "#sciencefiction", "#scifistory", "#storytime"),
+            "question": "Tell me in the comments: would you have taken the risk?",
+            "category": "mystery",
+            "fiction": True,
+            "display": "sci-fi",
+        },
+    ),
+    (
+        "mystery",
+        (
+            "mystery", "mysterious", "strange", "vanished", "disappeared", "unexplained",
+            "unsolved", "enigma", "cryptic", "riddle", "supernatural", "paranormal", "legend",
+            "folklore",
+        ),
+        {
+            "yt": ("mystery", "unsolved", "strange story"),
+            "ig": ("#mystery", "#unsolvedmystery", "#strangestory", "#storytime"),
+            "question": "Tell me in the comments: what do you think really happened?",
+            "category": "mystery",
+            "fiction": False,
+            "display": "mystery",
+        },
+    ),
+)
+
+
+def _series_parts(series: str, content_id: str, topic: str) -> tuple[str, int | None, int | None]:
+    """Split trailing part info from a series string or a content id/topic.
+
+    ``'Photo From Tomorrow 3/10'`` yields the stripped series name with
+    ``part=3, total=10``; ``'(Part 3)'`` / ``'part-03'`` / ``'-p03'`` suffixes
+    on the content id or topic yield just the part. Without signals everything
+    falls back to the plain, unchanged values.
+    """
+    display = _clean(series)
+    part: int | None = None
+    total: int | None = None
+    fraction = _SERIES_FRACTION.match(display)
+    if fraction and int(fraction.group("total")):
+        part = int(fraction.group("part"))
+        total = int(fraction.group("total"))
+        display = fraction.group("name").strip()
+    if part is None:
+        for text in (_clean(content_id), _clean(topic)):
+            for pattern in _PART_PATTERNS:
+                match = pattern.search(text)
+                if match:
+                    part = int(match.group(1))
+                    break
+            if part is not None:
+                break
+    return display, part, total
+
+
+def _detect_genre(full_text: str) -> tuple[str, dict[str, Any]]:
+    """Detect the story world from the script's own words; default storytime."""
+    lowered = re.sub(r"\s+", " ", str(full_text or "").lower())
+    best_name, best_info = _DEFAULT_GENRE[0], _DEFAULT_GENRE[1]
+    best_hits = 0
+    for name, keywords, info in _GENRE_LIBRARY:
+        hits = sum(len(re.findall(rf"\b{re.escape(k)}\b", lowered)) for k in keywords)
+        if hits > best_hits:
+            best_name, best_info, best_hits = name, info, hits
+    return best_name, best_info
+
+
+def _theme_nouns(full_text: str, limit: int) -> tuple[str, ...]:
+    """Distinctive story nouns for tags; never stop-words, times or numbers."""
+    counts: dict[str, int] = {}
+    for word in _tokens(full_text):
+        if _is_tag_word(word) and word not in _TAG_NOISE:
+            counts[word] = counts.get(word, 0) + 1
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return tuple(word for word, _count in ranked[:limit])
+
+
+def _hook_is_flat(hook: str) -> bool:
+    """True when the hook has no hook word, number or question to pull clicks."""
+    text = hook.strip()
+    if not text or text.endswith("?"):
+        return False
+    if any(char.isdigit() for char in text):
+        return False
+    words = {word.lower() for word in _WORD.findall(text)}
+    return not bool(words & STRONG_HOOK_WORDS)
+
+
+def _platform_title(
+    hook: str, info: Mapping[str, Any], part: int | None
+) -> str:
+    """A <=60 char title cut on a word boundary, with '(Part N)' when needed."""
+    suffix = f" (Part {part})" if part else ""
+    limit = _TITLE_LIMIT - len(suffix)
+    text = _clean(hook)
+    if not text:
+        return suffix.strip()
+    stem = text.rstrip(".…!")
+    options: list[str] = []
+    for candidate in (text, f"{stem}?", f"{stem}..."):
+        fitted = _fit(candidate, limit)
+        if fitted and all(fitted.casefold() != other.casefold() for other in options):
+            options.append(fitted)
+    if not options:
+        return suffix.strip()
+    if _hook_is_flat(text) and len(options) > 1:
+        # A flat first line competes against an open-loop/question variant; a
+        # strong hook is kept untouched.
+        best, _score = select_best_title(options, info.get("category", "mystery"))
+    else:
+        best = options[0]
+    best = _fit(best, limit) or options[0]
+    return f"{best}{suffix}".strip()
+
+
+def _youtube_tags(nouns: tuple[str, ...], info: Mapping[str, Any]) -> list[str]:
+    """6-10 tags: story nouns first, then the genre, then discovery tags."""
+    tags: list[str] = []
+
+    def add(tag: str) -> None:
+        cleaned = re.sub(r"\s+", " ", str(tag).strip()).lower()
+        if not cleaned or cleaned in {"am", "pm"} or cleaned.isdigit() or len(cleaned) <= 2:
+            return
+        if cleaned not in tags:
+            tags.append(cleaned)
+
+    for word in nouns[:3]:
+        add(word)
+    for tag in info.get("yt", ()):  # genre tags, e.g. 'horror story'
+        add(tag)
+    for tag in ("shorts", "storytime"):  # discovery tags
+        add(tag)
+    for tag in ("scary story", "true story", "creepy", "mystery", "story"):
+        if len(tags) >= 6:
+            break
+        add(tag)
+    return tags[:10]
+
+
+def _instagram_hashtags(nouns: tuple[str, ...], info: Mapping[str, Any]) -> list[str]:
+    """5-8 lowercase tags: #reels, genre tags, story nouns, brand last."""
+    tags: list[str] = []
+
+    def add(tag: str) -> None:
+        slug = re.sub(r"[^A-Za-z0-9]+", "", str(tag)).lower()
+        if len(slug) <= 3:
+            return
+        if any(slug == existing[1:].lower() for existing in tags):
+            return
+        tags.append(f"#{slug}")
+
+    add("#reels")
+    for tag in info.get("ig", ()):
+        if str(tag).startswith("#"):
+            if len(tag) > 3 and tag.lower() not in {existing.lower() for existing in tags}:
+                tags.append(tag)
+        else:
+            add(tag)
+    for word in nouns[:2]:
+        add(word)
+    for tag in ("#storytime", "#viral", "#foryou"):
+        if len(tags) >= 5:
+            break
+        if tag not in tags:
+            tags.append(tag)
+    if len(tags) < 8 and "#sideplot" not in {existing.lower() for existing in tags}:
+        tags.append("#Sideplot")  # brand tag is an extra, always last.
+    return tags[:8]
+
+
+def _description_hashtags(ig_tags: list[str]) -> list[str]:
+    """Exactly three hashtags for the description's last line, #shorts first."""
+    tags: list[str] = ["#shorts"]
+    for tag in ig_tags:
+        if len(tags) >= _DESCRIPTION_TAG_COUNT:
+            break
+        if tag.lower() == "#reels":
             continue
-        # Only name the subject, not a capitalised word that started a sentence.
-        distinctive = any(char.isdigit() or char == "-" for char in entity) or len(entity.split()) > 1 or entity.lower() in topic.lower()
-        if distinctive:
-            hashtags.append(f"#{slug}")
-    if len(hashtags) < 3:
-        hashtags.append("#Sideplot")
-    alt = f"Vertical documentary short about {topic}, with narrated footage and on-screen captions."
+        if tag.lower() not in {existing.lower() for existing in tags}:
+            tags.append(tag)
+    for tag in ("#storytime", "#truestory", "#viral"):
+        if len(tags) >= _DESCRIPTION_TAG_COUNT:
+            break
+        if tag not in tags:
+            tags.append(tag)
+    return tags[:_DESCRIPTION_TAG_COUNT]
+
+
+def _series_line(series: str, part: int | None, total_parts: int | None) -> str:
+    """'Part N of M in the <series> series — follow so you don't miss soon.'"""
+    if part is None:
+        return ""
+    display = _clean(series)
+    if not display:
+        return ""
+    if total_parts:
+        return (
+            f"Part {part} of {total_parts} in the {display} series \u2014 "
+            f"follow so you don't miss the next one."
+        )
+    return f"Part {part} in the {display} series \u2014 follow so you don't miss the next one."
+
+
+def _metadata(
+    topic: str,
+    scenes: list[ScenePlan],
+    entities: tuple[str, ...],
+    series: str = "",
+    part: int | None = None,
+    total_parts: int | None = None,
+) -> dict[str, Any]:
+    """Honest, specific platform copy derived from the script itself."""
+    full_text = " ".join(scene.narration for scene in scenes) or str(topic or "")
+    hook = _SENTENCE_BREAK.split(_clean(full_text), maxsplit=1)[0] if scenes else _clean(topic)
+    genre_name, genre = _detect_genre(full_text)
+    display = genre.get("display") or genre_name
+    nouns = _theme_nouns(full_text, 5)
+
+    title = _platform_title(hook, genre, part)
+    ig_hashtags = _instagram_hashtags(nouns, genre)
+    question = genre.get("question") or _QUESTION_DEFAULT
+
+    parts = [hook or _clean(topic) or "A new Sideplot story."]
+    if nouns:
+        parts.append(f"A {display} short story about {', '.join(nouns[:3])}.")
+    else:
+        parts.append(f"A {display} short story.")
+    if genre.get("fiction"):
+        parts.append("A work of fiction.")
+    series_line = _series_line(_clean(series) or _clean(topic), part, total_parts)
+    if series_line:
+        parts.append(series_line)
+    parts.append(question)
+    parts.append(" ".join(_description_hashtags(ig_hashtags)))
+    description = "\n".join(part for part in parts if part)
+
+    caption = f"{hook}\n\n{question}" if hook else question
+    if len(caption) > 220:
+        caption = _fit(caption, 220)
+
+    alt = f"Vertical {display} short about {_clean(topic) or 'this story'}, narrated with on-screen captions."
     return {
         "youtube_title": title,
         "youtube_description": description,
-        "youtube_tags": [re.sub(r"\s+", " ", entity).strip() for entity in entities[:5]],
-        "instagram_caption": caption[:220],
-        "instagram_hashtags": hashtags[:4],
+        "youtube_tags": _youtube_tags(nouns, genre),
+        "instagram_caption": caption,
+        "instagram_hashtags": ig_hashtags,
         "instagram_alt_text": alt,
     }

@@ -764,8 +764,78 @@ def apply_zoom_to_frame(frame: np.ndarray, zoom_factor: float) -> np.ndarray:
     return result
 
 
+def _fit_durations_to_total(
+    durations: List[float],
+    total_duration: float,
+    min_dur: float,
+    max_dur: float,
+) -> List[float]:
+    """Scale durations so they sum to ``total_duration`` without overshooting.
+
+    While ``total_duration`` sits inside ``[n * min_dur, n * max_dur]`` every
+    clip stays inside the requested bounds: the scale factor is bisected until
+    the clamped sum matches the target.  Outside that range the target is
+    unreachable, so the durations are scaled proportionally instead of letting
+    the minimum clamp inflate the total.
+    """
+    count = len(durations)
+    if count == 0:
+        return []
+    total = max(0.0, float(total_duration))
+    if total <= 0.0:
+        return [0.0 for _ in durations]
+
+    raw_total = sum(max(0.0, float(duration)) for duration in durations)
+    if raw_total <= 0.0:
+        raw_total = float(count)
+        durations = [1.0 for _ in durations]
+
+    if total < count * min_dur or total > count * max_dur:
+        scale = total / raw_total
+        return [max(0.0, float(duration)) * scale for duration in durations]
+
+    low, high = 0.0, max(1e-6, total / raw_total)
+    for _ in range(64):
+        if sum(min(max_dur, max(min_dur, d * high)) for d in durations) >= total:
+            break
+        high *= 2.0
+    for _ in range(200):
+        mid = (low + high) / 2.0
+        planned = sum(min(max_dur, max(min_dur, d * mid)) for d in durations)
+        if planned < total:
+            low = mid
+        else:
+            high = mid
+
+    fitted = [min(max_dur, max(min_dur, d * high)) for d in durations]
+
+    # Bisection leaves a sub-microsecond residual; hand it to clips that still
+    # have room so the caller can rely on an exact sum.
+    residual = total - sum(fitted)
+    if abs(residual) > 1e-12:
+        order = sorted(
+            range(count),
+            key=lambda index: fitted[index],
+            reverse=residual < 0,
+        )
+        for index in order:
+            room = (
+                max_dur - fitted[index] if residual > 0
+                else fitted[index] - min_dur
+            )
+            if room <= 0.0:
+                continue
+            delta = residual if abs(residual) <= room else room
+            fitted[index] = min(max_dur, max(min_dur, fitted[index] + delta))
+            residual -= delta
+            if abs(residual) <= 1e-12:
+                break
+    return fitted
+
+
 def calculate_viral_pacing(total_duration: float, num_clips: int,
-                           pacing_preset: Optional[dict] = None) -> List[float]:
+                           pacing_preset: Optional[dict] = None,
+                           rng=None) -> List[float]:
     """
     Calculate clip durations with viral pacing - faster cuts in first half,
     slightly longer for emotional climax in second half.
@@ -775,13 +845,19 @@ def calculate_viral_pacing(total_duration: float, num_clips: int,
         num_clips: Number of clips to distribute
         pacing_preset: Category-specific pacing preset (from pacing_config);
             falls back to VIRAL_CONFIG defaults when None
+        rng: Random source (module or ``random.Random``); pass a seeded
+            ``random.Random`` for reproducible pacing
     
     Returns:
-        List of durations for each clip
+        List of durations for each clip; the durations sum to ``total_duration``.
     """
-    if num_clips <= 1:
-        return [total_duration]
-    
+    if num_clips <= 0:
+        return []
+    if num_clips == 1:
+        return [max(0.0, float(total_duration))]
+
+    generator = rng if rng is not None else random
+
     # Pacing presets are also override-only.  Merge against the complete
     # defaults so callers can safely provide only the values they need.
     cfg = dict(VIRAL_CONFIG)
@@ -799,24 +875,21 @@ def calculate_viral_pacing(total_duration: float, num_clips: int,
         if i < midpoint:
             # First half: faster cuts with some randomness
             base_dur = first_half_pace
-            dur = base_dur + random.uniform(-0.3, 0.3)
+            dur = base_dur + generator.uniform(-0.3, 0.3)
         else:
             # Second half: slightly longer for climax buildup
             base_dur = second_half_pace
-            dur = base_dur + random.uniform(-0.4, 0.4)
+            dur = base_dur + generator.uniform(-0.4, 0.4)
         
         dur = max(min_dur, min(max_dur, dur))
         durations.append(dur)
     
-    # Normalize to match total duration
-    total_planned = sum(durations)
-    scale = total_duration / total_planned
-    durations = [d * scale for d in durations]
-    
-    # Ensure minimum duration constraints
-    durations = [max(min_dur, d) for d in durations]
-    
-    return durations
+    return _fit_durations_to_total(
+        durations,
+        float(total_duration),
+        min_dur,
+        max_dur,
+    )
 
 
 ACCENT_RED = (220, 40, 40, 230)        # Variant A: high-contrast red
@@ -1830,6 +1903,16 @@ def assemble_advanced_video(
     category = getattr(story_output, "content_category", "mystery")
     pacing_preset = get_pacing_preset(category)
     timeline_beats = tuple(getattr(edit_timeline, "beats", ()) or ())
+    if clips and len(timeline_beats) > len(clips):
+        # Retention sub-beats outnumber clips: merge consecutive beats into one
+        # per clip (first beat's effect/transition) so the clips still cover the audio.
+        from dataclasses import replace
+        cuts = [round(k * len(timeline_beats) / len(clips)) for k in range(len(clips) + 1)]
+        timeline_beats = tuple(
+            replace(timeline_beats[a], end=timeline_beats[b - 1].end)
+            for a, b in zip(cuts, cuts[1:])
+            if b > a
+        )
     reveal_beat = next(
         (
             beat

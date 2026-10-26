@@ -124,6 +124,19 @@ def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False, 
     return resolved, manifest
 
 
+def _delivery_script(package: dict[str, Any], text: str, style_tag: str) -> str:
+    """The narration with a Fish delivery cue wherever a scene's emotion changes."""
+    scenes = package.get("scenes", [])
+    if " ".join(s["narration"] for s in scenes) != text:
+        return f"[{style_tag}] {text}"
+    parts, previous = [], None
+    for scene in scenes:
+        tag = scene.get("emotion") or style_tag
+        parts.append(scene["narration"] if tag == previous else f"[{tag}] {scene['narration']}")
+        previous = tag
+    return " ".join(parts)
+
+
 def _tts_segment(text: str, destination: Path, package: dict[str, Any], *, force: bool) -> tuple[Path, float, bool]:
     from pipeline.audio.openrouter_tts import OpenRouterTTSConfig, OpenRouterTTSProvider, measure_audio_duration
     voice_cfg = package.get("voice", {})
@@ -135,8 +148,8 @@ def _tts_segment(text: str, destination: Path, package: dict[str, Any], *, force
     config = OpenRouterTTSConfig(model=voice_cfg.get("model", environment.model), voice=voice_cfg.get("voice", environment.voice), response_format=environment.response_format, timeout_seconds=environment.timeout_seconds, reference_audio=reference, reference_text=voice_cfg.get("reference_text", environment.reference_text))
     requested_style = str(voice_cfg.get("style", "calm documentary")).casefold()
     style_tag = next((tag for tag in ("calm", "neutral", "serious", "whispering") if tag in requested_style), "calm")
-    spoken_input = f"[{style_tag}] {text}"
-    key = hashlib.sha256(json.dumps([text, config.model, config.voice, style_tag, reference_hash, config.reference_text, config.response_format], ensure_ascii=False).encode()).hexdigest()
+    spoken_input = _delivery_script(package, text, style_tag)
+    key = hashlib.sha256(json.dumps([spoken_input, config.model, config.voice, style_tag, reference_hash, config.reference_text, config.response_format], ensure_ascii=False).encode()).hexdigest()
     output = destination / f"{key}.{config.response_format}"
     if output.is_file() and not force:
         try:
@@ -363,7 +376,12 @@ def _write_ass(
 
 
 _XFADE_SECONDS = 0.2
-_XFADE_CYCLE = ("fade", "fadeblack", "smoothleft", "fade", "smoothright")
+# One grade over every shot makes mismatched stock read as a single film.
+_LOOKS = {
+    "cinematic": "eq=contrast=1.07:saturation=0.92:brightness=-0.01,colorbalance=rs=-0.03:bs=0.05:rh=0.04:bh=-0.03,vignette=PI/5",
+    "noir": "eq=contrast=1.12:saturation=0.72:brightness=-0.03:gamma=0.95,colorbalance=rs=-0.05:bs=0.07:rh=0.03:bh=-0.04,vignette=PI/4,noise=alls=5:allf=t",
+    "none": "",
+}
 
 
 def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], assets: dict[str, Path], work: Path, duration: float) -> Path:
@@ -379,6 +397,7 @@ def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], asset
         render_length = length + (_XFADE_SECONDS if index < len(scenes) - 1 else 0.0)
         is_image = source.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
         filters = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1,format=yuv420p"
+        look = _LOOKS.get(str(package.get("format", {}).get("look", "cinematic")), _LOOKS["cinematic"])
         motion_type = spec.get("visual_motion", "slow_zoom")
         if motion_type == "static":
             motion_type = "slow_zoom"  # frozen stills read as a slideshow
@@ -389,6 +408,8 @@ def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], asset
             else:
                 motion = f"{scale},crop=1080:1920:x='(in_w-out_w)*on/{max(1, round(render_length * 30))}':y=(in_h-out_h)/2,fps=30"
             filters = motion + ",setsar=1,format=yuv420p"
+        if look:
+            filters += f",{look},format=yuv420p"
         command = ["ffmpeg", "-y", "-v", "error"]
         if is_image:
             command += ["-loop", "1", "-framerate", "30", "-i", str(source)]
@@ -404,8 +425,9 @@ def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], asset
     graph, offset, last = [], 0.0, "[0:v]"
     for k in range(1, len(segments)):
         offset += lengths[k - 1]
-        hard = scenes[k - 1].get("transition") == "hard_cut"
-        name = _XFADE_CYCLE[(k - 1) % len(_XFADE_CYCLE)]
+        # Cuts are the default rhythm; only an explicit fade gets a dissolve.
+        hard = scenes[k - 1].get("transition", "cut") in {"hard_cut", "cut"}
+        name = "fade"
         span = 0.04 if hard else _XFADE_SECONDS
         label = f"[x{k}]"
         graph.append(f"{last}[{k}:v]xfade=transition={name}:duration={span}:offset={offset:.3f}{label}")
@@ -715,9 +737,16 @@ def run_sideplot(
         for scene in scenes:
             if abs(scene["duration_hint_delta"]) > 1:
                 report["warnings"].append(f"Scene {scene['id']} duration hint differs from measured narration by {scene['duration_hint_delta']:+.1f}s.")
+            span = scene["end"] - scene["start"]
+            kept = []
             for overlay in scene["overlays"]:
-                if float(overlay.get("end", 1.5)) > scene["end"] - scene["start"]:
-                    raise ValueError(f"Scene {scene['id']} overlay extends past its measured scene")
+                # Measured narration can run shorter than the estimate: trim the overlay to the scene, drop it if too short to read.
+                end = min(float(overlay.get("end", 1.5)), span)
+                if end - float(overlay.get("start", 0.0)) < 0.4:
+                    report["warnings"].append(f"Scene {scene['id']} overlay dropped: scene too short.")
+                    continue
+                kept.append({**overlay, "end": end})
+            scene["overlays"] = kept
         _resolve_audio_events(package, scenes, duration, assets)
         if package.get("loop", {}).get("enabled"):
             loop_events = [event for event in package["sound_design"].get("source_events", []) if event.get("loop")]
