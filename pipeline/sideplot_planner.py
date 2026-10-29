@@ -872,6 +872,12 @@ def _holds(narration: str, purpose: str, index: int, total: int) -> tuple[float,
         return 0.0, 0.45
     if trailing_pause and purpose in {"turn", "reveal"}:
         return 0.25, 0.0
+    # A beat of silence lets a reveal land; without it every line runs straight into the next.
+    if purpose == "reveal" and index < total - 1:
+        return 0.3, 0.0
+    # The cliffhanger line ("Come back tonight") is a silent beat before the payoff question.
+    if purpose == "escalation" and index == total - 2:
+        return 0.0, 0.5
     return 0.0, 0.0
 
 
@@ -1235,20 +1241,22 @@ def _metadata(
     ig_hashtags = _instagram_hashtags(nouns, genre)
     question = genre.get("question") or _QUESTION_DEFAULT
 
-    parts = [hook or _clean(topic) or "A new Sideplot story."]
+    # YouTube description: hook + series line + story context + question, with its own hashtags.
+    yt_parts = [hook or _clean(topic) or "A new Sideplot story."]
     if nouns:
-        parts.append(f"A {display} short story about {', '.join(nouns[:3])}.")
+        yt_parts.append(f"A {display} short story about {', '.join(nouns[:3])}.")
     else:
-        parts.append(f"A {display} short story.")
+        yt_parts.append(f"A {display} short story.")
     if genre.get("fiction"):
-        parts.append("A work of fiction.")
+        yt_parts.append("A work of fiction.")
     series_line = _series_line(_clean(series) or _clean(topic), part, total_parts)
     if series_line:
-        parts.append(series_line)
-    parts.append(question)
-    parts.append(" ".join(_description_hashtags(ig_hashtags)))
-    description = "\n".join(part for part in parts if part)
+        yt_parts.append(series_line)
+    yt_parts.append(question)
+    yt_parts.append(" ".join(_description_hashtags(ig_hashtags)))
+    description = "\n".join(part for part in yt_parts if part)
 
+    # Instagram caption: hook + question only, trimmed to 220. No description duplication.
     caption = f"{hook}\n\n{question}" if hook else question
     if len(caption) > 220:
         caption = _fit(caption, 220)

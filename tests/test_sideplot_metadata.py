@@ -216,6 +216,20 @@ class RegressionTests(unittest.TestCase):
         self.assertIn("Part 2 in the", plan.metadata["youtube_description"])
 
 
+class AdditionalVerificationTests(unittest.TestCase):
+    def test_youtube_description_differs_from_instagram_caption(self):
+        metadata = _metadata("topic", REGRESSION_SCENES, ())
+        self.assertNotEqual(metadata["youtube_description"], metadata["instagram_caption"])
+
+    def test_instagram_caption_length(self):
+        metadata = _metadata("topic", REGRESSION_SCENES, ())
+        self.assertLessEqual(len(metadata["instagram_caption"]), 220)
+
+    def test_youtube_description_has_hashtags(self):
+        metadata = _metadata("topic", REGRESSION_SCENES, ())
+        self.assertIn("#shorts", metadata["youtube_description"].splitlines()[-1])
+
+
 if __name__ == "__main__":
     unittest.main()
 

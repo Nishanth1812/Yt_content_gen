@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pipeline.sideplot_runner import _LOOKS, _delivery_script
+from pipeline.sideplot_runner import _LOOKS, _delivery_script, _motion_filter
 from pipeline.sideplot_series import _providers_for, _publish
 
 
@@ -40,6 +40,25 @@ class SeriesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MotionFilterTests(unittest.TestCase):
+    def test_zoompan_d_equals_frames_and_not_hardcoded_to_1(self):
+        out = _motion_filter("slow_zoom", "setup", 2, 5)
+        self.assertIn(":d=5:", out)
+        self.assertNotIn("d=1:", out)
+
+    def test_turn_returns_crop_shake_no_zoompan(self):
+        out = _motion_filter("slow_zoom", "turn", 0, 10)
+        self.assertNotIn("zoompan", out)
+        self.assertIn("sin", out)
+        self.assertIn("crop=1080:1920:", out)
+
+    def test_slow_pan_direction_alternates_with_index_parity(self):
+        even = _motion_filter("slow_pan", "setup", 0, 30)
+        odd = _motion_filter("slow_pan", "setup", 1, 30)
+        self.assertIn("(in_w-out_w)*n/30", even)
+        self.assertIn("(in_w-out_w)*(1-n/30)", odd)
 
 
 class SeriesOverridesTests(unittest.TestCase):

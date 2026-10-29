@@ -45,7 +45,10 @@ _SFX_RECIPES: dict[str, str] = {
 
 # Fish Audio delivery cue per story beat; fiction gets a real emotional arc, documentary stays level.
 _EMOTION_BY_PROFILE: dict[str, dict[str, str]] = {
-    "story": {"hook": "serious", "setup": "calm", "escalation": "worried", "turn": "scared", "reveal": "whispering", "reframe": "sad", "payoff": "serious"},
+    "story": {
+        "hook": "hushed, curious", "setup": "low, conversational", "escalation": "uneasy, quickening",
+        "turn": "sharp, alarmed", "reveal": "whispering, dread", "reframe": "quiet, haunted", "payoff": "flat, chilling",
+    },
     "documentary": {"hook": "serious", "reveal": "serious", "payoff": "serious"},
 }
 
@@ -483,6 +486,7 @@ def _build_package(
             "duration_hint": scene.estimated_duration,
             "visual_asset_id": asset.asset_id,
             "transition": scene.transition,
+            "purpose": scene.purpose,
         }
         if scene.motion != "static" or asset.media_type == "image":
             spec["visual_motion"] = scene.motion if asset.media_type == "image" else "static"

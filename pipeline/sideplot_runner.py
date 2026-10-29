@@ -168,12 +168,13 @@ def _split_narration(full_audio: Path, texts: list[str], out_dir: Path) -> list[
         seg = AudioSegment.from_file(handle).set_frame_rate(48000).set_channels(2)
     total = len(seg)
     weights = [len(t) + 1 for t in texts]
-    gaps = [(a + b) // 2 for a, b in detect_silence(seg, min_silence_len=80, silence_thresh=seg.dBFS - 16)]
+    gaps = [((a + b) // 2, b - a) for a, b in detect_silence(seg, min_silence_len=80, silence_thresh=seg.dBFS - 16)]
     bounds, acc = [0], 0
     for weight in weights[:-1]:
         acc += weight
         ideal = round(total * acc / sum(weights))
-        near = min((g for g in gaps if abs(g - ideal) <= 450), key=lambda g: abs(g - ideal), default=ideal)
+        # The longest pause near the estimate is the sentence break; a short one is just a breath inside a line.
+        near = max(((g, n) for g, n in gaps if abs(g - ideal) <= 600), key=lambda gn: gn[1] - abs(gn[0] - ideal) / 4, default=(ideal, 0))[0]
         # shortcut: proportional+silence snapping, no forced alignment; upgrade if a boundary lands mid-word
         bounds.append(near if near - bounds[-1] >= 300 and total - near >= 300 else ideal)
     bounds.append(total)
@@ -202,7 +203,7 @@ def _timeline(package: dict[str, Any], narration: list[tuple[Path, float]]) -> t
         hold = float(spec.get("hold_after", 0))
         explicit_end = float(spec["end"]) if spec.get("end") is not None else None
         visual_end = explicit_end if explicit_end is not None else end + hold
-        scenes.append({"id": spec["id"], "start": start, "narration_end": end, "end": visual_end, "narration": spec["narration"], "visual_asset_id": spec["visual_asset_id"], "duration_hint": float(spec["duration_hint"]), "duration_hint_delta": round(float(spec["duration_hint"]) - speech_duration, 2), "transition": spec.get("transition", "cut"), "visual_motion": spec.get("visual_motion", "slow_zoom"), "overlays": spec.get("overlays", []), "narration_path": str(audio_path)})
+        scenes.append({"id": spec["id"], "start": start, "narration_end": end, "end": visual_end, "narration": spec["narration"], "visual_asset_id": spec["visual_asset_id"], "duration_hint": float(spec["duration_hint"]), "duration_hint_delta": round(float(spec["duration_hint"]) - speech_duration, 2), "transition": spec.get("transition", "cut"), "purpose": spec.get("purpose", "setup"), "visual_motion": spec.get("visual_motion", "slow_zoom"), "overlays": spec.get("overlays", []), "narration_path": str(audio_path)})
         cursor = visual_end
     if cursor > SIDELPLOT_PROFILE.max_duration_seconds:
         raise ValueError(
@@ -239,6 +240,7 @@ def _resolve_audio_events(package: dict[str, Any], scenes: list[dict[str, Any]],
 
 def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: dict[str, Path], duration: float, output: Path, narration_output: Path | None = None) -> Path:
     from pydub import AudioSegment
+    from pydub.effects import compress_dynamic_range
     mix = AudioSegment.silent(duration=round(duration * 1000), frame_rate=48000).set_channels(2)
     narration_bus = AudioSegment.silent(duration=round(duration * 1000), frame_rate=48000).set_channels(2)
     for scene in scenes:
@@ -246,6 +248,8 @@ def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: di
             clip = AudioSegment.from_file(source_file).set_frame_rate(48000).set_channels(2)
         at = round(scene["start"] * 1000)
         narration_bus = narration_bus.overlay(clip, position=at)
+    # Cut rumble, then level the voice so whispers stay audible next to the loud lines.
+    narration_bus = compress_dynamic_range(narration_bus.high_pass_filter(80), threshold=-22.0, ratio=3.0, attack=5.0, release=60.0)
     sound = package.get("sound_design", {})
     bed = AudioSegment.silent(duration=len(mix), frame_rate=48000).set_channels(2)
     for event in sound.get("source_events", []):
@@ -377,39 +381,55 @@ def _write_ass(
 
 _XFADE_SECONDS = 0.2
 # One grade over every shot makes mismatched stock read as a single film.
+# Turns and reveals go colder and harder so the grade itself marks the escalation.
+_TENSION = "eq=contrast=1.1:saturation=0.8:brightness=-0.03,colorbalance=bs=0.04:bm=0.03"
+_J_CUT_SECONDS = 0.12  # the picture changes just before the voice, the way an editor cuts dialogue
 _LOOKS = {
-    "cinematic": "eq=contrast=1.07:saturation=0.92:brightness=-0.01,colorbalance=rs=-0.03:bs=0.05:rh=0.04:bh=-0.03,vignette=PI/5",
+    "cinematic": "eq=contrast=1.07:saturation=0.92:brightness=-0.01,colorbalance=rs=-0.03:bs=0.05:rh=0.04:bh=-0.03,vignette=PI/5,noise=alls=3:allf=t",
     "noir": "eq=contrast=1.12:saturation=0.72:brightness=-0.03:gamma=0.95,colorbalance=rs=-0.05:bs=0.07:rh=0.03:bh=-0.04,vignette=PI/4,noise=alls=5:allf=t",
     "none": "",
 }
 
 
+def _motion_filter(motion: str, purpose: str, index: int, frames: int) -> str:
+    """Ken Burns on a 1.5x upscale so zoompan has sub-pixel room; direction alternates scene to scene."""
+    up = "scale=1620:2880:force_original_aspect_ratio=increase,crop=1620:2880"
+    if purpose == "turn":  # handheld shake, no zoom
+        return "scale=1200:2134:force_original_aspect_ratio=increase,crop=1080:1920:x='60+9*sin(n*1.9)':y='107+9*cos(n*2.3)'"
+    if motion == "slow_pan":
+        direction = "(in_w-out_w)*n/%d" % frames if index % 2 == 0 else "(in_w-out_w)*(1-n/%d)" % frames
+        return f"scale=1200:2134:force_original_aspect_ratio=increase,crop=1080:1920:x='{direction}':y=(in_h-out_h)/2"
+    peak = 1.22 if purpose == "reveal" else 1.1
+    step = (peak - 1) / max(1, frames)
+    zoom = f"min(zoom+{step:.6f},{peak})" if (index % 2 == 0 or purpose == "reveal") else f"if(eq(on,0),{peak},max(zoom-{step:.6f},1.0))"
+    return f"{up},zoompan=z='{zoom}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=30"
+
+
 def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], assets: dict[str, Path], work: Path, duration: float) -> Path:
     segments: list[Path] = []
     lengths: list[float] = []
+    look = _LOOKS.get(str(package.get("format", {}).get("look", "cinematic")), _LOOKS["cinematic"])
     for index, scene in enumerate(scenes):
         spec = next(s for s in package["scenes"] if s["id"] == scene["id"])
         source = assets[scene["visual_asset_id"]]
         target = work / f"scene_{index:03d}.mp4"
         length = scene["end"] - scene["start"]
         lengths.append(length)
-        # Every scene but the last runs on under the next dissolve.
-        render_length = length + (_XFADE_SECONDS if index < len(scenes) - 1 else 0.0)
+        # Every scene runs on under the next dissolve, and later scenes start early for the J-cut.
+        render_length = length + (_XFADE_SECONDS if index < len(scenes) - 1 else 0.0) + (_J_CUT_SECONDS if index else 0.0)
         is_image = source.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
+        purpose = scene.get("purpose", "setup")
         filters = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1,format=yuv420p"
-        look = _LOOKS.get(str(package.get("format", {}).get("look", "cinematic")), _LOOKS["cinematic"])
         motion_type = spec.get("visual_motion", "slow_zoom")
         if motion_type == "static":
             motion_type = "slow_zoom"  # frozen stills read as a slideshow
-        if motion_type in {"slow_zoom", "slow_pan"} and is_image:
-            scale = "scale=1200:2134:force_original_aspect_ratio=increase"
-            if motion_type == "slow_zoom":
-                motion = f"{scale},crop=1080:1920:x=(in_w-out_w)/2:y=(in_h-out_h)/2,zoompan=z='min(zoom+0.0004,1.08)':d=1:s=1080x1920:fps=30,trim=duration={render_length:.3f},setpts=PTS-STARTPTS"
-            else:
-                motion = f"{scale},crop=1080:1920:x='(in_w-out_w)*on/{max(1, round(render_length * 30))}':y=(in_h-out_h)/2,fps=30"
-            filters = motion + ",setsar=1,format=yuv420p"
+        if is_image and (motion_type in {"slow_zoom", "slow_pan"} or purpose == "turn"):
+            frames = max(1, round(render_length * 30))
+            filters = _motion_filter(motion_type, purpose, index, frames) + (",trim=duration=%.3f,setpts=PTS-STARTPTS" % render_length) + ",fps=30,setsar=1,format=yuv420p"
         if look:
             filters += f",{look},format=yuv420p"
+        if purpose in {"turn", "reveal"} and look:
+            filters += f",{_TENSION},format=yuv420p"
         command = ["ffmpeg", "-y", "-v", "error"]
         if is_image:
             command += ["-loop", "1", "-framerate", "30", "-i", str(source)]
@@ -425,15 +445,15 @@ def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], asset
     graph, offset, last = [], 0.0, "[0:v]"
     for k in range(1, len(segments)):
         offset += lengths[k - 1]
-        # Cuts are the default rhythm; only an explicit fade gets a dissolve.
         hard = scenes[k - 1].get("transition", "cut") in {"hard_cut", "cut"}
-        name = "fade"
-        span = 0.04 if hard else _XFADE_SECONDS
+        # A reveal arrives out of black; everything else is a straight cut unless the script asked for a fade.
+        dip = scenes[k].get("purpose") == "reveal"
+        name, span = ("fadeblack", 0.25) if dip else ("fade", 0.04 if hard else _XFADE_SECONDS)
         label = f"[x{k}]"
-        graph.append(f"{last}[{k}:v]xfade=transition={name}:duration={span}:offset={offset:.3f}{label}")
+        graph.append(f"{last}[{k}:v]xfade=transition={name}:duration={span}:offset={max(0.0, offset - _J_CUT_SECONDS):.3f}{label}")
         last = label
     inputs = [arg for seg in segments for arg in ("-i", str(seg))]
-    _run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", ";".join(graph), "-map", last, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", "-r", "30", "-movflags", "+faststart", str(raw)])
+    _run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", ";".join(graph), "-map", last, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", "-r", "30", "-t", f"{duration:.3f}", "-movflags", "+faststart", str(raw)])
     return raw
 
 
