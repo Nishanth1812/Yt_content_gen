@@ -29,7 +29,9 @@ class SideplotIntegrationTests(unittest.TestCase):
         # maximum (SideplotProfile.max_duration_seconds). The first four keep
         # their original running order so "But sometimes" still lands at 10s.
         scene_lengths = [3, 3, 4, 2, 3, 4, 3, 4]
-        # One TTS take is sliced by character weight, so fixture line lengths follow it.
+        # Narration is synthesised per scene (the production default), so each
+        # fixture line gets its own measured duration; the values still follow
+        # character weight so the caption/timeline assertions stay exact.
         voice_durations = {line: (len(line) + 1) * 27.0 / sum(len(x) + 1 for x in lines) for line in lines}
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -79,9 +81,12 @@ class SideplotIntegrationTests(unittest.TestCase):
             calls = []
 
             def local_voice(provider, text, out):
+                # One synthesis call per scene, in scene order: give each call the
+                # duration the fixture assigns to that line.
                 calls.append(text.split("] ", 1)[-1])
+                duration = voice_durations[lines[min(len(calls) - 1, len(lines) - 1)]]
                 out.parent.mkdir(parents=True, exist_ok=True)
-                take = sum((generators.Sine(220).to_audio_segment(duration=round(d * 1000) - 150).apply_gain(-24) + AudioSegment.silent(duration=150) for d in voice_durations.values()), AudioSegment.empty())
+                take = generators.Sine(220).to_audio_segment(duration=round(duration * 1000) - 150).apply_gain(-24) + AudioSegment.silent(duration=150)
                 with take.export(out, format="wav"):
                     pass
                 return TTSResult(out, len(take) / 1000, "fixture", "fixture")
@@ -94,7 +99,7 @@ class SideplotIntegrationTests(unittest.TestCase):
                 run_dir = next((output_root / "uvb76-fixture").iterdir())
                 run_id = run_dir.name
                 output = run_sideplot(package_path, output_root=output_root, resume_run_id=run_id)
-            self.assertEqual(len(calls), 1, "one narration take, reused from cache on resume")
+            self.assertEqual(len(calls), 8, "one narration segment per scene, all reused from cache on resume")
 
             self.assertEqual(sorted(path.name for path in output.glob("*.mp4")), ["master.mp4"])
             self.assertTrue(all((output / name).is_file() for name in ("cover.jpg", "metadata.json", "asset_manifest.json", "build_report.json", "qa_report.json", "edl.json", "captions.srt", "script.txt")))

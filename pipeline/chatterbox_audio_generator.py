@@ -3,6 +3,7 @@ Chatterbox TTS Audio Generator - High-quality voice synthesis with CPU support.
 Uses Chatterbox Turbo TTS model with automatic fallback to edge-tts.
 """
 import contextlib
+from functools import lru_cache
 import io
 import logging
 import os
@@ -40,16 +41,16 @@ def _quiet_third_party_output():
 # Voice profiles mapping archetypes to voice characteristics
 # v6.0: EMOTIONAL HUMAN-LIKE VOICE (higher exaggeration = more expressive)
 VOICE_PROFILES = {
-    "Unsettling Mystery": {"style": "suspenseful", "exaggeration": 0.48, "cfg_weight": 0.52},
-    "Reddit Confession": {"style": "confessional", "exaggeration": 0.52, "cfg_weight": 0.52},
-    "Dark Psychology": {"style": "measured", "exaggeration": 0.43, "cfg_weight": 0.50},
-    "Shocking Reveal": {"style": "urgent", "exaggeration": 0.58, "cfg_weight": 0.56},
+    "Unsettling Mystery": {"style": "suspenseful", "exaggeration": 0.38, "cfg_weight": 0.50},
+    "Reddit Confession": {"style": "confessional", "exaggeration": 0.65, "cfg_weight": 0.55},
+    "Dark Psychology": {"style": "measured", "exaggeration": 0.32, "cfg_weight": 0.48},
+    "Shocking Reveal": {"style": "urgent", "exaggeration": 0.72, "cfg_weight": 0.60},
     "Controversial Take": {"style": "assertive", "exaggeration": 0.50, "cfg_weight": 0.52},
     "Social Commentary": {"style": "reflective", "exaggeration": 0.44, "cfg_weight": 0.49},
     "Motivational Switch": {"style": "determined", "exaggeration": 0.54, "cfg_weight": 0.55},
     "You Won't Believe This": {"style": "urgent", "exaggeration": 0.60, "cfg_weight": 0.58},
     "Conspiracy Spiral": {"style": "paranoid", "exaggeration": 0.56, "cfg_weight": 0.55},
-    "Creepy Personal Story": {"style": "eerie", "exaggeration": 0.50, "cfg_weight": 0.52},
+    "Creepy Personal Story": {"style": "eerie", "exaggeration": 0.42, "cfg_weight": 0.52},
 }
 
 DEFAULT_PROFILE = {
@@ -258,6 +259,11 @@ class ChatterboxAudioGenerator:
                 raise
 
 
+@lru_cache(maxsize=None)
+def _generator(device: str) -> ChatterboxAudioGenerator:
+    return ChatterboxAudioGenerator(device=device)
+
+
 def generate_chatterbox_audio(
     text: str,
     archetype_name: str,
@@ -278,7 +284,7 @@ def generate_chatterbox_audio(
     Returns:
         Duration of generated audio in seconds
     """
-    generator = ChatterboxAudioGenerator(device="cpu")
+    generator = _generator("cpu")
     
     if force_fallback:
         print("      Using edge-tts (fallback mode)...")
@@ -299,21 +305,15 @@ def generate_chatterbox_audio(
 
 def apply_audio_post_processing(input_path: str, output_path: str) -> str:
     """
-    v6.1 TTS-OPTIMIZED MASTERING CHAIN - Clean, artifact-free audio
-    
-    - Gentle low/highpass to remove rumble and harshness
-    - Wide-Q shelving EQ for natural tone shaping
-    - De-ess at 7.5kHz to tame sibilants
-    - Light compression with smooth release
-    - Loudness normalization at -13 LUFS
-    - Clean limiter for peak control
-    
-    Args:
-        input_path: Path to raw TTS audio
-        output_path: Path for mastered audio
-        
-    Returns:
-        Path to mastered audio
+    Minimal broadcast chain for already-clean TTS audio.
+
+    - Highpass at 100 Hz to remove room rumble
+    - Light 2.5:1 compression to even out the delivery
+    - Loudness normalisation at -16 LUFS (true peak -2 dB)
+    - Peak limiter
+
+    No tone shaping is applied on purpose: multi-band EQ plus de-essing added
+    an audible "processed podcast" sheen that made the voice read as synthetic.
     """
     import subprocess
     
@@ -338,29 +338,12 @@ def apply_audio_post_processing(input_path: str, output_path: str) -> str:
         return False
 
     try:
-        premium_chain = (
-            'highpass=f=80,'
-            'lowpass=f=14000,'
-            'equalizer=f=100:t=q:w=2:g=3,'
-            'equalizer=f=250:t=q:w=2:g=-2,'
-            'equalizer=f=2500:t=q:w=2:g=2,'
-            'equalizer=f=5000:t=q:w=2:g=1,'
-            'equalizer=f=7500:t=q:w=2:g=-3,'
-            'acompressor=threshold=-20dB:ratio=4:attack=5:release=70:knee=6:makeup=2,'
-            'loudnorm=I=-13:LRA=5:TP=-1.5,'
-            'alimiter=limit=0.92:attack=1:release=50'
-        )
+        premium_chain = 'highpass=f=100,acompressor=threshold=-24dB:ratio=2.5:attack=8:release=100:knee=4,loudnorm=I=-16:LRA=7:TP=-2.0,alimiter=limit=0.794:attack=5:release=50'
         if run_chain(premium_chain, "      Broadcast mastering applied"):
             return output_path
 
-        fallback_chain = (
-            'highpass=f=80,'
-            'lowpass=f=14000,'
-            'equalizer=f=2500:t=q:w=2:g=1.5,'
-            'equalizer=f=7500:t=q:w=2:g=-3,'
-            'acompressor=threshold=-20dB:ratio=3.5:attack=5:release=80,'
-            'loudnorm=I=-13:LRA=6:TP=-2'
-        )
+        # A filter-specific failure can still be salvaged with the bare minimum.
+        fallback_chain = 'highpass=f=100,loudnorm=I=-16:LRA=7:TP=-2.0'
         if run_chain(fallback_chain, "      Fallback mastering applied"):
             return output_path
 

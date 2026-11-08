@@ -10,6 +10,7 @@ import shutil
 import time
 import textwrap
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -47,10 +48,12 @@ def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False, 
     if hook.get("audio_asset"):
         required.add(hook["audio_asset"])
     required.update(sound[key] for key in ("music_asset_id", "ambience_asset_id") if sound.get(key))
-    for asset in package["assets"]:
+    assets = [asset for asset in package["assets"] if asset["id"] in required]
+
+    def acquire_asset(asset: dict[str, Any]) -> tuple[str, Path, dict[str, Any]]:
         asset_id = asset["id"]
-        if asset_id not in required:
-            continue
+        cached_media = None
+        cached_hash = None
         if asset["acquisition"] == "supplied":
             path = Path(asset["resolved_path"])
         else:
@@ -65,8 +68,18 @@ def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False, 
                 sidecar.unlink(missing_ok=True)
             if path.is_file() and sidecar.is_file():
                 try:
-                    asset["acquisition_record"] = json.loads(sidecar.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
+                    cached_record = json.loads(sidecar.read_text(encoding="utf-8"))
+                    if not isinstance(cached_record, dict):
+                        raise ValueError("invalid asset cache record")
+                    if "acquisition_record" in cached_record:
+                        asset["acquisition_record"] = cached_record["acquisition_record"]
+                        cached_media = cached_record.get("media")
+                        cached_hash = cached_record.get("sha256")
+                        if not isinstance(cached_media, dict):
+                            cached_media = None
+                    else:
+                        asset["acquisition_record"] = cached_record
+                except (OSError, TypeError, ValueError, json.JSONDecodeError):
                     path.unlink(missing_ok=True)
                     sidecar.unlink(missing_ok=True)
             elif path.exists():
@@ -99,28 +112,40 @@ def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False, 
                 except Exception as error:
                     raise RuntimeError(f"Asset {asset_id}: acquisition failed: {error}") from error
                 asset["acquisition_record"] = source
-                atomic_write_json(sidecar, source)
         if not path.is_file():
             raise FileNotFoundError(f"Asset {asset_id}: file not found: {path}")
-        try:
-            media = probe_media(path) if asset["type"] != "image" else {"width": None, "height": None}
-        except Exception as error:
-            raise RuntimeError(f"Asset {asset_id}: media probe failed: {error}") from error
-        if asset["type"] == "image":
-            from PIL import Image
+        if cached_media is not None and cached_hash == file_hash(path):
+            media = cached_media
+        else:
             try:
-                with Image.open(path) as image:
-                    media.update(width=image.width, height=image.height)
+                media = probe_media(path) if asset["type"] != "image" else {"width": None, "height": None}
             except Exception as error:
-                raise RuntimeError(f"Asset {asset_id}: image could not be decoded: {error}") from error
+                raise RuntimeError(f"Asset {asset_id}: media probe failed: {error}") from error
+            if asset["type"] == "image":
+                from PIL import Image
+                try:
+                    with Image.open(path) as image:
+                        media.update(width=image.width, height=image.height)
+                except Exception as error:
+                    raise RuntimeError(f"Asset {asset_id}: image could not be decoded: {error}") from error
         if asset["type"] == "audio" and not media["audio_present"]:
             raise RuntimeError(f"Asset {asset_id}: expected an audio stream")
+        if asset["acquisition"] != "supplied":
+            atomic_write_json(sidecar, {"acquisition_record": asset.get("acquisition_record", {}), "media": media, "sha256": file_hash(path)})
         resolved[asset_id] = path
         record = {**{k: asset.get(k) for k in ("id", "type", "role", "license", "author", "provenance_note")}, **asset.get("acquisition_record", {})}
         source_url = record.get("source_url") or asset.get("source_url")
         if source_url:
             record["source_url"] = _manifest_url(str(source_url))
-        manifest.append({**record, "path": str(path), "sha256": file_hash(path), **media})
+        return asset_id, path, {**record, "path": str(path), "sha256": file_hash(path), **media}
+
+    from core.config import PipelineConfig
+
+    workers = max(1, min(4, int(getattr(PipelineConfig, "asset_download_workers", 4) or 4)))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        for asset_id, path, record in executor.map(acquire_asset, assets):
+            resolved[asset_id] = path
+            manifest.append(record)
     return resolved, manifest
 
 
@@ -128,20 +153,84 @@ def _delivery_script(package: dict[str, Any], text: str, style_tag: str) -> str:
     """The narration with a Fish delivery cue wherever a scene's emotion changes."""
     scenes = package.get("scenes", [])
     if " ".join(s["narration"] for s in scenes) != text:
-        return f"[{style_tag}] {text}"
+        return f"[{style_tag}] {_add_prosody(text)}"
     parts, previous = [], None
     for scene in scenes:
         tag = scene.get("emotion") or style_tag
-        parts.append(scene["narration"] if tag == previous else f"[{tag}] {scene['narration']}")
+        narration = _add_prosody(scene["narration"])
+        parts.append(narration if tag == previous else f"[{tag}] {narration}")
         previous = tag
     return " ".join(parts)
 
 
-def _tts_segment(text: str, destination: Path, package: dict[str, Any], *, force: bool) -> tuple[Path, float, bool]:
+def _add_prosody(text: str) -> str:
+    """Add conservative pause cues to TTS prose without changing a single word.
+
+    Only the text handed to the synthesiser goes through this; captions and
+    script.txt keep the original punctuation. Delivery cues used:
+    - a run-on line is cut at its first ", and " / ", but " into two sentences
+    - a short punchy first beat joins the next line with an em-dash pause
+    """
+    if re.search(r"\[[^\]]+\]", text):
+        return text
+    sentences = [s for s in re.split(r"(?<=[.!?…])\s+", text.strip()) if s]
+    if not sentences:
+        return text
+    expanded: list[str] = []
+    for sentence in sentences:
+        match = re.search(r",\s+(and|but)\s+", sentence) if len(sentence.split()) > 12 else None
+        if match is None:
+            expanded.append(sentence)
+            continue
+        rest = sentence[match.end():]
+        expanded.append(f"{sentence[:match.start()].rstrip()}.")
+        expanded.append(rest[:1].upper() + rest[1:])
+    parts = [expanded[0]]
+    for previous, sentence in zip(expanded, expanded[1:]):
+        if parts[-1] == previous and len(previous.split()) <= 5:
+            parts[-1] = previous.rstrip(".!?…") + " \u2014"
+            parts.append(sentence[:1].lower() + sentence[1:])
+        else:
+            parts.append(sentence)
+    return " ".join(parts)
+
+
+def _reference_audio(package: dict[str, Any], configured: str) -> str:
+    voice_cfg = package.get("voice", {})
+    if voice_cfg.get("resolved_reference_audio"):
+        return str(voice_cfg["resolved_reference_audio"])
+    pool = sorted(Path("assets/voice").glob("reference_*.wav"))
+    pool += sorted(Path("assets/voice").glob("reference_*.mp3"))
+    pool += sorted(Path("assets/voice").glob("reference_*.flac"))
+    pool.sort()
+    if pool:
+        index = int(hashlib.sha256(str(package.get("content_id", "")).encode()).hexdigest(), 16) % len(pool)
+        return str(pool[index])
+    return configured
+
+
+def _generate_narration(package: dict[str, Any], destination: Path, *, force: bool) -> tuple[list[tuple[Path, float]], int]:
+    scenes = package["scenes"]
+    if package.get("voice", {}).get("single_take", False):
+        full_path, _, cached = _tts_segment(" ".join(s["narration"] for s in scenes), destination, package, force=force)
+        return _split_narration(full_path, [s["narration"] for s in scenes], destination / "slices" / full_path.stem), int(cached)
+    style_tag = next((tag for tag in ("calm", "neutral", "serious", "whispering") if tag in str(package.get("voice", {}).get("style", "calm documentary")).casefold()), "calm")
+    segments, hits = [], 0
+    for scene in scenes:
+        try:
+            path, duration, cached = _tts_segment(scene["narration"], destination, package, force=force, emotion=scene.get("emotion") or style_tag)
+        except Exception as error:  # noqa: BLE001 - include scene identity in the raised error
+            raise RuntimeError(f"TTS failed for scene {scene['id']}: {error}") from error
+        segments.append((path, duration))
+        hits += int(cached)
+    return segments, hits
+
+
+def _tts_segment(text: str, destination: Path, package: dict[str, Any], *, force: bool, emotion: str | None = None) -> tuple[Path, float, bool]:
     from pipeline.audio.openrouter_tts import OpenRouterTTSConfig, OpenRouterTTSProvider, measure_audio_duration
     voice_cfg = package.get("voice", {})
     environment = OpenRouterTTSConfig.from_env()
-    reference = voice_cfg.get("resolved_reference_audio", environment.reference_audio)
+    reference = _reference_audio(package, environment.reference_audio)
     reference_hash = file_hash(reference) if reference and Path(reference).is_file() else ""
     # The provider only accepts the formats it documents, so the configured
     # format is used rather than an assumed one.
@@ -149,7 +238,9 @@ def _tts_segment(text: str, destination: Path, package: dict[str, Any], *, force
     requested_style = str(voice_cfg.get("style", "calm documentary")).casefold()
     style_tag = next((tag for tag in ("calm", "neutral", "serious", "whispering") if tag in requested_style), "calm")
     spoken_input = _delivery_script(package, text, style_tag)
-    key = hashlib.sha256(json.dumps([spoken_input, config.model, config.voice, style_tag, reference_hash, config.reference_text, config.response_format], ensure_ascii=False).encode()).hexdigest()
+    if emotion is not None:
+        spoken_input = f"[{emotion}] {_add_prosody(text)}"
+    key = hashlib.sha256(json.dumps([spoken_input, emotion, config.model, config.voice, style_tag, reference_hash, config.reference_text, config.response_format], ensure_ascii=False).encode()).hexdigest()
     output = destination / f"{key}.{config.response_format}"
     if output.is_file() and not force:
         try:
@@ -409,7 +500,7 @@ def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], asset
     segments: list[Path] = []
     lengths: list[float] = []
     look = _LOOKS.get(str(package.get("format", {}).get("look", "cinematic")), _LOOKS["cinematic"])
-    for index, scene in enumerate(scenes):
+    def render_scene(index: int, scene: dict[str, Any]) -> Path:
         spec = next(s for s in package["scenes"] if s["id"] == scene["id"])
         source = assets[scene["visual_asset_id"]]
         target = work / f"scene_{index:03d}.mp4"
@@ -436,8 +527,17 @@ def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], asset
         else:
             command += ["-stream_loop", "-1", "-i", str(source)]
         command += ["-t", f"{render_length:.3f}", "-vf", filters, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-r", "30", "-movflags", "+faststart", str(target)]
-        _run(command)
-        segments.append(target)
+        try:
+            _run(command)
+        except Exception as error:  # noqa: BLE001 - preserve the scene identity on worker failures
+            raise RuntimeError(f"Scene {scene['id']} render failed: {error}") from error
+        return target
+
+    from core.config import PipelineConfig
+
+    workers = max(1, min(4, len(scenes), int(getattr(PipelineConfig, "asset_download_workers", 4) or 4)))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        segments = list(executor.map(render_scene, range(len(scenes)), scenes))
     raw = work / "visual.mp4"
     if len(segments) == 1:
         shutil.copyfile(segments[0], raw)
@@ -744,10 +844,7 @@ def run_sideplot(
         tts_dir = cache / "cache" / "voice" / slugify(package["content_id"])
         current_stage = "voice_generation"
         phase_started = time.monotonic()
-        # One take for the whole script keeps voice, pace and tone identical across lines.
-        full_path, _, cached = _tts_segment(" ".join(s["narration"] for s in package["scenes"]), tts_dir, package, force=force_refresh)
-        cache_hits = int(cached)
-        narration = _split_narration(full_path, [s["narration"] for s in package["scenes"]], tts_dir / "slices" / full_path.stem)
+        narration, cache_hits = _generate_narration(package, tts_dir, force=force_refresh)
         report["stages"]["voice"] = "complete"
         report["stage_seconds"]["voice"] = round(time.monotonic() - phase_started, 2)
         report["voice_cache_hits"] = cache_hits

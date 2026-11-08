@@ -124,7 +124,9 @@ def _make_cut_review(video_path: Path, edit_path: Path, cut_times: list[float]) 
 def _package_metadata(brief: VideoBrief, sources: list[dict], final_dir: Path) -> dict:
     from pipeline.social_metadata import build_social_metadata
 
-    metadata = build_social_metadata(brief, sources)
+    metadata = build_social_metadata(
+        brief, sources, contract=getattr(brief, "contract", None)
+    )
     metadata["youtube"]["video_file"] = "final.mp4"
     metadata["instagram"]["video_file"] = "final.mp4"
     atomic_write_json(final_dir / "youtube.json", metadata["youtube"])

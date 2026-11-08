@@ -37,6 +37,13 @@ _SUBTITLE_CACHE = {}
 _GRAIN_CACHE = {}
 
 
+def _cache_store(cache: dict, key, value, max_size: int = 16) -> None:
+    # Full-frame arrays are large; 16 entries cover recent reuse without retaining a batch forever.
+    if key not in cache and len(cache) >= max_size:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
+
+
 class TerminalEncodingLogger:
     """Minimal MoviePy logger that prints coarse terminal progress."""
 
@@ -172,9 +179,6 @@ VIRAL_CONFIG = {
     'micro_zoom_amount': 1.02,
     
     # Tension pulse for pattern interrupts
-    'tension_pulse_enabled': True,
-    'tension_pulse_amount': 1.02,
-    
     # Reveal effect — punchy but professional
     'reveal_flash_enabled': True,
     'reveal_flash_intensity': 1.15,
@@ -1091,7 +1095,7 @@ def create_watermark_overlay(size: tuple, channel_name: str = "@PlotFlicks") -> 
     draw.text((x, y), channel_name, font=font, fill=(255, 255, 255, 120))
     
     result = np.array(img)
-    _OVERLAY_CACHE[cache_key] = result
+    _cache_store(_OVERLAY_CACHE, cache_key, result)
     return result
 
 
@@ -1139,7 +1143,7 @@ def create_brand_overlay(size: tuple, branding: dict) -> np.ndarray:
         )
         draw.text((text_x, y), handle, font=font, fill=(*color, 245))
     result = np.array(overlay)
-    _OVERLAY_CACHE[cache_key] = result
+    _cache_store(_OVERLAY_CACHE, cache_key, result)
     return result
 
 
@@ -1170,7 +1174,7 @@ def create_brand_cta_overlay(size: tuple, text: str, color: str = "#FFFFFF") -> 
     )
     draw.text((x, y), text, font=font, fill=(*fill, 255))
     result = np.array(overlay)
-    _OVERLAY_CACHE[cache_key] = result
+    _cache_store(_OVERLAY_CACHE, cache_key, result)
     return result
 
 
@@ -1258,7 +1262,7 @@ def create_subscribe_overlay(size: tuple, style: str = "subtle") -> Optional[np.
         full_overlay.paste(overlay, (x_pos, y_pos), overlay)
         
         result = np.array(full_overlay)
-        _OVERLAY_CACHE[cache_key] = result
+        _cache_store(_OVERLAY_CACHE, cache_key, result)
         return result
 
 
@@ -1310,7 +1314,7 @@ def create_like_overlay(size: tuple, text: str = "👍 if this scared you") -> O
     full_overlay.paste(overlay, (x_pos, y_pos), overlay)
     
     result = np.array(full_overlay)
-    _OVERLAY_CACHE[cache_key] = result
+    _cache_store(_OVERLAY_CACHE, cache_key, result)
     return result
 
 
@@ -1360,7 +1364,7 @@ def create_follow_overlay(size: tuple, text: str = "@PlotFlicks 🔔") -> Option
     full_overlay.paste(overlay, (x_pos, y_pos), overlay)
     
     result = np.array(full_overlay)
-    _OVERLAY_CACHE[cache_key] = result
+    _cache_store(_OVERLAY_CACHE, cache_key, result)
     return result
 
 
@@ -1711,7 +1715,7 @@ def create_kinetic_subtitle_clip(
             global_index += 1
 
     array = np.array(img)
-    _SUBTITLE_CACHE[cache_key] = array
+    _cache_store(_SUBTITLE_CACHE, cache_key, array, max_size=4)
     return ImageClip(array).set_duration(float(duration)).set_fps(60)
 
 
@@ -1892,9 +1896,9 @@ def assemble_advanced_video(
     target_fps = getattr(PipelineConfig, "target_fps", video_preset.fps)
     grain_key = (target_width, target_height, 10)
     if grain_key not in _GRAIN_CACHE:
-        _GRAIN_CACHE[grain_key] = create_film_grain(
+        _cache_store(_GRAIN_CACHE, grain_key, create_film_grain(
             (target_width, target_height), intensity=grain_key[2]
-        )
+        ), max_size=2)
     film_grain = _GRAIN_CACHE[grain_key]
     
     # Calculate viral pacing - faster cuts in first half.

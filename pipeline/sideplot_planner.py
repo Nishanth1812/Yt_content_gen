@@ -18,7 +18,7 @@ from typing import Any, Iterable, Mapping
 
 from core.config import SIDELPLOT_PROFILE, SideplotProfile
 from pipeline.artifacts import slugify
-from pipeline.social_metadata import _fit, _is_tag_word, _tokens
+from pipeline.social_metadata import BRAND_TAGS, _fit, _is_tag_word, _tokens
 from pipeline.title_ctr import MAX_TITLE_LEN, STRONG_HOOK_WORDS, select_best_title
 
 
@@ -1159,7 +1159,7 @@ def _youtube_tags(nouns: tuple[str, ...], info: Mapping[str, Any]) -> list[str]:
 
 
 def _instagram_hashtags(nouns: tuple[str, ...], info: Mapping[str, Any]) -> list[str]:
-    """5-8 lowercase tags: #reels, genre tags, story nouns, brand last."""
+    """Up to eight tags: #shorts, brand tags, genre tags, then story nouns."""
     tags: list[str] = []
 
     def add(tag: str) -> None:
@@ -1170,6 +1170,9 @@ def _instagram_hashtags(nouns: tuple[str, ...], info: Mapping[str, Any]) -> list
             return
         tags.append(f"#{slug}")
 
+    add("#shorts")
+    for tag in BRAND_TAGS:
+        add(tag)
     add("#reels")
     for tag in info.get("ig", ()):
         if str(tag).startswith("#"):
@@ -1184,14 +1187,12 @@ def _instagram_hashtags(nouns: tuple[str, ...], info: Mapping[str, Any]) -> list
             break
         if tag not in tags:
             tags.append(tag)
-    if len(tags) < 8 and "#sideplot" not in {existing.lower() for existing in tags}:
-        tags.append("#Sideplot")  # brand tag is an extra, always last.
     return tags[:8]
 
 
 def _description_hashtags(ig_tags: list[str]) -> list[str]:
     """Exactly three hashtags for the description's last line, #shorts first."""
-    tags: list[str] = ["#shorts"]
+    tags: list[str] = ["#shorts", *BRAND_TAGS]
     for tag in ig_tags:
         if len(tags) >= _DESCRIPTION_TAG_COUNT:
             break

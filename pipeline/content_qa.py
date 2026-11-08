@@ -34,8 +34,6 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-import numpy as np
-
 __all__ = [
     "ALL_FRUITS",
     "FRUIT_HUE_WINDOWS",
@@ -393,6 +391,8 @@ def _probe_video(video_path: Path) -> dict:
 
 def _grab_frame(ffmpeg: str, video_path: Path, width: int, height: int, timestamp: float):
     """Decode one frame as raw RGB (fast: no PNG round-trip)."""
+    import numpy as np
+
     command = [
         ffmpeg,
         "-v",
@@ -444,6 +444,8 @@ def _sample_frames(
 
 def _to_hsv(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Vectorised RGB->HSV.  Returns (hue degrees 0-360, saturation, value)."""
+    import numpy as np
+
     scaled = frame.astype(np.float32) / 255.0
     red, green, blue = scaled[..., 0], scaled[..., 1], scaled[..., 2]
     maximum = scaled.max(axis=2)
@@ -466,6 +468,8 @@ def _to_hsv(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 def _dominant_hue(hue: np.ndarray, mask: np.ndarray) -> tuple[float | None, float]:
     """Most common hue inside ``mask`` plus its share."""
+    import numpy as np
+
     if int(mask.sum()) < CHARACTER_MIN_PIXELS:
         return None, 0.0
     histogram, edges = np.histogram(hue[mask], bins=HUE_BINS, range=(0.0, 360.0))
@@ -476,6 +480,8 @@ def _dominant_hue(hue: np.ndarray, mask: np.ndarray) -> tuple[float | None, floa
 
 def _background_hues(hue: np.ndarray, saturation: np.ndarray, value: np.ndarray) -> list[float]:
     """Modal hues of the frame border, used to reject the scene background."""
+    import numpy as np
+
     height, width = hue.shape
     band = max(2, int(BACKGROUND_BAND_FRACTION * width))
     ring = np.zeros((height, width), dtype=bool)
@@ -516,6 +522,8 @@ def _character_hue(frame: np.ndarray) -> float | None:
     as the character, which both falsely rejected real characters on bright
     backgrounds and let a bright blue/orange backdrop pass for the wrong fruit.
     """
+    import numpy as np
+
     hue, saturation, value = _to_hsv(frame)
     height, width = hue.shape
     y0, y1 = int(CHARACTER_CROP[0] * height), int(CHARACTER_CROP[1] * height)
@@ -635,6 +643,8 @@ def _edge_band_rows(height: int) -> int:
 
 
 def _caption_fit_check(frames: list[tuple[float, np.ndarray]], error: str | None) -> dict:
+    import numpy as np
+
     name = "caption_fit"
     if not frames:
         return {"name": name, "passed": False, "detail": error or "no frames sampled"}
@@ -703,6 +713,8 @@ def _caption_fit_check(frames: list[tuple[float, np.ndarray]], error: str | None
 
 
 def _motion_check(frames: list[tuple[float, np.ndarray]], error: str | None) -> dict:
+    import numpy as np
+
     name = "motion"
     if len(frames) < 2:
         return {"name": name, "passed": False, "detail": error or "fewer than two frames sampled"}

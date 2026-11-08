@@ -26,10 +26,11 @@ import hashlib
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
-from core.config import PipelineConfig
+from core.config import PLOTFLICKS_WORDS_PER_SECOND, PipelineConfig
 from core.constraints import FRUIT_ARCHETYPE_FRUITS, ContentConstraints
 from core.gemini_client import generate_gemini_text
 from core.model_config import GEMINI_MODEL
@@ -39,8 +40,9 @@ from pipeline.story_generator import StoryBlueprint, StoryOutput
 #: Measured delivery rate of the Fish narration used by this pipeline: a
 #: 60-word script produced 18.1 s of audio, which is 3.3 words per second.
 #: The old estimate of 2.2 words per second made the model write far more
-#: words than the target duration needed.
-MEASURED_WORDS_PER_SECOND = 3.3
+#: words than the target duration needed. The value lives in core.config so
+#: both tracks share one documented calibration table.
+MEASURED_WORDS_PER_SECOND = PLOTFLICKS_WORDS_PER_SECOND
 
 #: How far over the word band a script may run before it is rejected. The
 #: model miscounts words, and a script 20% over is still a good short; the
@@ -550,7 +552,28 @@ _RETENTION_SPINE = """RETENTION SPINE (seconds, total about {target:.0f}s):
 7.0-end  ESCALATE: each beat adds a new fact, object or consequence. No filler,
          no recap, nothing the viewer already knows.
 end      PAYOFF at maximum intensity, then the loop line that points back to the
-         first frame. One loop opened, one loop closed."""
+         first frame. One loop opened, one loop closed.
+
+SUB-20s FORMAT RULE (when target is 20s or less):
+- The payoff MUST land by second 16-18; everything after is the loop line only.
+- No beat may be filler: every sentence raises the stakes or closes the loop.
+- The conclusion must feel surprising AND inevitable."""
+
+
+def _payoff_timing_error(beats: Sequence[StoryBeat]) -> tuple[str | None, float | None]:
+    total = sum(float(beat.target_seconds or 0.0) for beat in beats)
+    elapsed = 0.0
+    for beat in beats:
+        elapsed += float(beat.target_seconds or 0.0)
+        if beat.role == "payoff":
+            if total > 20.0 or not any(item.target_seconds for item in beats):
+                return None, round(elapsed, 1) if any(item.target_seconds for item in beats) else None
+            deadline = min(total * 0.85, total - 2.0)
+            measured = round(elapsed, 1)
+            if elapsed > deadline:
+                return f"payoff lands at {measured:.1f}s; a sub-20s story must close the loop by {deadline:.1f}s", measured
+            return None, measured
+    return None, None
 
 
 _HOOK_RULES = """HOOK RULES
@@ -988,6 +1011,9 @@ def validate_contract(
         errors.append("a 'promise' beat is required")
     if "payoff" not in roles:
         errors.append("a 'payoff' beat is required")
+    payoff_error, payoff_seconds = _payoff_timing_error(beats)
+    if payoff_error:
+        errors.append(payoff_error)
 
     # 8. narration/beats coherence
     if _normalise(joined) != _normalise(narration):
@@ -1083,6 +1109,7 @@ def validate_contract(
         "has_payoff": "payoff" in roles,
         "has_loop": bool(contract.loop_trigger.strip()),
         "has_send": bool(contract.send_trigger.strip()),
+        "payoff_seconds": payoff_seconds,
     }
     return QualityResult(
         passed=not errors,
@@ -1409,8 +1436,7 @@ def generate_candidates(
     band = _word_band(constraints)
     target_seconds = max(8.0, band[1] / MEASURED_WORDS_PER_SECOND)
 
-    candidates: list[StoryCandidate] = []
-    for plan in plans:
+    def generate_one(plan: Mapping[str, Any]) -> tuple[Mapping[str, Any], StoryContract | None, str]:
         prompt = (
             build_story_prompt(
                 archetype,
@@ -1423,24 +1449,39 @@ def generate_candidates(
             + "\n\n"
             + originality
         )
-        raw = _request_story(prompt, provider)
-        contract = parse_contract(raw) if raw else None
+        try:
+            raw = _request_story(prompt, provider)
+            contract = parse_contract(raw) if raw else None
 
-        if contract is None:
-            retry_raw = _request_story(
-                f"{prompt}\n\n{_STRICT_RETRY}", provider
-            )
-            contract = parse_contract(retry_raw) if retry_raw else None
-            if contract is not None:
-                raw = retry_raw
+            if contract is None:
+                retry_raw = _request_story(
+                    f"{prompt}\n\n{_STRICT_RETRY}", provider
+                )
+                contract = parse_contract(retry_raw) if retry_raw else None
+                if contract is not None:
+                    raw = retry_raw
+        except Exception:
+            contract, raw = None, ""
 
         if contract is None:
             print(
                 f"      Warning: story candidate {plan['index'] + 1}/{total} "
                 "unparseable; skipping it"
             )
-            continue
+            return plan, None, ""
 
+        return plan, contract, raw
+
+    if total <= 1:
+        results = [generate_one(plan) for plan in plans]
+    else:
+        with ThreadPoolExecutor(max_workers=min(len(plans), 4)) as executor:
+            results = list(executor.map(generate_one, plans))
+
+    candidates: list[StoryCandidate] = []
+    for plan, contract, raw in results:
+        if contract is None:
+            continue
         contract = _apply_plan_assignment(contract, plan)
         candidates.append(
             StoryCandidate(
