@@ -74,6 +74,65 @@ def make_video(path: Path, seconds: float, size: str = "1080x1920", fps: int = 3
     return path
 
 
+def make_black_tail_video(
+    path: Path, seconds: float = 6.0, tail: float = 2.0, size: str = "216x384", fps: int = 30
+) -> Path:
+    """A moving clip followed by ``tail`` seconds of dead black, plus an audio bed."""
+    lead = seconds - tail
+    subprocess.run(
+        [
+            ffmpeg(), "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"testsrc2=s={size}:r={fps}:d={lead}",
+            "-f", "lavfi", "-i", f"color=c=black:s={size}:r={fps}:d={tail}",
+            "-f", "lavfi", "-i", f"sine=frequency=220:duration={seconds}",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map", "[v]", "-map", "2:a:0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-shortest",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return path
+
+
+def make_tailed_video(
+    path: Path,
+    tail: float,
+    *,
+    audio_seconds: float | None = None,
+    tail_color: str = "black",
+    seconds: float = 6.0,
+    size: str = "216x384",
+    fps: int = 30,
+) -> Path:
+    """A moving clip followed by ``tail`` s of ``tail_color``.
+
+    ``audio_seconds`` longer than ``seconds`` deliberately makes the container
+    duration longer than the video-stream duration: blackdetect reports times on
+    the video stream, so a tail gate must use the stream duration, not the
+    container's.
+    """
+    lead = seconds - tail
+    audio = audio_seconds if audio_seconds is not None else seconds
+    command = [
+        ffmpeg(), "-y", "-v", "error",
+        "-f", "lavfi", "-i", f"testsrc2=s={size}:r={fps}:d={lead}",
+        "-f", "lavfi", "-i", f"color=c={tail_color}:s={size}:r={fps}:d={tail}",
+        "-f", "lavfi", "-i", f"sine=frequency=220:duration={audio}",
+        "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+        "-map", "[v]", "-map", "2:a:0",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+        "-c:a", "aac", "-ar", "48000", "-ac", "2",
+    ]
+    if audio <= seconds:
+        command.append("-shortest")
+    command.append(str(path))
+    subprocess.run(command, check=True, capture_output=True)
+    return path
+
+
 def shot(start: float, end: float, motion: str = "push_in") -> dict:
     return {
         "asset_path": "asset.mp4",
@@ -99,6 +158,7 @@ class QaHarness(unittest.TestCase):
         cls.audio = make_tone(cls.tmp / "voice.wav", 20.0)
         cls.short_video = make_video(cls.tmp / "short.mp4", 5.0)
         cls.small_video = make_video(cls.tmp / "small.mp4", 20.0, size="720x1280")
+        cls.black_tail_video = make_black_tail_video(cls.tmp / "blacktail.mp4")
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -221,6 +281,59 @@ class TestVideoGates(QaHarness):
         )
         report = run_production_qa(context)
         self.assertFalse(self.gate(report, "video.shot_coverage").passed)
+
+
+class TestFinalBlackGate(QaHarness):
+    def test_black_tail_fails_the_final_sample_gate(self):
+        context = self.base_context(
+            video_path=str(self.black_tail_video),
+            audio_path="",
+            target_duration=6.0,
+        )
+        report = run_production_qa(context)
+        gate = self.gate(report, "video.final_black")
+        self.assertFalse(gate.passed)
+        self.assertIn("dead black", gate.measured)
+        self.assertFalse(report.passed)
+
+    def test_clean_video_passes_the_final_sample_gate(self):
+        report = run_production_qa(self.base_context())
+        self.assertTrue(self.gate(report, "video.final_black").passed)
+
+    def test_black_tail_is_found_when_audio_outlasts_the_video_stream(self):
+        # Container = 7s, video stream = 6s. A gate that compares black_end to
+        # the container duration misses a tail that ends at the last video frame.
+        mismatch = make_tailed_video(
+            self.tmp / "mismatch.mp4", 2.0, audio_seconds=7.0
+        )
+        context = self.base_context(
+            video_path=str(mismatch), audio_path="", target_duration=6.0
+        )
+        report = run_production_qa(context)
+        gate = self.gate(report, "video.final_black")
+        self.assertFalse(gate.passed)
+        self.assertIn("dead black", gate.measured)
+
+    def test_short_black_tail_fails_the_final_sample_gate(self):
+        # 0.3s is below the general black_frames d=0.4 floor but is still a dead
+        # final sample, so the tail gate has its own shorter search window.
+        short_tail = make_tailed_video(self.tmp / "shorttail.mp4", 0.3)
+        context = self.base_context(
+            video_path=str(short_tail), audio_path="", target_duration=6.0
+        )
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "video.final_black").passed)
+
+    def test_dark_nonblack_ending_is_not_a_dead_final_sample(self):
+        dark = make_tailed_video(
+            self.tmp / "darkend.mp4", 2.0, tail_color="0x14141c"
+        )
+        context = self.base_context(
+            video_path=str(dark), audio_path="", target_duration=6.0
+        )
+        report = run_production_qa(context)
+        self.assertTrue(self.gate(report, "video.final_black").passed)
+        self.assertTrue(self.gate(report, "video.black_frames").passed)
 
 
 class TestAudioGates(QaHarness):

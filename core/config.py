@@ -341,6 +341,28 @@ SIDEPLOT_PROFILE = SideplotProfile.from_env()
 # Backwards-compatible misspelling retained for existing imports.
 SIDELPLOT_PROFILE = SIDEPLOT_PROFILE
 
+#: Narration provider for Sideplot and brief videos. Those routes default to
+#: the paid ElevenLabs voice; the rest of the pipeline keeps its own default.
+#: ``SIDEPLOT_TTS_PROVIDER=openrouter`` selects the Fish Audio route instead.
+SIDEPLOT_DEFAULT_TTS_PROVIDER = "elevenlabs"
+#: Providers the Sideplot/brief narration routes can dispatch to.
+SIDEPLOT_TTS_PROVIDERS = ("elevenlabs", "openrouter")
+
+
+def sideplot_tts_provider() -> str:
+    """The explicitly requested Sideplot narration provider, if any.
+
+    An empty result means "use the package's own choice, else the default".
+    A misspelled value fails loudly instead of silently using another paid route.
+    """
+    requested = os.getenv("SIDEPLOT_TTS_PROVIDER", "").strip().lower()
+    if requested and requested not in SIDEPLOT_TTS_PROVIDERS:
+        raise ValueError(
+            f"SIDEPLOT_TTS_PROVIDER={requested!r} is not supported; "
+            f"use one of {', '.join(SIDEPLOT_TTS_PROVIDERS)}"
+        )
+    return requested
+
 
 # Default pipeline configuration
 class PipelineConfig:

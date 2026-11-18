@@ -4,18 +4,25 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import threading
 import time
-import textwrap
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from core.config import SIDELPLOT_PROFILE, SideplotProfile
+from core.config import (
+    SIDELPLOT_PROFILE,
+    SIDEPLOT_DEFAULT_TTS_PROVIDER,
+    SIDEPLOT_TTS_PROVIDERS,
+    SideplotProfile,
+    sideplot_tts_provider,
+)
 from pipeline.artifacts import atomic_write_json, atomic_write_text, file_hash, slugify
 from pipeline.sideplot_media import (
     download_verified_url as _download,
@@ -133,7 +140,7 @@ def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False, 
         if asset["acquisition"] != "supplied":
             atomic_write_json(sidecar, {"acquisition_record": asset.get("acquisition_record", {}), "media": media, "sha256": file_hash(path)})
         resolved[asset_id] = path
-        record = {**{k: asset.get(k) for k in ("id", "type", "role", "license", "author", "provenance_note")}, **asset.get("acquisition_record", {})}
+        record = {**{k: asset.get(k) for k in ("id", "type", "role", "license", "author", "provenance_note", "source_url", "page_url", "author_url", "provider")}, **asset.get("acquisition_record", {})}
         source_url = record.get("source_url") or asset.get("source_url")
         if source_url:
             record["source_url"] = _manifest_url(str(source_url))
@@ -209,9 +216,47 @@ def _reference_audio(package: dict[str, Any], configured: str) -> str:
     return configured
 
 
+def _narration_provider(package: dict[str, Any]) -> str:
+    """Narration provider for this package.
+
+    ``SIDEPLOT_TTS_PROVIDER`` is the operator switch; otherwise the package's
+    own ``voice.provider`` wins, and new packages default to ElevenLabs.
+    """
+    requested = sideplot_tts_provider()
+    if requested:
+        return requested
+    configured = str((package.get("voice") or {}).get("provider") or "").strip().lower()
+    if configured and configured not in SIDEPLOT_TTS_PROVIDERS:
+        raise ValueError(
+            f"voice.provider={configured!r} is not supported; "
+            f"use one of {', '.join(SIDEPLOT_TTS_PROVIDERS)}"
+        )
+    return configured or SIDEPLOT_DEFAULT_TTS_PROVIDER
+
+
+def _narration_model(package: dict[str, Any], provider: str) -> str:
+    """The model the selected provider will request, for run reports."""
+    voice = package.get("voice") or {}
+    explicit = str(voice.get("model") or "").strip()
+    if explicit:
+        return explicit
+    if provider == "elevenlabs":
+        from pipeline.audio.elevenlabs_tts import ElevenLabsTTSConfig
+
+        return ElevenLabsTTSConfig.from_env().model
+    if provider == "openrouter":
+        from pipeline.audio.openrouter_tts import OpenRouterTTSConfig
+
+        return OpenRouterTTSConfig.from_env().model
+    return ""
+
+
 def _generate_narration(package: dict[str, Any], destination: Path, *, force: bool) -> tuple[list[tuple[Path, float]], int]:
     scenes = package["scenes"]
-    if package.get("voice", {}).get("single_take", False):
+    provider = _narration_provider(package)
+    # ElevenLabs is one whole-script request: a per-scene split would pay for
+    # (and re-roll) the voice once per beat, which the credit budget forbids.
+    if provider == "elevenlabs" or package.get("voice", {}).get("single_take", False):
         full_path, _, cached = _tts_segment(" ".join(s["narration"] for s in scenes), destination, package, force=force)
         return _split_narration(full_path, [s["narration"] for s in scenes], destination / "slices" / full_path.stem), int(cached)
     style_tag = next((tag for tag in ("calm", "neutral", "serious", "whispering") if tag in str(package.get("voice", {}).get("style", "calm documentary")).casefold()), "calm")
@@ -226,7 +271,38 @@ def _generate_narration(package: dict[str, Any], destination: Path, *, force: bo
     return segments, hits
 
 
+def _elevenlabs_segment(text: str, destination: Path, package: dict[str, Any]) -> tuple[Path, float, bool]:
+    """One ElevenLabs request, cached in the provider's shared narration cache.
+
+    ``force`` deliberately does not reach this path: a re-render must reuse the
+    paid narration instead of buying it again. No Fish delivery tags are sent
+    (Flash would read them aloud); only punctuation-based prosody is applied.
+    """
+    from dataclasses import replace
+
+    from pipeline.audio.elevenlabs_tts import (
+        ElevenLabsTTSConfig,
+        ElevenLabsTTSProvider,
+        elevenlabs_key,
+    )
+
+    voice_cfg = package.get("voice") or {}
+    config = ElevenLabsTTSConfig.from_env()
+    overrides = {
+        field: str(voice_cfg[field]).strip()
+        for field in ("voice_id", "model", "output_format")
+        if isinstance(voice_cfg.get(field), str) and str(voice_cfg[field]).strip()
+    }
+    if overrides:
+        config = replace(config, **overrides)
+    provider = ElevenLabsTTSProvider(api_key=elevenlabs_key(), config=config)
+    result = provider.synthesize(_add_prosody(text), destination / "narration")
+    return result.path, result.duration_seconds, provider.cache_hit
+
+
 def _tts_segment(text: str, destination: Path, package: dict[str, Any], *, force: bool, emotion: str | None = None) -> tuple[Path, float, bool]:
+    if _narration_provider(package) == "elevenlabs":
+        return _elevenlabs_segment(text, destination, package)
     from pipeline.audio.openrouter_tts import OpenRouterTTSConfig, OpenRouterTTSProvider, measure_audio_duration
     voice_cfg = package.get("voice", {})
     environment = OpenRouterTTSConfig.from_env()
@@ -286,6 +362,8 @@ def _timeline(package: dict[str, Any], narration: list[tuple[Path, float]]) -> t
             requested = float(spec["start"])
             if requested < cursor:
                 raise ValueError(f"Scene {spec['id']} start overlaps the previous scene")
+            if requested > cursor + 0.001:
+                raise ValueError(f"Scene {spec['id']} start creates an unrendered gap")
             cursor = requested
         start = cursor
         end = start + speech_duration
@@ -329,9 +407,76 @@ def _resolve_audio_events(package: dict[str, Any], scenes: list[dict[str, Any]],
                 raise ValueError(f"sound_design.{key} event extends past the measured timeline")
 
 
+def _compress_narration(segment, *, threshold: float, ratio: float, attack: float, release: float):
+    """Bit-exact, vectorised equivalent of :func:`pydub.effects.compress_dynamic_range`.
+
+    pydub's compressor recomputes an RMS window and builds a new AudioSegment
+    for every sample frame (about 1.3 million for a 27 s narration), which makes
+    it the single most expensive step of the audio-mix stage. This computes the
+    same per-frame envelope with a cumulative-sum RMS and applies the same
+    gain/floor arithmetic to all samples at once. The attack/release envelope
+    is sequential, but pydub leaves attenuation unchanged for frames at or
+    below the threshold, so only above-threshold frames need that loop; the
+    expensive log/pow work is vectorised once. Output is sample-identical to
+    pydub's implementation; numpy is already a project dependency.
+    """
+    if segment.sample_width != 2:
+        from pydub.effects import compress_dynamic_range
+        return compress_dynamic_range(segment, threshold=threshold, ratio=ratio, attack=attack, release=release)
+
+    import numpy as np
+    from pydub.utils import db_to_float
+
+    thresh_rms = segment.max_possible_amplitude * db_to_float(threshold)
+    look_frames = int(segment.frame_count(ms=attack))
+    attack_frames = segment.frame_count(ms=attack)
+    release_frames = segment.frame_count(ms=release)
+    channels = segment.channels
+    frame_count = int(segment.frame_count())
+
+    samples = np.frombuffer(segment._data, dtype="<i2").astype(np.int64)
+    cumulative = np.concatenate(([0], np.cumsum(samples * samples, dtype=np.int64)))
+    index = np.arange(frame_count, dtype=np.int64)
+    start = np.maximum(0, index - look_frames) * channels
+    end = index * channels
+    sumsq = cumulative[end] - cumulative[start]
+    counts = end - start
+    rms = np.zeros(frame_count, dtype=np.int64)
+    rms[1:] = np.sqrt(np.divide(sumsq[1:], counts[1:])).astype(np.int64)
+
+    # pydub's envelope holds steady whenever rms <= threshold (its maximum
+    # attenuation is zero there), so only above-threshold frames change it.
+    # Vectorise their dB-over-threshold arithmetic exactly as pydub computes
+    # it: 20 * log(x, 10) == 20 * (log(x) / log(10)).
+    inv_ratio = 1.0 / ratio
+    above_mask = rms > thresh_rms
+    above = np.flatnonzero(above_mask)
+    log10 = math.log(10.0)
+    db_over = 20.0 * (np.log(rms[above].astype(np.float64) / thresh_rms) / log10)
+    max_atten = (1.0 - inv_ratio) * db_over
+
+    attenuation = 0.0
+    envelope = np.zeros(frame_count, dtype=np.float64)
+    for offset, frame in enumerate(above):
+        ceiling = float(max_atten[offset])
+        if attenuation <= ceiling:
+            attenuation = min(attenuation + ceiling / attack_frames, ceiling)
+        else:
+            attenuation = max(attenuation - ceiling / release_frames, 0.0)
+        envelope[frame] = attenuation
+
+    # Frames below the threshold inherit the last active envelope value: that
+    # is exactly what pydub's unchanged-attenuation branch produces. Apply the
+    # identical dB-to-float conversion to every frame in one vectorised pass.
+    last_active = np.maximum.accumulate(np.where(above_mask, index, -1))
+    envelope = np.where(above_mask, envelope, envelope[np.maximum(last_active, 0)])
+    gain = np.repeat(np.power(10.0, -envelope / 20.0), channels)
+    values = np.floor(np.clip(samples.reshape(-1) * gain, -32768, 32767)).astype(np.int16)
+    return segment._spawn(data=values.tobytes())
+
+
 def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: dict[str, Path], duration: float, output: Path, narration_output: Path | None = None) -> Path:
     from pydub import AudioSegment
-    from pydub.effects import compress_dynamic_range
     mix = AudioSegment.silent(duration=round(duration * 1000), frame_rate=48000).set_channels(2)
     narration_bus = AudioSegment.silent(duration=round(duration * 1000), frame_rate=48000).set_channels(2)
     for scene in scenes:
@@ -340,7 +485,7 @@ def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: di
         at = round(scene["start"] * 1000)
         narration_bus = narration_bus.overlay(clip, position=at)
     # Cut rumble, then level the voice so whispers stay audible next to the loud lines.
-    narration_bus = compress_dynamic_range(narration_bus.high_pass_filter(80), threshold=-22.0, ratio=3.0, attack=5.0, release=60.0)
+    narration_bus = _compress_narration(narration_bus.high_pass_filter(80), threshold=-22.0, ratio=3.0, attack=5.0, release=60.0)
     sound = package.get("sound_design", {})
     bed = AudioSegment.silent(duration=len(mix), frame_rate=48000).set_channels(2)
     for event in sound.get("source_events", []):
@@ -473,7 +618,10 @@ def _write_ass(
 _XFADE_SECONDS = 0.2
 # One grade over every shot makes mismatched stock read as a single film.
 # Turns and reveals go colder and harder so the grade itself marks the escalation.
-_TENSION = "eq=contrast=1.1:saturation=0.8:brightness=-0.03,colorbalance=bs=0.04:bm=0.03"
+# This REPLACES the base look on those shots rather than stacking on it: two
+# vignettes and two contrast curves compound, and a low-key reveal ends up almost
+# black (a 36-luma night shot rendered at 7), which loses the face the shot exists for.
+_TENSION = "eq=contrast=1.05:saturation=0.92:brightness=0.035,colorbalance=rs=-0.02:bs=0.05:rh=0.03:bh=-0.03,vignette=PI/6,noise=alls=3:allf=t"
 _J_CUT_SECONDS = 0.12  # the picture changes just before the voice, the way an editor cuts dialogue
 _LOOKS = {
     "cinematic": "eq=contrast=1.07:saturation=0.92:brightness=-0.01,colorbalance=rs=-0.03:bs=0.05:rh=0.04:bh=-0.03,vignette=PI/5,noise=alls=3:allf=t",
@@ -498,14 +646,13 @@ def _motion_filter(motion: str, purpose: str, index: int, frames: int) -> str:
 
 def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], assets: dict[str, Path], work: Path, duration: float) -> Path:
     segments: list[Path] = []
-    lengths: list[float] = []
+    lengths = [scene["end"] - scene["start"] for scene in scenes]
     look = _LOOKS.get(str(package.get("format", {}).get("look", "cinematic")), _LOOKS["cinematic"])
     def render_scene(index: int, scene: dict[str, Any]) -> Path:
         spec = next(s for s in package["scenes"] if s["id"] == scene["id"])
         source = assets[scene["visual_asset_id"]]
         target = work / f"scene_{index:03d}.mp4"
         length = scene["end"] - scene["start"]
-        lengths.append(length)
         # Every scene runs on under the next dissolve, and later scenes start early for the J-cut.
         render_length = length + (_XFADE_SECONDS if index < len(scenes) - 1 else 0.0) + (_J_CUT_SECONDS if index else 0.0)
         is_image = source.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
@@ -517,10 +664,10 @@ def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], asset
         if is_image and (motion_type in {"slow_zoom", "slow_pan"} or purpose == "turn"):
             frames = max(1, round(render_length * 30))
             filters = _motion_filter(motion_type, purpose, index, frames) + (",trim=duration=%.3f,setpts=PTS-STARTPTS" % render_length) + ",fps=30,setsar=1,format=yuv420p"
-        if look:
-            filters += f",{look},format=yuv420p"
-        if purpose in {"turn", "reveal"} and look:
-            filters += f",{_TENSION},format=yuv420p"
+        # Exactly one grade per shot: a turn or reveal carries its own look.
+        grade = _TENSION if (look and purpose in {"turn", "reveal"}) else look
+        if grade:
+            filters += f",{grade},format=yuv420p"
         command = ["ffmpeg", "-y", "-v", "error"]
         if is_image:
             command += ["-loop", "1", "-framerate", "30", "-i", str(source)]
@@ -586,6 +733,28 @@ def _narration_transcript(scenes: list[dict[str, Any]]) -> dict[str, Any]:
     return {"words": words}
 
 
+def _caption_timing_mode(package: dict[str, Any]) -> str:
+    """Which word-timing source this package will actually use.
+
+    A supplied ``word_timing_file`` wins over ``timing``, which is the same
+    precedence ``_caption_events`` applies. Preflight asks this so a package is
+    only charged for a key it will really spend.
+    """
+    captions = package.get("captions") or {}
+    if not captions.get("enabled", True):
+        return "disabled"
+    if captions.get("word_timing_file"):
+        return "file"
+    timing = str(captions.get("timing") or "scribe").strip().lower()
+    if timing not in {"scribe", "narration"}:
+        raise ValueError(
+            f"captions.timing {timing!r} is not supported; use 'scribe' "
+            "(measured word timing), 'narration' (estimated), or 'file' with "
+            "captions.word_timing_file"
+        )
+    return timing
+
+
 def _caption_events(
     package: dict[str, Any],
     scenes: list[dict[str, Any]],
@@ -599,11 +768,11 @@ def _caption_events(
 
     profile = profile or SIDELPLOT_PROFILE
     captions_cfg = package.get("captions", {})
-    if not captions_cfg.get("enabled", True):
+    mode = _caption_timing_mode(package)
+    if mode == "disabled":
         return [], "disabled"
     script = " ".join(s["narration"] for s in package["scenes"])
     max_words = int(captions_cfg.get("max_words", profile.caption_max_words))
-    mode = captions_cfg.get("word_timing_file") and "file" or captions_cfg.get("timing", "scribe")
 
     if mode == "file":
         path = (Path(package["_package_path"]).parent / captions_cfg["word_timing_file"]).resolve()
@@ -613,12 +782,61 @@ def _caption_events(
     elif mode == "narration":
         transcript = _narration_transcript(scenes)
     else:
-        transcript = transcribe_audio(work / "narration_only.wav", work / "transcripts")
+        transcript = transcribe_audio(work / "narration.wav", work / "transcripts")
 
     captions, similarity = captions_from_transcript(transcript, script, max_words=max_words)
     if similarity < 0.7:
         raise RuntimeError(f"Caption transcript does not match narration (similarity {similarity:.2f})")
     return captions, str(mode)
+
+
+def _cover_text(package: dict[str, Any]) -> str:
+    """The words set on the default cover: the story's own hook line first."""
+    cover = package.get("cover") or {}
+    candidates = (
+        cover.get("text"),
+        (package.get("hook") or {}).get("overlay_text"),
+        (package.get("metadata") or {}).get("youtube_title"),
+        package.get("topic"),
+    )
+    for candidate in candidates:
+        text = str(candidate or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _cover_frame(
+    package: dict[str, Any],
+    visuals: Path,
+    duration: float,
+    work: Path,
+    *,
+    profile: SideplotProfile | None = None,
+) -> dict[str, Any]:
+    """Write ``cover.jpg`` from the pre-caption picture and record its source.
+
+    The master has the captions and the hook overlay burned in, so a frame taken
+    from it puts caption text on the thumbnail. ``visuals`` is the exact picture
+    the master was encoded from, on the same 30 fps timeline, so the same
+    timestamp lands on the same shot with no burned-in words.
+    """
+    profile = profile or SIDELPLOT_PROFILE
+    requested = float((package.get("cover") or {}).get("frame_time", 0.5) or 0.5)
+    # The cover must sit inside the measured timeline the master was cut to.
+    frame_time = min(max(0.0, requested), max(0.0, duration - 0.1))
+    frame = work / ".cover_frame.jpg"
+    _run(["ffmpeg", "-y", "-v", "error", "-ss", f"{frame_time:.3f}", "-i", str(visuals), "-frames:v", "1", "-q:v", "2", str(frame)])
+    text = _cover_text(package)
+    cover = work / "cover.jpg"
+    if text:
+        from pipeline.sideplot_thumbnail import compose_cover
+
+        compose_cover(frame, cover, text, profile=profile)
+    else:
+        shutil.copyfile(frame, cover)
+    frame.unlink(missing_ok=True)
+    return {"source": "visual.mp4", "frame_time": round(frame_time, 3), "text": text}
 
 
 def _write_cut_review(video: Path, scenes: list[dict[str, Any]], output: Path) -> None:
@@ -662,13 +880,54 @@ def _loudness(path: Path) -> dict[str, float | None]:
     }
 
 
-def _black_intervals(path: Path, *, minimum: float = 0.4) -> list[float]:
-    """Return the start time of every unplanned-looking black stretch."""
+_BLACK_RANGE_RE = re.compile(
+    r"black_start:(-?\d+(?:\.\d+)?)\s+black_end:(-?\d+(?:\.\d+)?)"
+)
+#: How close to the end of the master a black interval must reach before it is a
+#: dead final sample. black_end is the first non-black frame (or EOF), so this
+#: absorbs frame-timing rounding without catching an ordinary mid-video dip.
+_BLACK_TAIL_END_SLACK_SECONDS = 0.15
+#: Conservative pixel threshold: 0.10 also flags a legitimately dark final
+#: scene, 0.08 still catches real (including limited-range) black.
+_BLACK_PIX_TH = 0.08
+#: A dead final sample may be shorter than the 0.4s general black search.
+_BLACK_TAIL_MIN_SECONDS = 0.12
+
+
+def _black_ranges(
+    path: Path, *, minimum: float = 0.4, pix_th: float = _BLACK_PIX_TH
+) -> list[tuple[float, float]]:
+    """Return ``(start, end)`` for every black stretch of at least ``minimum`` s."""
     result = _run(
-        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-vf", f"blackdetect=d={minimum}:pix_th=0.10", "-an", "-f", "null", "-"],
+        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-vf", f"blackdetect=d={minimum:g}:pix_th={pix_th:g}", "-an", "-f", "null", "-"],
         timeout=900,
     )
-    return [float(value) for value in re.findall(r"black_start:([0-9.]+)", result.stderr)]
+    return [
+        (float(start), float(end))
+        for start, end in _BLACK_RANGE_RE.findall(result.stderr)
+        if float(end) - float(start) >= minimum - 1e-6
+    ]
+
+
+def _final_black_interval(
+    ranges: list[tuple[float, float]], duration: float
+) -> tuple[float, float] | None:
+    """The black stretch that still holds at the end of the master, if any.
+
+    The renderer never fades out after the last scene, so a black tail is an
+    export defect rather than an intentional transition. Only the start times
+    used to be reported (as a warning), which let a fully black final sample
+    ship as READY_FOR_REVIEW.
+
+    ``duration`` must be the VIDEO STREAM duration, not the container duration:
+    blackdetect reports frame times on the video stream, and a longer audio bed
+    would otherwise push the cutoff past the last black frame.
+    """
+    if duration <= 0.0:
+        return None
+    cutoff = duration - _BLACK_TAIL_END_SLACK_SECONDS
+    tails = [pair for pair in ranges if pair[1] >= cutoff and pair[1] > pair[0]]
+    return max(tails, key=lambda pair: pair[1] - pair[0]) if tails else None
 
 
 def _quality_report(
@@ -727,14 +986,41 @@ def _quality_report(
     if integrated is not None and not -18.0 <= integrated <= -14.0:
         warnings.append(f"integrated loudness {integrated:.1f} LUFS is outside the -16 LUFS target")
 
-    black = _black_intervals(master)
+    black_ranges = _black_ranges(master)
+    black = [start for start, _end in black_ranges]
     if black:
         warnings.append("black frames detected at " + ", ".join(f"{value:.1f}s" for value in black[:4]))
+    tail_ranges = _black_ranges(master, minimum=_BLACK_TAIL_MIN_SECONDS)
+    final_black = _final_black_interval(tail_ranges, probe["video_duration_seconds"])
+    if final_black is not None:
+        # A dead final sample is an export defect, not a subjective call: it
+        # fails the build the same way a short stream or a bad codec does.
+        errors.append(
+            f"final sample is fully black ({final_black[0]:.2f}s..{final_black[1]:.2f}s) — "
+            "the edit did not fill the end of the timeline"
+        )
 
     try:
         _run(["ffmpeg", "-v", "error", "-i", str(master), "-f", "null", "-"], timeout=1800)
     except Exception as error:
         errors.append(f"output does not decode cleanly: {error}")
+
+    # Shared production-QA gate, measured from the delivered file. By default a
+    # failure is a warning (the render's own checks above already gate the build);
+    # SIDEPLOT_STRICT_QA=1 promotes the objective failures to hard errors.
+    production_qa = _production_qa(package, scenes, captions, master, duration, audio, profile)
+    if "error" in production_qa:
+        warnings.append(production_qa["error"])
+    else:
+        strict = os.getenv("SIDEPLOT_STRICT_QA", "").lower() in {"1", "true", "yes"}
+        for gate in production_qa["failures"]:
+            if gate["name"] not in _QA_SURFACED_GATES:
+                continue
+            message = f"production QA {gate['name']}: {gate['measured']} — {gate['detail']}".strip(" —")
+            if strict:
+                errors.append(message)
+            else:
+                warnings.append(message)
 
     summary = {
         "duration": round(probe["duration_seconds"], 2),
@@ -747,9 +1033,10 @@ def _quality_report(
         "peak_audio_dbtp": peak,
         "integrated_lufs": integrated,
         "black_intervals": black,
+        "final_black_sample": list(final_black) if final_black is not None else None,
         "status": "PASS" if not errors else "FAIL",
     }
-    return errors, {"summary": summary, "errors": errors, "warnings": warnings, "media": probe}
+    return errors, {"summary": summary, "errors": errors, "warnings": warnings, "media": probe, "production_qa": production_qa}
 
 
 def _repeated_visuals(scenes: list[dict[str, Any]]) -> list[str]:
@@ -761,11 +1048,123 @@ def _repeated_visuals(scenes: list[dict[str, Any]]) -> list[str]:
     return repeated
 
 
-KEPT_OUTPUTS = {"master.mp4", "cover.jpg", "metadata.json"}
+#: Sideplot masters are loudness-normalised to this integrated target, so any
+#: shared gate that judges loudness must compare against the same number.
+_SIDEPLOT_TARGET_LUFS = -16.0
+
+#: Objective production-QA gates surfaced to the Sideplot report. These are the
+#: value-add checks the render's own QA does not already make (caption overlap and
+#: on-screen duration, frozen frames, shot pacing/coverage, banned phrases, and
+#: the absolute duration window). The dead-final-sample gate is listed too so its
+#: measured value is visible in the persisted gate report, even though the local
+#: check above already hard-fails that defect. Editorial gates (hook readability, caption line
+#: count, safe-area tokens) and gates needing inputs Sideplot does not produce
+#: (word alignment, speaker drift) are left out: they would only add subjective
+#: noise, not catch a real defect.
+_QA_SURFACED_GATES = frozenset(
+    {
+        "sync.caption_coverage",
+        "sync.caption_overlap",
+        "sync.caption_duration",
+        "video.duration",
+        "video.final_black",
+        "video.frozen_frames",
+        "video.static_shot",
+        "video.shot_coverage",
+        "policy.banned_phrases",
+    }
+)
+
+
+def _production_qa(
+    package: dict[str, Any],
+    scenes: list[dict[str, Any]],
+    captions: list[tuple[str, float, float]],
+    master: Path,
+    duration: float,
+    loudness: dict[str, Any],
+    profile: SideplotProfile,
+) -> dict[str, Any]:
+    """Run the shared production-QA gate over the delivered master.
+
+    Returns ``{"passed", "failures", "warnings", "gates"}`` or ``{"error": ...}``
+    when the gate could not run. It never raises: a missing tool becomes a
+    recorded warning, not a crashed render.
+    """
+    try:
+        from pipeline.qa.production_qa import QaContext, run_production_qa
+    except Exception as error:  # pragma: no cover - import is always available
+        return {"error": f"production QA unavailable: {error}"}
+
+    # Scenes are the shot plan. The renderer turns a 'static' scene into a slow
+    # zoom so the delivered shot always moves; report it as moving so the
+    # static-shot gate measures the cut that shipped, not the plan's intent.
+    shot_plan = {
+        "shots": [
+            {
+                "start": float(scene["start"]),
+                "end": float(scene["end"]),
+                "motion": "moving",
+            }
+            for scene in scenes
+        ]
+    }
+    hook = str((package.get("hook") or {}).get("overlay_text") or "")
+    script = " ".join(str(scene.get("narration", "")) for scene in scenes)
+    try:
+        context = QaContext(
+            video_path=str(master),
+            shot_plan=shot_plan,
+            captions=list(captions),
+            loudness=loudness or None,
+            script=script,
+            on_screen_hook=hook,
+            target_duration=float(duration),
+            target_loudness=_SIDEPLOT_TARGET_LUFS,
+            min_duration=float(profile.min_duration_seconds),
+            max_duration=float(profile.max_duration_seconds),
+            max_static_shot_seconds=float(profile.max_shot_seconds),
+            frame_rate=int(profile.fps),
+            width=int(profile.width),
+            height=int(profile.height),
+        )
+        report = run_production_qa(context)
+    except Exception as error:
+        return {"error": f"production QA failed to run: {error}"}
+
+    return {
+        "passed": report.passed,
+        "failures": [gate.to_dict() for gate in report.failures()],
+        "warnings": [gate.to_dict() for gate in report.warnings()],
+        "gates": [gate.to_dict() for gate in report.gates],
+    }
+
+
+# Review artifacts a person needs to accept or reject a cut. They stay in the
+# work directory; only the upload folder is minimal (publish_upload copies
+# master.mp4, cover.jpg and metadata.txt into Video_N).
+KEPT_OUTPUTS = frozenset(
+    {
+        "master.mp4",
+        "cover.jpg",
+        "metadata.json",
+        "cut_review.jpg",
+        "script.txt",
+        "captions.srt",
+        "asset_manifest.json",
+        "build_report.json",
+        "qa_report.json",
+        "manifest.json",
+        "edl.json",
+        "research_report.json",
+    }
+)
 
 
 def _prune_outputs(work: Path) -> None:
-    # Keep only the deliverables after a successful run unless debugging reports are requested.
+    # Drop only the large intermediates (preview, platform copies, audio stems,
+    # scratch). The review record stays in the work directory; the upload folder
+    # is the minimal deliverable. SIDEPLOT_KEEP_REPORTS=1 keeps everything.
     if os.getenv("SIDEPLOT_KEEP_REPORTS", "").lower() in {"1", "true", "yes"}:
         return
     for child in work.iterdir():
@@ -795,18 +1194,20 @@ def run_sideplot(
     if missing:
         raise RuntimeError("Required media tools are missing from PATH: " + ", ".join(missing))
     needed_keys = []
-    if not os.getenv("OPENROUTER_API_KEY", "").strip():
+    provider = _narration_provider(package)
+    if provider == "elevenlabs":
+        from pipeline.audio.elevenlabs_tts import elevenlabs_key
+
+        if not elevenlabs_key():
+            needed_keys.append("ELEVENLABS_API_KEY")
+    elif provider == "openrouter" and not os.getenv("OPENROUTER_API_KEY", "").strip():
         needed_keys.append("OPENROUTER_API_KEY")
     if any(asset.get("acquisition") == "search" for asset in package["assets"]) and not os.getenv("PEXELS_API_KEY", "").strip():
         needed_keys.append("PEXELS_API_KEY")
-    caption_timing = (package.get("captions") or {}).get("timing", "scribe")
-    if (
-        caption_timing == "scribe"
-        and (package.get("captions") or {}).get("enabled", True)
-        and not (package.get("captions") or {}).get("word_timing_file")
-        and not os.getenv("ELEVENLABS_API_KEY", "").strip()
-    ):
-        needed_keys.append("ELEVENLABS_API_KEY (or set captions.timing to 'narration')")
+    if _caption_timing_mode(package) == "scribe" and not os.getenv("NVIDIA_API_KEY", "").strip():
+        # Measured word timing is transcribed by NVIDIA Parakeet, not ElevenLabs;
+        # narration timing and a supplied word_timing_file need no key at all.
+        needed_keys.append("NVIDIA_API_KEY (or set captions.timing to 'narration')")
     if needed_keys:
         raise RuntimeError("Missing required configuration before acquisition: " + ", ".join(needed_keys))
     package_dir = Path(package["_package_path"]).parent
@@ -848,6 +1249,13 @@ def run_sideplot(
         report["stages"]["voice"] = "complete"
         report["stage_seconds"]["voice"] = round(time.monotonic() - phase_started, 2)
         report["voice_cache_hits"] = cache_hits
+        report["voice_provider"] = provider
+        report["voice_model"] = _narration_model(package, provider)
+        if provider == "elevenlabs":
+            # ``cache_hit`` is a reliable per-request flag (set inside the cache
+            # lock): a hit reused the paid take, a miss bought a new one. Report
+            # that fact only; never infer a price from the character count.
+            report["voice_request"] = "cached" if cache_hits else "paid"
         scenes, duration = _timeline(package, narration)
         if abs(duration - float(package["target_duration"])) > 3:
             report["warnings"].append(f"Measured duration {duration:.1f}s differs from target {float(package['target_duration']):.1f}s; target is advisory.")
@@ -876,6 +1284,20 @@ def run_sideplot(
         atomic_write_text(work / "script.txt", "\n\n".join(scene["narration"] for scene in package["scenes"]) + "\n")
         scratch = work / ".work"
         scratch.mkdir(exist_ok=True)
+        # Visual rendering (ffmpeg subprocesses) and the audio mix (single-threaded
+        # pydub maths) write disjoint scratch files; only the final mux needs both.
+        # Start the render on its own thread now so its ffmpeg workers use the
+        # cores the pure-Python mix leaves idle, and join it at the render stage.
+        visuals_result: dict[str, Any] = {}
+
+        def _render_visuals_worker() -> None:
+            try:
+                visuals_result["visuals"] = _render_visuals(package, scenes, assets, scratch, duration)
+            except BaseException as error:  # re-raised at the join point
+                visuals_result["error"] = error
+
+        visuals_thread = threading.Thread(target=_render_visuals_worker, name="sideplot-visuals", daemon=True)
+        visuals_thread.start()
         current_stage = "audio_mix"
         phase_started = time.monotonic()
         profile = SIDELPLOT_PROFILE
@@ -917,7 +1339,10 @@ def run_sideplot(
         )
         current_stage = "render"
         phase_started = time.monotonic()
-        visuals = _render_visuals(package, scenes, assets, scratch, duration)
+        visuals_thread.join()
+        if "error" in visuals_result:
+            raise visuals_result["error"]
+        visuals = visuals_result["visuals"]
         master = work / "master.mp4"
         sub_path = _filter_path(ass_path)
         video_inputs = ["-i", str(visuals)]
@@ -948,21 +1373,10 @@ def run_sideplot(
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "30", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
                 str(work / "preview.mp4"),
             ])
-        cover_time = min(max(0.0, float(package.get("cover", {}).get("frame_time", 0.5))), max(0, duration - .1))
-        cover = work / "cover.jpg"
-        _run(["ffmpeg", "-y", "-v", "error", "-i", str(master), "-ss", f"{cover_time:.3f}", "-frames:v", "1", "-q:v", "2", str(cover)])
+        # The cover comes from the pre-caption picture, never the burned-in master.
+        cover_record = _cover_frame(package, visuals, duration, work, profile=profile)
+        report["cover"] = cover_record
         _write_cut_review(master, scenes, work / "cut_review.jpg")
-        cover_cfg = package.get("cover", {})
-        if cover_cfg.get("text"):
-            from PIL import Image, ImageDraw, ImageFont
-            image = Image.open(cover).convert("RGB")
-            draw = ImageDraw.Draw(image)
-            font = ImageFont.truetype("arial.ttf", 70) if Path("C:/Windows/Fonts/arial.ttf").exists() else ImageFont.load_default()
-            text = "\n".join(textwrap.wrap(str(cover_cfg["text"]), width=22))
-            bbox = draw.multiline_textbbox((0, 0), text, font=font, align="center", spacing=8, stroke_width=2)
-            x, y = (image.width - (bbox[2] - bbox[0])) // 2, image.height * 2 // 3
-            draw.multiline_text((x, y), text, font=font, fill="#f4f1ea", align="center", spacing=8, stroke_width=2, stroke_fill="#151515")
-            image.save(cover, quality=94)
         metadata = {"content_id": package["content_id"], "topic": package["topic"], "platforms": {p: package["metadata"] for p in package["platforms"]}, "research_sources": package.get("sources", []), "cover": "cover.jpg"}
         atomic_write_json(work / "metadata.json", metadata)
         atomic_write_json(work / "asset_manifest.json", {"assets": asset_manifest})
@@ -986,8 +1400,8 @@ def run_sideplot(
             outputs.append("preview.mp4")
         if profile.keep_audio_stems:
             outputs += ["audio/narration.wav", "audio/final_mix.wav"]
-        report.update({"status": "TEST_ONLY_RENDER" if package.get("test_only") else "READY_FOR_REVIEW", "duration_seconds": probe["duration_seconds"], "media": probe, "qa": "passed", "output_files": sorted(outputs), "tts_characters": sum(len(scene["narration"]) for scene in package["scenes"]), "tts_model": package.get("voice", {}).get("model", "fish-audio/s2.1-pro-free:free"), "elapsed_seconds": round(time.monotonic() - started, 2)})
-        atomic_write_json(work / "qa_report.json", {"status": report["status"], **qa, "timeline_duration_seconds": duration, "scene_count": len(scenes), "caption_count": len(captions), "asset_count": len(asset_manifest)})
+        report.update({"status": "TEST_ONLY_RENDER" if package.get("test_only") else "READY_FOR_REVIEW", "duration_seconds": probe["duration_seconds"], "media": probe, "qa": "passed", "output_files": sorted(outputs), "tts_characters": sum(len(scene["narration"]) for scene in package["scenes"]), "tts_model": _narration_model(package, provider), "elapsed_seconds": round(time.monotonic() - started, 2)})
+        atomic_write_json(work / "qa_report.json", {"status": report["status"], **qa, "master_sha256": file_hash(master), "timeline_duration_seconds": duration, "scene_count": len(scenes), "caption_count": len(captions), "asset_count": len(asset_manifest)})
         atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": report["status"], "package": package["_package_path"], "package_sha256": package_digest})
         atomic_write_json(work / "build_report.json", report)
         shutil.rmtree(scratch, ignore_errors=True)
