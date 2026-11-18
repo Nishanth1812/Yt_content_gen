@@ -30,6 +30,7 @@ from pipeline.sideplot_assets import (
     load_environment,
     search_authentic_audio,
 )
+from pipeline.sideplot_feedback import PlanningCues, annotate_plan
 from pipeline.sideplot_media import run_command
 from pipeline.sideplot_planner import ScriptPlan, ScenePlan, _detect_genre, plan_from_file
 from pipeline.sideplot_runner import run_sideplot
@@ -92,6 +93,7 @@ def build_from_script(
     providers: Sequence[Any] | None = None,
     allow_generated_cards: bool = True,
     dry_run: bool = False,
+    cues: PlanningCues | None = None,
 ) -> BuildResult:
     """Turn one script file into a reviewed 9:16 video package."""
     load_environment()
@@ -101,6 +103,10 @@ def build_from_script(
         raise FileNotFoundError(f"Script not found: {script_file}")
     plan = plan_from_file(script_file, topic=topic, content_id=content_id, series=series, profile=profile)
     applied = _apply_overrides(plan, overrides or _load_overrides(script_file), profile=profile)
+    # Evidence is recorded on the plan that will be rendered, and kept out of
+    # the cache fingerprint so a refresh never invalidates paid-for media.
+    plan = annotate_plan(applied["plan"], cues)
+    applied = {**applied, "plan": plan}
     folders = sideplot_dirs()
     folder = slugify(plan.content_id, 48)
     # Finished videos get their own folder under Sideplot/Videos; the plan, the

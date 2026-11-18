@@ -7,7 +7,9 @@ import json
 import sys
 from pathlib import Path
 
+from backend.youtube_analytics import refresh_planning_report
 from pipeline.sideplot_build import build_from_script
+from pipeline.sideplot_feedback import planning_cues
 from pipeline.sideplot_runner import run_sideplot
 
 
@@ -22,6 +24,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--overrides", type=Path, default=None, help="Optional overrides JSON")
     parser.add_argument("--caption-timing", choices=("scribe", "narration"), default=None, help="Word timing source for captions")
     parser.add_argument("--dry-run", action="store_true", help="Write the package and research report without rendering")
+    parser.add_argument(
+        "--refresh-analytics", action="store_true",
+        help="Refresh up to eight eligible YouTube retention curves before planning (read-only).",
+    )
     parser.add_argument("--no-generated-cards", action="store_true", help="Fail instead of generating a card when no material is found")
     parser.add_argument("--thumbnail", action="store_true", help="Generate a 9:16 cover image with the configured image model")
     parser.add_argument("--thumbnail-model", default="", help="Image model for --thumbnail (default inclusionai/ming-image-0.1-design)")
@@ -41,12 +47,21 @@ def main(argv: list[str] | None = None) -> int:
         if args.resume:
             print("Resume applies to package runs; a script build always starts a new run.", file=sys.stderr)
             return 2
+        if args.refresh_analytics:
+            try:
+                result = refresh_planning_report()
+                print(f"analytics: refreshed {result['withCurves']}/{result['requested']} selected curves (maximum 8 requests)")
+            except Exception:
+                print("warning: analytics refresh failed; using cached guidance if it is fresh", file=sys.stderr)
+        cues = planning_cues()
+        print(f"planning: {cues.guidance}")
         result = build_from_script(
             args.script,
             output_root=args.output_root,
             topic=args.topic,
             content_id=args.content_id,
             series=args.series,
+            cues=cues,
             overrides=overrides,
             force=args.force_refresh,
             allow_generated_cards=not args.no_generated_cards,
