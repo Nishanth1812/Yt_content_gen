@@ -4,6 +4,7 @@ Maps every category to the DECLARE->ASSESS->ISOLATE->PROCESS->BUILD->REVEAL form
 
 Generates StoryOutput with a StoryBlueprint attached for structural scoring.
 """
+import operator
 import random
 from dataclasses import dataclass
 from typing import List, Tuple
@@ -11,6 +12,12 @@ from typing import List, Tuple
 from core.archetypes import StoryArchetype
 from core.constraints import ContentConstraints
 from pipeline.story_generator import StoryOutput, StoryBlueprint
+
+#: Exactly the seed values ``random.Random`` accepts: integer-like values,
+#: float, str, bytes and bytearray. ``None`` means "unseeded, vary per run".
+#: Integer seeds keep their canonical one-to-one mapping onto the authored
+#: variants; every other accepted type still selects a stable variant.
+StorySeed = int | float | str | bytes | bytearray | None
 
 
 @dataclass
@@ -449,8 +456,10 @@ BEAT_DURATIONS = [2.0, 2.2, 2.4, 2.6, 3.0, 3.2]
 
 # The animated-fruit lane is a coherent mini-sitcom, not a random-line bank.
 # Each entry below is one complete six-beat story (declare -> reveal) starring a
-# single fruit in a single setting. Beats never reference a different fruit, so
-# mixing stages from different entries is impossible by construction.
+# single fruit in a single setting, with a concrete visual opening, an escalating
+# middle and a question that lands the payoff. Beats never reference a different
+# fruit, so mixing stages from different entries is impossible by construction.
+# Six distinct stories per archetype give each canonical seed its own narrative.
 FRUIT_STORY_TEMPLATES: dict[str, list[list[str]]] = {
     "Banana HR": [
         [
@@ -485,6 +494,22 @@ FRUIT_STORY_TEMPLATES: dict[str, list[list[str]]] = {
             "By five the banana owned the snack drawer.",
             "Would you survive one week with this banana?",
         ],
+        [
+            "The banana scheduled a review with itself.",
+            "The banana gave itself a glowing written evaluation.",
+            "The banana filed the review under company secrets.",
+            "Then the banana demanded a raise from the printer.",
+            "By four the banana managed the whole building.",
+            "Would you sign this banana's performance review?",
+        ],
+        [
+            "A banana installed a clock for peels.",
+            "The banana clocked everyone in at the peel counter.",
+            "Nobody knew the banana kept the only key.",
+            "Then the banana rewrote the timesheet for itself.",
+            "By Friday the banana owned every lunch break.",
+            "Would you clock in for this banana?",
+        ],
     ],
     "Orange DMV": [
         [
@@ -517,7 +542,23 @@ FRUIT_STORY_TEMPLATES: dict[str, list[list[str]]] = {
             "The clerk asked the orange to smile.",
             "The orange blinked with its whole stem.",
             "Then the orange failed the eye test again.",
-            "Would you approve this orange licence?",
+            "Would you renew this orange's licence?",
+        ],
+        [
+            "The orange took number forty-two today.",
+            "The orange carried a DMV licence with no photo.",
+            "The clerk asked the orange to show a face.",
+            "Then the orange offered a pebble as ID.",
+            "The desk stamped the orange approved anyway.",
+            "Would you trust this orange on the road?",
+        ],
+        [
+            "The DMV failed this orange's vision test.",
+            "The orange read the DMV chart backwards and grinned.",
+            "The clerk asked the orange to remove its stem.",
+            "Then the orange insisted the stem was its signature.",
+            "By closing the orange had its own parking space.",
+            "Should the DMV licence this orange?",
         ],
     ],
     "Apple Gym": [
@@ -553,6 +594,22 @@ FRUIT_STORY_TEMPLATES: dict[str, list[list[str]]] = {
             "Then the apple bruised both its knees.",
             "Would you spot this stubborn apple?",
         ],
+        [
+            "An apple booked the gym's squat rack.",
+            "The apple left a juice ring on every machine.",
+            "The trainer asked the apple to wipe it down.",
+            "Then the apple bench-pressed the cleaning bucket.",
+            "By six the apple had joined every class.",
+            "Would you share a gym with this apple?",
+        ],
+        [
+            "An apple signed the waiver in juice.",
+            "The apple listed one previous injury: gravity.",
+            "The trainer warned the apple about the treadmill.",
+            "Then the apple set the speed to maximum.",
+            "The apple's juice trail led straight to the exit.",
+            "Would you spot this apple on the bench?",
+        ],
     ],
     "Grapes Union": [
         [
@@ -586,6 +643,22 @@ FRUIT_STORY_TEMPLATES: dict[str, list[list[str]]] = {
             "Then the grapes stopped the whole conveyor.",
             "By noon the grapes ran the packing line.",
             "Would you join the grapes on strike?",
+        ],
+        [
+            "The grapes elected a shop steward today.",
+            "The grapes demanded a voice in every blend.",
+            "The foreman offered the grapes a smaller crate.",
+            "Then the grapes rolled onto the conveyor together.",
+            "By noon the whole line followed the grapes.",
+            "Would you join this grape union?",
+        ],
+        [
+            "A grape refused to enter the press.",
+            "The grapes held a vote by rolling in silence.",
+            "The manager offered the grapes better lighting.",
+            "Then the grapes wrote their demands in juice.",
+            "By dusk the press stood empty for the grapes.",
+            "Would you stand with these grapes?",
         ],
     ],
     "Lemon Weather": [
@@ -621,6 +694,22 @@ FRUIT_STORY_TEMPLATES: dict[str, list[list[str]]] = {
             "By noon the lemon predicted sour sunshine.",
             "What weather would this lemon promise?",
         ],
+        [
+            "The lemon forecast sour rain for noon.",
+            "The lemon drew a cyclone on the studio glass.",
+            "The producer asked the lemon to stop.",
+            "Then the lemon promised hail the size of seeds.",
+            "By noon the lemon had changed it twice.",
+            "Would you pack an umbrella for this lemon?",
+        ],
+        [
+            "The lemon forecast sunshine made of zest.",
+            "The lemon wore sunglasses indoors for the forecast.",
+            "The lemon ignored the producer's numbers.",
+            "Then the lemon reported freezing rain in July.",
+            "The studio windows fogged at the lemon's words.",
+            "Would you trust a lemon with the weather?",
+        ],
     ],
     "Pineapple Bouncer": [
         [
@@ -655,6 +744,22 @@ FRUIT_STORY_TEMPLATES: dict[str, list[list[str]]] = {
             "By two the pineapple danced on the door.",
             "Would you trust this pineapple with the club?",
         ],
+        [
+            "The pineapple stamped every guest's wrist.",
+            "The pineapple kept a list of forbidden haircuts.",
+            "A guest asked the pineapple to explain the rules.",
+            "Then the pineapple changed the list mid-sentence.",
+            "By midnight the pineapple was stamping its own wrist.",
+            "Would you get past this pineapple tonight?",
+        ],
+        [
+            "The pineapple checked IDs at the door.",
+            "The pineapple turned away a guest for smiling.",
+            "The manager asked the pineapple to lighten up.",
+            "Then the pineapple invented a new rule on the spot.",
+            "By two the pineapple was guarding the empty bar.",
+            "Would you argue with this pineapple?",
+        ],
     ],
 }
 
@@ -682,7 +787,7 @@ def fruit_bank_for(archetype_name: str | None) -> dict[str, list[str]] | None:
 
 
 def _select_fruit_beats(
-    archetype_name: str | None, seed: int | None = None
+    archetype_name: str | None, seed: StorySeed = None
 ) -> List[Tuple[str, str]] | None:
     """Pick one coherent six-beat story from the archetype's own bank.
 
@@ -693,20 +798,32 @@ def _select_fruit_beats(
     if not bank:
         return None
     variant_count = min(len(bank[stage]) for stage in STAGE_ORDER)
-    chooser = random.Random(seed) if seed is not None else random
-    index = chooser.randrange(variant_count)
+    if seed is None:
+        index = random.randrange(variant_count)
+    else:
+        # Canonical INTEGER seeds map one-to-one onto the authored stories, so
+        # a seeded sweep exercises every distinct narrative instead of
+        # colliding on a few indices. Other seed types are the ones
+        # random.Random has always accepted (str, bytes, bytearray, float):
+        # derive their index with Random instead of int(), which rejects them
+        # and crashed callers that used string seeds. Either way, the same seed
+        # always selects the same complete story.
+        try:
+            index = operator.index(seed) % variant_count
+        except TypeError:
+            index = random.Random(seed).randrange(variant_count)
     return [(bank[stage][index], stage) for stage in STAGE_ORDER]
 
 
 
 def select_fruit_template(
-    archetype_name: str, seed: int | None = None
+    archetype_name: str, seed: StorySeed = None
 ) -> List[str] | None:
     """Pick one complete six-beat fruit story for an archetype.
 
     ``seed`` makes the choice deterministic (useful for tests); without a seed
     the shared ``random`` module is used so repeat runs vary between the
-    internally-coherent variants.
+    internally-coherent variants. Accepted seed types match ``random.Random``.
     """
     beats = _select_fruit_beats(archetype_name, seed=seed)
     if beats is None:
@@ -717,7 +834,7 @@ def select_fruit_template(
 def _build_beats(
     category: str,
     archetype: StoryArchetype | None = None,
-    seed: int | None = None,
+    seed: StorySeed = None,
     archetype_name: str | None = None,
 ) -> List[NarrativeBeat]:
     """Build a 6-beat narrative progression for a category.
@@ -821,7 +938,7 @@ def generate_dynamic_story(
     archetype: StoryArchetype,
     constraints: ContentConstraints,
     trend_topic: str | None = None,
-    seed: int | None = None,
+    seed: StorySeed = None,
 ) -> StoryOutput:
     category = getattr(archetype, "content_category", "mystery")
     beats = _build_beats(

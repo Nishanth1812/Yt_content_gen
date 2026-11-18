@@ -116,6 +116,29 @@ class TestFruitStoryTemplates(unittest.TestCase):
     def test_select_fruit_template_rejects_unknown_archetype(self):
         self.assertIsNone(select_fruit_template("Not A Fruit"))
 
+    def test_string_seed_is_accepted_deterministic_and_valid(self):
+        # int(seed) used to crash here even though random.Random accepts str.
+        archetype = next(a for a in FRUIT_ARCHETYPES if a.name == "Banana HR")
+        first = generate_dynamic_story(archetype, CONSTRAINTS, seed="banana-1")
+        second = generate_dynamic_story(archetype, CONSTRAINTS, seed="banana-1")
+        self.assertEqual(first.voice_script, second.voice_script)
+        self.assertTrue(validate_story_content(first, CONSTRAINTS).passed)
+
+        templates = select_fruit_template("Banana HR", seed="banana-1")
+        self.assertIsNotNone(templates)
+        self.assertEqual(len(templates), 6)
+        self.assertEqual(templates, select_fruit_template("Banana HR", seed="banana-1"))
+
+    def test_other_random_accepted_seed_types_keep_working(self):
+        # Preserve the seed types random.Random has always accepted; integer
+        # seeds keep their canonical one-to-one variant mapping (tested above).
+        for seed in (b"banana", 1.5):
+            with self.subTest(seed=seed):
+                beats = select_fruit_template("Banana HR", seed=seed)
+                self.assertIsNotNone(beats)
+                self.assertEqual(len(beats), 6)
+                self.assertEqual(beats, select_fruit_template("Banana HR", seed=seed))
+
 
 class TestFruitArchetypeBeatBanks(unittest.TestCase):
     """Regression tests for the shared-bank fruit-mismatch bug.
@@ -433,6 +456,45 @@ def test_batch_generate_stories_empty_candidates_use_canned(capsys):
     out = capsys.readouterr().out
     assert "Warning: AI candidate 1/3 failed (empty reply); using canned template" in out
     assert "Warning: AI candidate 3/3 failed (empty reply); using canned template" in out
+
+
+class TestFruitNarrativeVariety(unittest.TestCase):
+    """Real story variety: six authored narratives, one per canonical seed."""
+
+    def test_each_archetype_has_six_distinct_stories(self):
+        for archetype in FRUIT_ARCHETYPES:
+            with self.subTest(archetype=archetype.name):
+                variants = FRUIT_STORY_TEMPLATES[archetype.name]
+                self.assertGreaterEqual(len(variants), 6)
+                hooks = [variant[0] for variant in variants]
+                payoffs = [variant[-1] for variant in variants]
+                self.assertEqual(len(hooks), len(set(hooks)), "repeated opening hook")
+                self.assertEqual(len(payoffs), len(set(payoffs)), "repeated payoff question")
+
+    def test_six_canonical_seeds_yield_six_distinct_scripts(self):
+        for archetype in FRUIT_ARCHETYPES:
+            with self.subTest(archetype=archetype.name):
+                scripts = {
+                    generate_dynamic_story(archetype, CONSTRAINTS, seed=seed).voice_script
+                    for seed in range(6)
+                }
+                self.assertEqual(len(scripts), 6, archetype.name)
+
+    def test_new_stories_have_concrete_openings_escalation_and_question_payoffs(self):
+        for archetype in FRUIT_ARCHETYPES:
+            for index, variant in enumerate(FRUIT_STORY_TEMPLATES[archetype.name]):
+                if index < 4:  # the four original, already-covered stories
+                    continue
+                with self.subTest(archetype=archetype.name, variant=index):
+                    self.assertGreaterEqual(len(variant[0].split()), 4)
+                    self.assertLessEqual(
+                        len(variant[0].split()), CONSTRAINTS.opening_hook_max_words
+                    )
+                    self.assertTrue(
+                        any(line.startswith(("Then ", "By ", "At ")) for line in variant[2:5]),
+                        "middle beats must escalate the anomaly",
+                    )
+                    self.assertTrue(variant[-1].strip().endswith("?"))
 
 
 if __name__ == "__main__":
