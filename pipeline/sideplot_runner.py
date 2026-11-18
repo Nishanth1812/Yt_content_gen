@@ -14,7 +14,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from core.config import (
     SIDELPLOT_PROFILE,
@@ -1176,6 +1176,44 @@ def _prune_outputs(work: Path) -> None:
             child.unlink(missing_ok=True)
 
 
+_FICTION_DISCLOSURE = "A work of fiction."
+
+
+def _platform_metadata(package: Mapping[str, Any], *, fiction: bool | None) -> dict[str, Any]:
+    """Flat platform copy with a mandatory fiction disclosure restored.
+
+    Metadata overrides may replace generated copy, but they cannot remove the
+    intent a validated package declared. When that intent is fiction the
+    disclosure is re-asserted in both descriptions before the upload sees them;
+    factual and legacy packages keep their copy byte for byte.
+    """
+    copy = dict(package["metadata"])
+    if not fiction:
+        return copy
+    for key in ("youtube_description", "instagram_caption"):
+        text = str(copy.get(key) or "").strip()
+        if not text or _FICTION_DISCLOSURE.casefold() in text.casefold():
+            continue
+        copy[key] = f"{text}\n\n{_FICTION_DISCLOSURE}"
+    return copy
+
+
+def _metadata_payload(package: Mapping[str, Any]) -> dict[str, Any]:
+    """Build the run's metadata.json, carrying the validated package intent."""
+    intent = package.get("intent")
+    fiction = intent.get("fiction") if isinstance(intent, Mapping) else None
+    payload: dict[str, Any] = {
+        "content_id": package["content_id"],
+        "topic": package["topic"],
+        "platforms": {name: _platform_metadata(package, fiction=fiction) for name in package["platforms"]},
+        "research_sources": package.get("sources", []),
+        "cover": "cover.jpg",
+    }
+    if isinstance(fiction, bool):
+        payload["fiction"] = fiction
+    return payload
+
+
 def run_sideplot(
     package_path: str | Path,
     *,
@@ -1377,7 +1415,7 @@ def run_sideplot(
         cover_record = _cover_frame(package, visuals, duration, work, profile=profile)
         report["cover"] = cover_record
         _write_cut_review(master, scenes, work / "cut_review.jpg")
-        metadata = {"content_id": package["content_id"], "topic": package["topic"], "platforms": {p: package["metadata"] for p in package["platforms"]}, "research_sources": package.get("sources", []), "cover": "cover.jpg"}
+        metadata = _metadata_payload(package)
         atomic_write_json(work / "metadata.json", metadata)
         atomic_write_json(work / "asset_manifest.json", {"assets": asset_manifest})
         probe = probe_media(master)

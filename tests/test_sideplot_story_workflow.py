@@ -7,6 +7,7 @@ safe with labelled caveats, one generation call at most, and outputs the
 existing ``python -m pipeline.sideplot --fiction --script`` build accepts.
 """
 
+import hashlib
 import io
 import json
 import unittest
@@ -18,6 +19,7 @@ from tempfile import TemporaryDirectory
 from pipeline.sideplot_story_workflow import (
     BRIEF_FILENAME,
     SCRIPT_FILENAME,
+    SCRIPT_SHA256_FIELD,
     SCHEMA,
     NicheSummary,
     StoryRequest,
@@ -474,6 +476,27 @@ class OutputContractTests(unittest.TestCase):
         self.assertIn("python -m pipeline.sideplot --fiction --script", brief["next_step"])
         # Provenance files stay local; the brief never ships to a model.
         self.assertNotIn("PRIVATE TITLE", json.dumps(brief))
+
+    def test_brief_binds_fiction_intent_to_exact_script_bytes(self):
+        with TemporaryDirectory() as folder:
+            result = create_story(
+                StoryRequest(topic="the lighthouse keeper", genre="mystery",
+                             output_dir=Path(folder) / "out"),
+                today=TODAY, now=NOW,
+            )
+            script_bytes = result.script_path.read_bytes()
+            brief = json.loads(result.brief_path.read_text(encoding="utf-8"))
+
+        self.assertIs(brief["intent"]["fiction"], True)
+        self.assertEqual(brief[SCRIPT_SHA256_FIELD], hashlib.sha256(script_bytes).hexdigest())
+        # Exact bytes: LF only (no Windows text-mode translation), trailing
+        # newline, and a digest that changes if even one byte changes.
+        self.assertTrue(script_bytes.endswith(b"\n"))
+        self.assertNotIn(b"\r", script_bytes)
+        self.assertNotEqual(
+            brief[SCRIPT_SHA256_FIELD],
+            hashlib.sha256(script_bytes + b" ").hexdigest(),
+        )
 
     def test_existing_script_is_not_overwritten_and_no_work_happens(self):
         with TemporaryDirectory() as folder:

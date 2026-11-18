@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 from dataclasses import dataclass, field
@@ -21,6 +22,11 @@ from typing import Any, Mapping, Sequence
 
 from core.config import SIDELPLOT_PROFILE, PipelineConfig, SideplotProfile
 from pipeline.artifacts import atomic_write_json, atomic_write_text, slugify
+from pipeline.audio.elevenlabs_tts import (
+    DEFAULT_MODEL as ELEVENLABS_DEFAULT_MODEL,
+    DEFAULT_OUTPUT_FORMAT as ELEVENLABS_DEFAULT_OUTPUT_FORMAT,
+    DEFAULT_VOICE_ID as ELEVENLABS_DEFAULT_VOICE_ID,
+)
 from pipeline.sideplot_assets import (
     ResolvedAsset,
     acquire,
@@ -31,9 +37,10 @@ from pipeline.sideplot_assets import (
     search_authentic_audio,
 )
 from pipeline.sideplot_feedback import PlanningCues, annotate_plan
-from pipeline.sideplot_media import run_command
+from pipeline.sideplot_media import manifest_url, run_command
 from pipeline.sideplot_planner import ScriptPlan, ScenePlan, _detect_genre, plan_from_file
 from pipeline.sideplot_runner import run_sideplot
+from pipeline.sideplot_story_workflow import BRIEF_FILENAME, SCRIPT_SHA256_FIELD, SCHEMA
 
 
 # Licences that are documented well enough to publish a real recording.
@@ -80,6 +87,94 @@ def _progress(message: str) -> None:
     print(str(message).encode(encoding, "replace").decode(encoding), file=sys.stderr, flush=True)
 
 
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}\Z", re.IGNORECASE)
+#: Fields an older brief might use to carry the narration verbatim. Without a
+#: digest, only a byte-exact copy of the whole script proves identity.
+_LEGACY_CONTENT_FIELDS = ("narration", "script_text", "script")
+
+
+def _brief_fiction(script_file: Path, declared: bool | None) -> bool | None:
+    """Resolve intent: an explicit caller flag always wins.
+
+    The old/default ``--script`` command passes no flag. A generated brief may
+    supply the fiction intent only when it *provably* describes this very
+    script: correct schema, declared ``intent.fiction``, a ``next_step`` naming
+    this exact path, and a SHA-256 of the exact bytes written to script.txt.
+    A matching word count is explicitly *not* proof: a completely rewritten,
+    same-length script must not inherit the old brief's intent. A stray or
+    factual brief is never used, so existing factual builds are unchanged.
+
+    Older briefs have no digest. They are trusted only when the brief carries
+    the narration verbatim, which proves exact content from existing fields;
+    otherwise this function declines to guess. ``--fiction`` (or
+    ``fiction=True``) stays available for those cases.
+    """
+    if declared is not None:
+        return bool(declared)
+    brief = script_file.with_name(BRIEF_FILENAME)
+    if not brief.is_file():
+        return None
+    try:
+        data = json.loads(brief.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, Mapping) or data.get("schema") != SCHEMA:
+        return None
+    intent = data.get("intent")
+    if not isinstance(intent, Mapping) or intent.get("fiction") is not True:
+        return None
+    if not _brief_names_script(data.get("next_step"), script_file, brief.parent):
+        return None
+
+    try:
+        script_bytes = script_file.read_bytes()
+    except OSError:
+        return None
+
+    if SCRIPT_SHA256_FIELD in data:
+        digest = data.get(SCRIPT_SHA256_FIELD)
+        # A present-but-broken digest is a damaged proof, not a legacy brief.
+        if not isinstance(digest, str) or not _SHA256_HEX_RE.fullmatch(digest):
+            return None
+        # A mismatch is not a declaration of fact: it is the absence of proof,
+        # so leave disclosure to the planner's genre fallback (None).
+        if hashlib.sha256(script_bytes).hexdigest() != digest.lower():
+            return None
+        return True
+
+    for field in _LEGACY_CONTENT_FIELDS:
+        value = data.get(field)
+        if isinstance(value, str) and value.encode("utf-8") == script_bytes:
+            return True
+    return None
+
+
+def _brief_names_script(command: Any, script_file: Path, brief_dir: Path) -> bool:
+    """True only when a brief's ``next_step`` command targets ``script_file``."""
+    try:
+        tokens = shlex.split(str(command or ""), posix=False)
+    except ValueError:
+        return False
+    for index, token in enumerate(tokens[:-1]):
+        if token != "--script":
+            continue
+        candidate = Path(tokens[index + 1].strip("\"'")).expanduser()
+        if not candidate.is_absolute():
+            candidate = brief_dir / candidate
+        try:
+            return candidate.resolve() == script_file
+        except OSError:
+            return False
+    return False
+
+
+def _effective_fiction(scenes: Sequence[ScenePlan], fiction: bool | None) -> bool:
+    """The fiction value the plan, package and metadata must agree on."""
+    if fiction is not None:
+        return bool(fiction)
+    return bool(_detect_genre(" ".join(scene.narration for scene in scenes))[1].get("fiction"))
+
+
 def build_from_script(
     script_path: str | Path,
     *,
@@ -87,6 +182,7 @@ def build_from_script(
     topic: str = "",
     content_id: str = "",
     series: str = "",
+    fiction: bool | None = None,
     overrides: Mapping[str, Any] | None = None,
     profile: SideplotProfile | None = None,
     force: bool = False,
@@ -95,16 +191,28 @@ def build_from_script(
     dry_run: bool = False,
     cues: PlanningCues | None = None,
 ) -> BuildResult:
-    """Turn one script file into a reviewed 9:16 video package."""
+    """Turn one script file into a reviewed 9:16 video package.
+
+    ``fiction`` is the caller's declared intent and wins over every guess. When
+    it is unset, only a generated story brief that provably belongs to this very
+    script may supply it (see :func:`_brief_fiction`); otherwise the planner's
+    genre-keyword fallback stays in place for older callers.
+    """
     load_environment()
     profile = profile or SIDELPLOT_PROFILE
     script_file = Path(script_path).expanduser().resolve()
     if not script_file.is_file():
         raise FileNotFoundError(f"Script not found: {script_file}")
-    plan = plan_from_file(script_file, topic=topic, content_id=content_id, series=series, profile=profile)
+    resolved_fiction = _brief_fiction(script_file, fiction)
+    plan = plan_from_file(
+        script_file, topic=topic, content_id=content_id, series=series, profile=profile, fiction=resolved_fiction
+    )
+    effective_fiction = _effective_fiction(plan.scenes, resolved_fiction)
     applied = _apply_overrides(plan, overrides or _load_overrides(script_file), profile=profile)
-    # Evidence is recorded on the plan that will be rendered, and kept out of
-    # the cache fingerprint so a refresh never invalidates paid-for media.
+    # The analytics block is attached after overrides so the recorded plan is
+    # the plan that will be rendered. It is evidence and advice only, so it is
+    # deliberately left out of the cache fingerprint: refreshing retention
+    # curves must never invalidate media the build already paid for.
     plan = annotate_plan(applied["plan"], cues)
     applied = {**applied, "plan": plan}
     folders = sideplot_dirs()
@@ -123,12 +231,17 @@ def build_from_script(
     warnings = list(plan.warnings)
     assets, research = _resolve_media(plan, applied, media, cache_root, profile, providers, allow_generated_cards)
     warnings.extend(research["warnings"])
-    package = _build_package(plan, applied, assets, research, profile)
+    package = _build_package(plan, applied, assets, research, profile, fiction=effective_fiction)
     package_path = workspace / "package.json"
     atomic_write_json(package_path, package)
     report = {
         "content_id": plan.content_id,
         "topic": plan.topic,
+        # Declared intent (an explicit flag or a provably matching generated
+        # brief). None means the caller left disclosure to the planner's genre
+        # fallback. The effective value travels in the package's `intent`, and
+        # this field is the reviewer/audit trail for where it came from.
+        "fiction": resolved_fiction,
         "status": "planned" if dry_run else "rendered",
         "script": str(script_file),
         "package": str(package_path),
@@ -192,6 +305,16 @@ def _apply_overrides(
         if patch.get("hold_after") is not None:
             changes["hold_after"] = float(patch["hold_after"])
         scenes[index] = dataclass_replace(current, **changes)
+    # Word timing is the one caption decision that changes what the render
+    # needs, so an unsupported value fails here rather than reaching the
+    # renderer as a silent estimate.
+    caption_timing = str(overrides.get("caption_timing", "") or "").strip().lower()
+    if caption_timing not in {"", "scribe", "narration"}:
+        raise ValueError(
+            f"caption_timing {caption_timing!r} is not supported for a script build; "
+            "use 'scribe' (measured word timing), 'narration' (estimated), or render "
+            "a package that supplies captions.word_timing_file"
+        )
     caption_max_words = int(overrides.get("caption_max_words", profile.caption_max_words))
     fingerprint = hashlib.sha256(
         json.dumps(
@@ -468,15 +591,21 @@ def _build_package(
     assets: Sequence[ResolvedAsset],
     research: Mapping[str, Any],
     profile: SideplotProfile,
+    fiction: bool | None = None,
 ) -> dict[str, Any]:
-    """Assemble the validated production package the renderer already consumes."""
+    """Assemble the validated production package the renderer already consumes.
+
+    ``fiction`` is the resolved intent; it keeps the delivery cues, look and the
+    recorded ``intent`` in step with the metadata disclosure. Only a direct
+    caller that leaves it unset falls back to the old genre keyword vote.
+    """
     scenes: tuple[ScenePlan, ...] = applied["scenes"]
     by_scene = {asset.scene_id: asset for asset in assets if asset.scene_id}
     scene_specs: list[dict[str, Any]] = []
     voice_override = applied["overrides"].get("voice")
-    fiction = bool(_detect_genre(" ".join(scene.narration for scene in scenes))[1].get("fiction"))
+    is_fiction = _effective_fiction(scenes, fiction)
     emotion_profile = (voice_override or {}).get("emotion_profile") if isinstance(voice_override, Mapping) else None
-    emotions = _EMOTION_BY_PROFILE.get(emotion_profile or ("story" if fiction else "documentary"), _EMOTION_BY_PROFILE["documentary"])
+    emotions = _EMOTION_BY_PROFILE.get(emotion_profile or ("story" if is_fiction else "documentary"), _EMOTION_BY_PROFILE["documentary"])
     for index, scene in enumerate(scenes):
         asset = by_scene.get(scene.scene_id)
         if asset is None:
@@ -515,6 +644,13 @@ def _build_package(
         }
         if asset.author:
             spec["author"] = asset.author
+        # Supplied assets are rendered from this package, so their provenance
+        # has to travel with it: the runner's asset manifest and the upload
+        # credits can only repeat what the package recorded.
+        if asset.source_url:
+            spec["source_url"] = manifest_url(asset.source_url)
+        if asset.page_url:
+            spec["page_url"] = manifest_url(asset.page_url)
         if asset.role == "authentic_source":
             spec["provenance_note"] = asset.provenance_note
         elif asset.provider not in {"generated", "supplied"} and asset.provenance_note:
@@ -576,28 +712,49 @@ def _build_package(
     custom = applied["overrides"].get("metadata")
     if isinstance(custom, Mapping):
         metadata.update({key: value for key, value in custom.items() if key in metadata})
+    cover: dict[str, Any] = {"frame_time": round(min(1.0, max(0.3, plan.target_duration * 0.05)), 2)}
+    # The runner sets the story's own hook line on the default cover; an
+    # operator can replace it without touching the render.
+    cover_text = str(applied["overrides"].get("cover_text", "") or "").strip()
+    if cover_text:
+        cover["text"] = cover_text
+
     package: dict[str, Any] = {
         "schema_version": 1,
         "content_id": plan.content_id,
         "series": plan.series,
         "topic": plan.topic,
+        # The effective intent travels with the package so the runner and the
+        # upload can keep a mandatory disclosure even if metadata overrides
+        # replace the generated copy. A hand-authored package without intent is
+        # still valid; its copy is preserved verbatim.
+        "intent": {"fiction": is_fiction},
         "platforms": list(applied["overrides"].get("platforms", ["instagram_reels", "youtube_shorts"])),
         "target_duration": plan.target_duration,
-        "format": {"resolution": f"{profile.width}x{profile.height}", "fps": profile.fps, "look": applied["overrides"].get("look", "noir" if fiction else "cinematic")},
-        "voice": {"style": applied["overrides"].get("voice_style", "calm documentary narration")},
+        "format": {"resolution": f"{profile.width}x{profile.height}", "fps": profile.fps, "look": applied["overrides"].get("look", "noir" if is_fiction else "cinematic")},
+        "voice": {
+            "provider": "elevenlabs",
+            "voice_id": ELEVENLABS_DEFAULT_VOICE_ID,
+            "model": ELEVENLABS_DEFAULT_MODEL,
+            "output_format": ELEVENLABS_DEFAULT_OUTPUT_FORMAT,
+            "style": applied["overrides"].get("voice_style", "calm documentary narration"),
+        },
         "scenes": scene_specs,
         "assets": asset_specs,
         "captions": {
             "enabled": True,
             "style": "sideplot_default",
-            "timing": applied["overrides"].get("caption_timing", "narration"),
+            # New builds measure word timing from the finished narration
+            # (NVIDIA Parakeet) so captions land on real words. 'narration'
+            # stays available as the explicit estimate-only opt-out.
+            "timing": applied["overrides"].get("caption_timing", "scribe"),
             "max_words": applied["caption_max_words"],
             "emphasis_words": list(plan.emphasis_words)[:8],
         },
         "sound_design": sound_design,
         "branding": {"name": profile.brand_name, "handle": profile.brand_handle, "logo_position": "top_left"},
         "loop": {"enabled": False},
-        "cover": {"frame_time": round(min(1.0, max(0.3, plan.target_duration * 0.05)), 2)},
+        "cover": cover,
         "metadata": metadata,
     }
     if isinstance(voice_override, Mapping):

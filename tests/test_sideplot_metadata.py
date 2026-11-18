@@ -134,13 +134,10 @@ class DescriptionTests(unittest.TestCase):
 
     def test_series_part_line_present_with_info_and_absent_without(self):
         with_info = self._description(series="Photo From Tomorrow", part=2, total_parts=10)
-        self.assertIn(
-            "Part 2 of 10 in the Photo From Tomorrow series \u2014 follow so you don't miss the next one.",
-            with_info,
-        )
+        self.assertIn("Part 2 of 10 in the Photo From Tomorrow series.", with_info)
         without = self._description()
         self.assertNotIn("Part 2 of 10", without)
-        self.assertNotIn("follow so you don't miss", without)
+        self.assertNotIn("follow", without.lower())
 
     def test_part_without_total_still_names_the_series(self):
         description = self._description(series="Photo From Tomorrow", part=4)
@@ -168,6 +165,11 @@ class RegressionTests(unittest.TestCase):
         self.assertNotIn("#", caption)
         self.assertTrue(caption.rstrip().endswith("?"))
 
+    def test_fiction_disclosure_is_consistent_across_platforms(self):
+        metadata = _metadata("topic", REGRESSION_SCENES, ())
+        self.assertIn("A work of fiction.", metadata["youtube_description"])
+        self.assertIn("A work of fiction.", metadata["instagram_caption"])
+
     def test_series_fractions_parse_from_the_series_string(self):
         self.assertEqual(_series_parts("Photo From Tomorrow 3/10", "", ""), ("Photo From Tomorrow", 3, 10))
         self.assertEqual(_series_parts("internet_sideplot", "", ""), ("internet_sideplot", None, None))
@@ -190,10 +192,7 @@ class RegressionTests(unittest.TestCase):
         self.assertNotIn("am", tags)
 
         description = metadata["youtube_description"]
-        self.assertIn(
-            "Part 3 of 10 in the Photo From Tomorrow series \u2014 follow so you don't miss the next one.",
-            description,
-        )
+        self.assertIn("Part 3 of 10 in the Photo From Tomorrow series.", description)
         self.assertIn("A work of fiction.", description)
         last_line = description.splitlines()[-1].split()
         self.assertEqual(len(last_line), 3)
@@ -228,6 +227,188 @@ class AdditionalVerificationTests(unittest.TestCase):
     def test_youtube_description_has_hashtags(self):
         metadata = _metadata("topic", REGRESSION_SCENES, ())
         self.assertIn("#shorts", metadata["youtube_description"].splitlines()[-1])
+
+
+class PlatformCopySafetyTests(unittest.TestCase):
+    def test_series_label_has_no_false_follow_up_promise(self):
+        metadata = _metadata(
+            "topic", REGRESSION_SCENES, (), series="Photo From Tomorrow", part=2, total_parts=10
+        )
+        copy = (metadata["youtube_description"] + metadata["instagram_caption"]).lower()
+        self.assertIn("part 2 of 10 in the photo from tomorrow series.", copy)
+        # A general follow/subscribe invitation is allowed; a promised next
+        # part, a DM or a deadline is not.
+        for bait in ("dm", "direct message", "don't miss", "next one", "next episode", "tonight"):
+            self.assertNotIn(bait, copy)
+
+    def test_engagement_prompt_is_light_and_does_not_guess_a_subject(self):
+        metadata = _metadata("topic", REGRESSION_SCENES, ())
+        for key in ("youtube_description", "instagram_caption"):
+            questions = [line for line in metadata[key].splitlines() if line.endswith("?")]
+            self.assertEqual(len(questions), 1, key)
+            self.assertNotIn("What do you make of the ", questions[0])
+            low = questions[0].lower()
+            for bait in ("tell me in the comments", "dm me", "follow", "like and"):
+                self.assertNotIn(bait, low)
+
+    def test_hashtags_describe_the_story_not_growth_guesses(self):
+        metadata = _metadata("topic", REGRESSION_SCENES, ())
+        tags = [tag.lower() for tag in metadata["instagram_hashtags"]]
+        for bait in ("#viral", "#foryou", "#truestory"):
+            self.assertNotIn(bait, tags)
+        self.assertIn("#shorts", tags)
+        self.assertIn("#reels", tags)
+
+
+class PlatformCtaTests(unittest.TestCase):
+    def test_platform_specific_follow_invitations_appear_once(self):
+        metadata = _metadata("topic", REGRESSION_SCENES, ())
+        description = metadata["youtube_description"]
+        caption = metadata["instagram_caption"]
+        self.assertEqual(description.count("Subscribe for more Sideplot stories."), 1)
+        self.assertEqual(caption.count("Follow for more Sideplot stories."), 1)
+        self.assertNotIn("Follow for more", description)
+        self.assertNotIn("Subscribe for more", caption)
+        self.assertNotIn("@", description + caption)
+
+    def test_invitation_is_platform_copy_not_spoken_or_in_the_title(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "story.txt"
+            path.write_text(REGRESSION_SCRIPT, encoding="utf-8")
+            plan = plan_from_file(path)
+        for scene in plan.scenes:
+            spoken = scene.narration.lower()
+            self.assertNotIn("subscribe", spoken)
+            self.assertNotIn("follow", spoken)
+        self.assertNotIn("subscribe", plan.metadata["youtube_title"].lower())
+        self.assertNotIn("follow", plan.metadata["youtube_title"].lower())
+        self.assertIn("Subscribe for more Sideplot stories.", plan.metadata["youtube_description"])
+        self.assertIn("Follow for more Sideplot stories.", plan.metadata["instagram_caption"])
+
+    def test_long_hook_cannot_push_cta_or_disclosure_out_of_caption(self):
+        long_hook = (
+            "The photograph arrived long after midnight and it showed the hallway "
+            "I had not walked down since the night everything went wrong for us all."
+        )
+        caption = _metadata("topic", [_scene(long_hook)], ())["instagram_caption"]
+        self.assertLessEqual(len(caption), 220)
+        self.assertIn("Follow for more Sideplot stories.", caption)
+        self.assertIn("A work of fiction.", caption)
+        self.assertTrue(caption.rstrip().endswith("?"))
+
+    def test_no_false_promises_or_growth_bait(self):
+        metadata = _metadata("topic", REGRESSION_SCENES, ())
+        copy = (metadata["youtube_description"] + "\n" + metadata["instagram_caption"]).lower()
+        for bait in (
+            "dm", "direct message", "follower", "like and", "smash", "viral",
+            "foryou", "next episode", "tonight", "@",
+        ):
+            self.assertNotIn(bait, copy)
+
+    def test_single_natural_question_per_platform(self):
+        metadata = _metadata("topic", REGRESSION_SCENES, ())
+        for key in ("youtube_description", "instagram_caption"):
+            questions = [line for line in metadata[key].splitlines() if line.rstrip().endswith("?")]
+            self.assertEqual(len(questions), 1, key)
+            self.assertLessEqual(len(questions[0].split()), 12, key)
+            for bait in ("comment below", "tell me", "dm me", "follow", "like and"):
+                self.assertNotIn(bait, questions[0].lower())
+
+    def test_series_future_reference_is_only_the_total(self):
+        metadata = _metadata(
+            "topic", REGRESSION_SCENES, (), series="Photo From Tomorrow", part=1, total_parts=3
+        )
+        description = metadata["youtube_description"]
+        self.assertIn("Part 1 of 3 in the Photo From Tomorrow series.", description)
+        self.assertNotIn("next", description.lower())
+        self.assertIn("Subscribe for more Sideplot stories.", description)
+
+
+class FictionIntentTests(unittest.TestCase):
+    """Disclosure follows declared intent, not a genre keyword vote."""
+
+    CRIME_SCENES = [
+        _scene(line, index)
+        for index, line in enumerate(
+            [
+                "The detective found the victim in the car.",
+                "A murder, a homicide, a crime scene, a criminal.",
+                "The forensic team, the autopsy, the alibi, the suspect.",
+                "The interrogation pointed to the killer next door.",
+            ],
+            start=1,
+        )
+    ]
+    SPOOKY_FACT_SCENES = [
+        _scene(line, index)
+        for index, line in enumerate(
+            [
+                "The haunted house was sold last year.",
+                "Locals still report a ghost and eerie footsteps.",
+                "The nightmare began with a shadow at midnight.",
+            ],
+            start=1,
+        )
+    ]
+
+    def test_inference_alone_can_drop_a_fiction_story_disclosure(self):
+        # This is the failure mode being fixed: crime vocabulary outvotes the
+        # fictional premise, so keyword inference alone loses the disclosure.
+        metadata = _metadata("topic", self.CRIME_SCENES, ())
+        self.assertNotIn("A work of fiction.", metadata["youtube_description"])
+
+    def test_declared_fiction_keeps_disclosure_despite_factual_genre_score(self):
+        metadata = _metadata("topic", self.CRIME_SCENES, (), fiction=True)
+        self.assertIn("A work of fiction.", metadata["youtube_description"])
+        self.assertIn("A work of fiction.", metadata["instagram_caption"])
+
+    def test_declared_factual_is_never_labelled_fiction(self):
+        metadata = _metadata("topic", self.SPOOKY_FACT_SCENES, (), fiction=False)
+        self.assertNotIn("A work of fiction.", metadata["youtube_description"])
+        self.assertNotIn("A work of fiction.", metadata["instagram_caption"])
+
+    def test_fiction_intent_flows_through_plan_from_file(self):
+        script = "\n".join(scene.narration for scene in self.CRIME_SCENES)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "story.txt"
+            path.write_text(script, encoding="utf-8")
+            fiction_plan = plan_from_file(path, fiction=True)
+            fact_plan = plan_from_file(path, fiction=False)
+        self.assertIn("A work of fiction.", fiction_plan.metadata["youtube_description"])
+        self.assertNotIn("A work of fiction.", fact_plan.metadata["youtube_description"])
+
+    def test_true_story_is_not_a_latent_youtube_tag(self):
+        for scenes in (REGRESSION_SCENES, self.CRIME_SCENES):
+            tags = [tag.casefold() for tag in _metadata("topic", scenes, ())["youtube_tags"]]
+            self.assertNotIn("true story", tags)
+
+    def test_fiction_drops_true_crime_tags_and_factual_question(self):
+        metadata = _metadata("topic", self.CRIME_SCENES, (), fiction=True)
+        tags = [tag.casefold() for tag in metadata["youtube_tags"] + metadata["instagram_hashtags"]]
+        for bait in ("true crime", "cold case", "#truecrime", "really happened"):
+            self.assertFalse(any(bait in tag for tag in tags), bait)
+        self.assertIn("fictional crime", tags)
+        self.assertIn("#fiction", tags)
+        copy = metadata["youtube_description"] + "\n" + metadata["instagram_caption"]
+        self.assertNotIn("What do you think really happened?", copy)
+        self.assertIn("A work of fiction.", metadata["youtube_description"])
+        self.assertIn("A work of fiction.", metadata["instagram_caption"])
+
+    def test_fiction_drops_unsolved_tags_and_really_happened_question(self):
+        scenes = [
+            _scene("A mystery arrived with the caller.", 1),
+            _scene("The vanished truck was never explained; the case stayed unsolved.", 2),
+        ]
+        fiction = _metadata("topic", scenes, (), fiction=True)
+        factual = _metadata("topic", scenes, (), fiction=False)
+        fiction_tags = [tag.casefold() for tag in fiction["youtube_tags"] + fiction["instagram_hashtags"]]
+        factual_tags = [tag.casefold() for tag in factual["youtube_tags"] + factual["instagram_hashtags"]]
+        self.assertFalse(any("unsolved" in tag for tag in fiction_tags))
+        self.assertIn("#unsolvedmystery", factual_tags)  # factual copy is unchanged
+        for key in ("youtube_description", "instagram_caption"):
+            self.assertNotIn("really happened", fiction[key])
+        self.assertIn("A work of fiction.", fiction["instagram_caption"])
+        self.assertNotIn("A work of fiction.", factual["instagram_caption"])
 
 
 if __name__ == "__main__":

@@ -113,6 +113,10 @@ _MOOD_QUERIES: dict[str, str] = {
     "payoff": "wide establishing shot",
 }
 
+# A shot whose whole visual direction is one of these will be filled with stock
+# footage that could belong to any story, so the plan reports it instead.
+_MOOD_QUERY_VALUES = {value.casefold() for value in _MOOD_QUERIES.values()}
+
 _SFX_CUES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("radio", "static", "signal", "broadcast", "transmission", "hiss"), "radio_static"),
     (("click", "switch", "beep", "tone", "dialling", "dial"), "transmission_click"),
@@ -372,8 +376,13 @@ def plan_script(
     series: str = "",
     profile: SideplotProfile | None = None,
     source_path: str | Path | None = None,
+    fiction: bool | None = None,
 ) -> ScriptPlan:
-    """Build the scene plan for a finished script."""
+    """Build the scene plan for a finished script.
+
+    ``fiction`` declares the script's intent to the metadata writer; see
+    ``_metadata``. Leaving it unset keeps the genre-inference fallback.
+    """
     profile = profile or SIDELPLOT_PROFILE
     beats = parse_script(text)
     if not beats:
@@ -476,7 +485,13 @@ def plan_script(
         hook_overlay=scenes[0].text_overlay if scenes else "",
         emphasis_words=emphasis_words,
         metadata=_metadata(
-            resolved_topic, scenes, entities, series=display_series, part=plan_part, total_parts=plan_total
+            resolved_topic,
+            scenes,
+            entities,
+            series=display_series,
+            part=plan_part,
+            total_parts=plan_total,
+            fiction=fiction,
         ),
         retention=retention,
         authentic_audio_requests=tuple(
@@ -494,6 +509,7 @@ def plan_from_file(
     content_id: str = "",
     series: str = "",
     profile: SideplotProfile | None = None,
+    fiction: bool | None = None,
 ) -> ScriptPlan:
     """Plan a script stored on disk."""
     script_path = Path(path).expanduser()
@@ -505,6 +521,7 @@ def plan_from_file(
         series=series,
         profile=profile,
         source_path=script_path,
+        fiction=fiction,
     )
 
 
@@ -925,15 +942,45 @@ def _retention_report(scenes: list[ScenePlan], profile: SideplotProfile) -> dict
             messages.append(f"Opening shot runs {hook.estimated_duration:.1f}s; support the hook immediately.")
         if not hook.visual_queries:
             messages.append("Opening scene has no visual direction.")
+        # A flat opening line has to earn the first seconds on its own. This is
+        # the same test that already decides whether a title needs a variant.
+        if _hook_is_flat(hook.narration):
+            messages.append(
+                "Opening line has no number, question or hook word; it has to earn the first three seconds unaided."
+            )
     long_shots = [scene.scene_id for scene in scenes if scene.estimated_duration > profile.max_shot_seconds + 0.5]
     if long_shots:
         messages.append("Shots over the retention budget: " + ", ".join(long_shots))
     distinct = len({scene.visual_queries[0].lower() for scene in scenes if scene.visual_queries})
     if scenes and distinct < max(2, len(scenes) // 3):
         messages.append("Too few distinct visual directions; the cut rhythm will feel repetitive.")
+    repeated = _repeated_narration(scenes)
+    if repeated:
+        messages.append(
+            "The same line is narrated in "
+            + ", ".join(item["scene_ids"][0] for item in repeated[:3])
+            + "; the burned-in caption would repeat itself."
+        )
+    repeated_overlays = _repeated_overlays(scenes)
+    if repeated_overlays:
+        messages.append(
+            f"Overlay text repeats: '{repeated_overlays[0]['text']}' on "
+            + ", ".join(repeated_overlays[0]["scene_ids"])
+            + "."
+        )
+    generic = _generic_visual_scenes(scenes)
+    if generic:
+        messages.append(
+            "Shots with only a mood query for visual direction: "
+            + ", ".join(generic[:4])
+            + "; expect stock footage that does not show this story."
+        )
     outro = scenes[-1] if scenes else None
     if outro and any(cue in outro.narration.lower() for cue in _CTA_CUES):
-        messages.append("Final scene reads as a call to action; Sideplot ends on the story, not on a promo.")
+        messages.append(
+            "Final scene reads as a call to action; Sideplot ends on the story, not on a promo. "
+            "Put follow/subscribe invitations in platform copy instead of the narration."
+        )
     if total and total / max(1, len(scenes)) > profile.max_shot_seconds:
         messages.append("Average shot length exceeds the Sideplot retention budget.")
     return {
@@ -942,8 +989,57 @@ def _retention_report(scenes: list[ScenePlan], profile: SideplotProfile) -> dict
         "average_shot_seconds": round(total / max(1, len(scenes)), 2),
         "distinct_visual_directions": distinct,
         "overlays": sum(1 for scene in scenes if scene.text_overlay),
+        "hook": {
+            "seconds": round(scenes[0].estimated_duration, 2) if scenes else 0.0,
+            "words": len(_WORD.findall(scenes[0].narration)) if scenes else 0,
+            "flat": bool(scenes) and _hook_is_flat(scenes[0].narration),
+        },
+        "repeated_narration": repeated,
+        "repeated_overlays": repeated_overlays,
+        "mood_only_shots": generic,
         "messages": messages,
     }
+
+
+def _normalized_line(text: str) -> str:
+    """Case- and whitespace-insensitive form used to spot a repeated line."""
+    return re.sub(r"\s+", " ", str(text or "")).strip().casefold()
+
+
+def _repeated_narration(scenes: list[ScenePlan]) -> list[dict[str, Any]]:
+    """Lines narrated in more than one shot; the caption would repeat itself."""
+    seen: dict[str, list[str]] = {}
+    texts: dict[str, str] = {}
+    for scene in scenes:
+        key = _normalized_line(scene.narration)
+        if not key:
+            continue
+        texts.setdefault(key, scene.narration)
+        seen.setdefault(key, []).append(scene.scene_id)
+    return [{"text": texts[key], "scene_ids": ids} for key, ids in seen.items() if len(ids) > 1]
+
+
+def _repeated_overlays(scenes: list[ScenePlan]) -> list[dict[str, Any]]:
+    """Overlay text used on more than one shot; it reads as a duplicated caption."""
+    seen: dict[str, list[str]] = {}
+    texts: dict[str, str] = {}
+    for scene in scenes:
+        if not scene.text_overlay:
+            continue
+        key = _normalized_line(scene.text_overlay)
+        texts.setdefault(key, scene.text_overlay)
+        seen.setdefault(key, []).append(scene.scene_id)
+    return [{"text": texts[key], "scene_ids": ids} for key, ids in seen.items() if len(ids) > 1]
+
+
+def _generic_visual_scenes(scenes: list[ScenePlan]) -> list[str]:
+    """Shots whose only direction is a mood word: stock footage, not this story."""
+    flagged: list[str] = []
+    for scene in scenes:
+        queries = [query.strip().casefold() for query in scene.visual_queries if query.strip()]
+        if queries and all(query in _MOOD_QUERY_VALUES for query in queries):
+            flagged.append(scene.scene_id)
+    return flagged
 
 
 _TITLE_LIMIT = MAX_TITLE_LEN
@@ -958,7 +1054,19 @@ _PART_PATTERNS = (
     re.compile(r"[\s_-]p\s?(\d{1,3})$", re.IGNORECASE),
 )
 
-_QUESTION_DEFAULT = "Tell me in the comments: what would you have done?"
+_QUESTION_DEFAULT = "What do you think happened?"
+
+# Platform-appropriate follow invitations for the copy that is actually posted.
+# These are general invitations only: no date, named next episode, DM, follower
+# target or reach claim. They belong in metadata, never in the narrated ending.
+_YOUTUBE_FOLLOW_CTA = "Subscribe for more Sideplot stories."
+_INSTAGRAM_FOLLOW_CTA = "Follow for more Sideplot stories."
+_INSTAGRAM_CAPTION_LIMIT = 220
+
+#: The one disclosure line used on both platforms. A guessed genre must never
+#: decide whether it appears: an explicitly declared intent does (see
+#: ``_metadata``'s ``fiction`` argument), with the genre only as a fallback.
+_FICTION_DISCLOSURE = "A work of fiction."
 
 _DEFAULT_GENRE: tuple[str, dict[str, Any]] = (
     "storytime",
@@ -988,7 +1096,7 @@ _GENRE_LIBRARY: tuple[tuple[str, tuple[str, ...], dict[str, Any]], ...] = (
         {
             "yt": ("horror", "creepy", "scary story", "horror story"),
             "ig": ("#creepystory", "#scarystories", "#horrorstorytime", "#storytime"),
-            "question": "Tell me in the comments: would you have done the same?",
+            "question": "Would you have done the same?",
             "category": "shock",
             "fiction": True,
             "display": "horror",
@@ -1004,7 +1112,7 @@ _GENRE_LIBRARY: tuple[tuple[str, tuple[str, ...], dict[str, Any]], ...] = (
         {
             "yt": ("true crime", "crime", "cold case"),
             "ig": ("#truecrime", "#crimestory", "#storytime"),
-            "question": "Tell me in the comments: what would you have done?",
+            "question": "What would you have done?",
             "category": "mystery",
             "fiction": False,
             "display": "true crime",
@@ -1021,7 +1129,7 @@ _GENRE_LIBRARY: tuple[tuple[str, tuple[str, ...], dict[str, Any]], ...] = (
         {
             "yt": ("sci-fi", "science fiction", "sci-fi story"),
             "ig": ("#scifi", "#sciencefiction", "#scifistory", "#storytime"),
-            "question": "Tell me in the comments: would you have taken the risk?",
+            "question": "Would you have taken the risk?",
             "category": "mystery",
             "fiction": True,
             "display": "sci-fi",
@@ -1037,13 +1145,34 @@ _GENRE_LIBRARY: tuple[tuple[str, tuple[str, ...], dict[str, Any]], ...] = (
         {
             "yt": ("mystery", "unsolved", "strange story"),
             "ig": ("#mystery", "#unsolvedmystery", "#strangestory", "#storytime"),
-            "question": "Tell me in the comments: what do you think really happened?",
+            "question": "What do you think really happened?",
             "category": "mystery",
             "fiction": False,
             "display": "mystery",
         },
     ),
 )
+
+# Genre detection still uses the keywords above to name the story world, but a
+# story known to be fiction must not advertise itself as a real case. These
+# replace only the public-facing copy for the two genres whose default tags and
+# question imply a factual "what really happened" story; their keywords and
+# category are untouched. Explicit or inferred fiction uses them, factual
+# stories keep the original copy.
+_FICTION_COPY: dict[str, dict[str, Any]] = {
+    "true crime": {
+        "yt": ("fictional crime", "crime fiction", "mystery story"),
+        "ig": ("#crimestory", "#fiction", "#shortstory", "#storytime"),
+        "question": "Would you have solved it?",
+        "display": "crime fiction",
+    },
+    "mystery": {
+        "yt": ("mystery", "fiction story", "strange story"),
+        "ig": ("#mystery", "#fiction", "#shortstory", "#storytime"),
+        "question": "Where would you look next?",
+        "display": "mystery",
+    },
+}
 
 
 def _series_parts(series: str, content_id: str, topic: str) -> tuple[str, int | None, int | None]:
@@ -1151,7 +1280,9 @@ def _youtube_tags(nouns: tuple[str, ...], info: Mapping[str, Any]) -> list[str]:
         add(tag)
     for tag in ("shorts", "storytime"):  # discovery tags
         add(tag)
-    for tag in ("scary story", "true story", "creepy", "mystery", "story"):
+    # No "true story": a latent factual claim on a tag line can mislabel a
+    # fictional short as fact, and it is reach bait rather than a story tag.
+    for tag in ("scary story", "creepy", "mystery", "story"):
         if len(tags) >= 6:
             break
         add(tag)
@@ -1182,11 +1313,8 @@ def _instagram_hashtags(nouns: tuple[str, ...], info: Mapping[str, Any]) -> list
             add(tag)
     for word in nouns[:2]:
         add(word)
-    for tag in ("#storytime", "#viral", "#foryou"):
-        if len(tags) >= 5:
-            break
-        if tag not in tags:
-            tags.append(tag)
+    # Descriptive tags only. #viral/#foryou-style filler guesses at reach and
+    # describes neither this story nor the channel, so it is left out.
     return tags[:8]
 
 
@@ -1200,27 +1328,27 @@ def _description_hashtags(ig_tags: list[str]) -> list[str]:
             continue
         if tag.lower() not in {existing.lower() for existing in tags}:
             tags.append(tag)
-    for tag in ("#storytime", "#truestory", "#viral"):
-        if len(tags) >= _DESCRIPTION_TAG_COUNT:
-            break
-        if tag not in tags:
-            tags.append(tag)
+    # No #truestory/#viral filler: a guessed reach tag can also mislabel
+    # fiction as fact. The three format/brand tags above are enough.
     return tags[:_DESCRIPTION_TAG_COUNT]
 
 
 def _series_line(series: str, part: int | None, total_parts: int | None) -> str:
-    """'Part N of M in the <series> series — follow so you don't miss soon.'"""
+    """A neutral 'Part N of M in the <series> series' label.
+
+    Series info is only a descriptor for the viewer. When a real total is in
+    the series data, 'Part N of M' is the only future reference allowed; it
+    never names a date or an unseen episode. The follow/subscribe invitation
+    is separate platform copy, added in ``_metadata``, not here.
+    """
     if part is None:
         return ""
     display = _clean(series)
     if not display:
         return ""
     if total_parts:
-        return (
-            f"Part {part} of {total_parts} in the {display} series \u2014 "
-            f"follow so you don't miss the next one."
-        )
-    return f"Part {part} in the {display} series \u2014 follow so you don't miss the next one."
+        return f"Part {part} of {total_parts} in the {display} series."
+    return f"Part {part} in the {display} series."
 
 
 def _metadata(
@@ -1230,37 +1358,72 @@ def _metadata(
     series: str = "",
     part: int | None = None,
     total_parts: int | None = None,
+    fiction: bool | None = None,
 ) -> dict[str, Any]:
-    """Honest, specific platform copy derived from the script itself."""
+    """Honest, specific platform copy derived from the script itself.
+
+    ``fiction`` is the declared intent of the author/caller. When it is given it
+    is authoritative: a fictional script keeps its disclosure even if its words
+    happen to score higher for a factual genre, and a factual script is never
+    labelled fictional by a keyword guess. Only when intent is undeclared does
+    the genre keyword inference act as a fallback, so existing callers are
+    unchanged.
+    """
     full_text = " ".join(scene.narration for scene in scenes) or str(topic or "")
     hook = _SENTENCE_BREAK.split(_clean(full_text), maxsplit=1)[0] if scenes else _clean(topic)
     genre_name, genre = _detect_genre(full_text)
+    is_fiction = bool(genre.get("fiction")) if fiction is None else bool(fiction)
+    # Keep the detected world but swap any copy that would pass fiction off as
+    # a real case (e.g. "true crime" tags or a "what really happened" question).
+    fiction_copy = _FICTION_COPY.get(genre_name) if is_fiction else None
+    if fiction_copy:
+        genre = {**genre, **fiction_copy}
     display = genre.get("display") or genre_name
     nouns = _theme_nouns(full_text, 5)
 
     title = _platform_title(hook, genre, part)
     ig_hashtags = _instagram_hashtags(nouns, genre)
-    question = genre.get("question") or _QUESTION_DEFAULT
+    question = str(genre.get("question") or _QUESTION_DEFAULT)
 
-    # YouTube description: hook + series line + story context + question, with its own hashtags.
+    # YouTube description: hook + series line + story context + subscribe
+    # invitation + question, with its own hashtags on the final line.
     yt_parts = [hook or _clean(topic) or "A new Sideplot story."]
     if nouns:
         yt_parts.append(f"A {display} short story about {', '.join(nouns[:3])}.")
     else:
         yt_parts.append(f"A {display} short story.")
-    if genre.get("fiction"):
-        yt_parts.append("A work of fiction.")
+    if is_fiction:
+        yt_parts.append(_FICTION_DISCLOSURE)
     series_line = _series_line(_clean(series) or _clean(topic), part, total_parts)
     if series_line:
         yt_parts.append(series_line)
+    # YouTube copy invites subscriptions; the story still ends on its payoff,
+    # and this invitation only ever lives in the description.
+    yt_parts.append(_YOUTUBE_FOLLOW_CTA)
     yt_parts.append(question)
     yt_parts.append(" ".join(_description_hashtags(ig_hashtags)))
     description = "\n".join(part for part in yt_parts if part)
 
-    # Instagram caption: hook + question only, trimmed to 220. No description duplication.
-    caption = f"{hook}\n\n{question}" if hook else question
-    if len(caption) > 220:
-        caption = _fit(caption, 220)
+    # Instagram caption: hook, the same fiction disclosure as YouTube, a follow
+    # invitation for this platform, and the question. Reserve room for the fixed
+    # lines first so a long hook cannot squeeze out the disclosure or the CTA,
+    # then trim only the hook to stay inside the caption limit. No duplication
+    # of the YouTube description.
+    caption_tail = [
+        line
+        for line in (
+            _FICTION_DISCLOSURE if is_fiction else "",
+            _INSTAGRAM_FOLLOW_CTA,
+            question,
+        )
+        if line
+    ]
+    fixed_length = len("\n\n".join(caption_tail)) + (2 if hook else 0)
+    hook_budget = max(0, _INSTAGRAM_CAPTION_LIMIT - fixed_length)
+    if hook and len(hook) > hook_budget:
+        hook = _fit(hook, hook_budget)
+    caption_parts = ([hook] if hook else []) + caption_tail
+    caption = "\n\n".join(part for part in caption_parts if part)
 
     alt = f"Vertical {display} short about {_clean(topic) or 'this story'}, narrated with on-screen captions."
     return {

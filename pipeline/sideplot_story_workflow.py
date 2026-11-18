@@ -30,8 +30,11 @@ deliberately *not* part of the build:
   billable/free-quota call.
 * Output is a script file the existing build accepts. ``script.txt`` holds
   narration lines only, so ``python -m pipeline.sideplot --fiction --script
-  "<path>"`` can plan it as the fiction the brief declares. Rendering,
-  synthesis, upload and scheduling are never performed here or in tests.
+  "<path>"`` can plan it as the fiction the brief declares. The brief records
+  ``script_sha256`` over the exact bytes written to ``script.txt``, so the build
+  can confirm the reviewed script was not swapped for a same-length rewrite.
+  Rendering, synthesis, upload and scheduling are never performed here or in
+  tests.
 
 The story itself must be original fiction with a full hook -> turn -> payoff
 arc, an emotional core, realistic story-matched visuals and exactly one
@@ -48,6 +51,7 @@ choose where the draft lands.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -59,6 +63,11 @@ from typing import Any, Callable, Mapping, Sequence
 SCHEMA = "sideplot_story_workflow/v1"
 BRIEF_FILENAME = "story_brief.json"
 SCRIPT_FILENAME = "script.txt"
+#: Brief field that binds ``intent.fiction`` to the exact bytes of script.txt.
+#: A word count is not identity proof: a rewritten, same-length script must not
+#: inherit the old brief's intent. The digest is taken from the very byte string
+#: written to script.txt, so it stays correct on every platform and encoding.
+SCRIPT_SHA256_FIELD = "script_sha256"
 TARGET_SECONDS_DEFAULT = 22
 TARGET_SECONDS_RANGE = (20, 25)
 WORDS_PER_SECOND = 2.2  # matches pipeline.story_generator / run_integration estimates
@@ -179,15 +188,25 @@ def estimate_seconds(text: str) -> float:
     return round(_word_count(text) / WORDS_PER_SECOND, 2)
 
 
-def _atomic_write(path: Path, text: str) -> None:
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
     try:
-        temporary.write_text(text, encoding="utf-8")
+        temporary.write_bytes(data)
         os.replace(temporary, path)
     finally:
         if temporary.exists():
             temporary.unlink()
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """Write text as exact UTF-8 bytes, with no platform newline translation.
+
+    The digest stored in the brief is computed from these same bytes. Writing
+    text mode here would silently turn ``\\n`` into ``\\r\\n`` on Windows and
+    make a freshly generated brief fail its own verification.
+    """
+    _atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def _error_type(exc: BaseException) -> str:
@@ -717,6 +736,7 @@ def _build_brief(
     problems: tuple[str, ...],
     now_iso: str,
     script_path: Path,
+    script_bytes: bytes,
 ) -> dict[str, Any]:
     narration = str(draft.get("narration") or "")
     evidence_dict = None
@@ -802,6 +822,9 @@ def _build_brief(
             "estimated_seconds": estimate_seconds(narration),
             "words_per_second": WORDS_PER_SECOND,
         },
+        # Identity proof for this brief's fiction intent. Derived from the
+        # exact bytes create_story writes to script.txt, never from a re-read.
+        SCRIPT_SHA256_FIELD: hashlib.sha256(script_bytes).hexdigest(),
         "visual_plan": list(draft.get("visual_plan") or []),
         "validation": {"ok": not problems, "problems": list(problems)},
         "caveats": caveats,
@@ -904,13 +927,18 @@ def create_story(
         draft_source = "deterministic_template" if model_error is None else f"deterministic_fallback_after_model_error:{model_error}"
 
     problems = validate_draft(draft, request)
+    # Build the script bytes exactly once. The brief's digest and the file on
+    # disk come from this one value, so no re-read can race a concurrent write
+    # and no newline/encoding translation can make a valid brief fail its own
+    # check. The write is atomic, so a reader never sees a partial script.
+    narration = str(draft.get("narration") or "").strip()
+    script_bytes = (narration + "\n").encode("utf-8")
     brief = _build_brief(
         request, niche, evidence, cues_used, analytics_note,
-        draft, draft_source, problems, now_iso, script_path,
+        draft, draft_source, problems, now_iso, script_path, script_bytes,
     )
 
-    narration = str(draft.get("narration") or "").strip()
-    _atomic_write(script_path, narration + "\n")
+    _atomic_write_bytes(script_path, script_bytes)
     _atomic_write(brief_path, json.dumps(brief, indent=2, ensure_ascii=False) + "\n")
 
     caveats = tuple(brief["caveats"])
