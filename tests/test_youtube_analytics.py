@@ -6,13 +6,17 @@ from io import StringIO
 from unittest.mock import Mock, patch
 
 from backend.youtube_analytics import (
+    EXPECTED_SIDEPLOT_CHANNEL_ID,
+    EXPECTED_SIDEPLOT_CHANNEL_TITLE,
     build_report,
+    channel_identity_status,
     fetch_report,
     latest_dated_report,
     planning_guidance,
     refresh_planning_report,
     refresh_retention_curves,
     retention_evidence,
+    select_sideplot_dated_report,
     video_feedback,
 )
 
@@ -316,14 +320,14 @@ class AnalyticsReportTests(unittest.TestCase):
 
     def test_fetch_report_combines_owned_video_details_and_analytics_rows(self):
         youtube, analytics = Mock(), Mock()
-        youtube.channels().list().execute.return_value = {"items": [{"id": "channel1", "snippet": {"title": "Sideplot"}, "contentDetails": {"relatedPlaylists": {"uploads": "uploads"}}}]}
+        youtube.channels().list().execute.return_value = {"items": [{"id": EXPECTED_SIDEPLOT_CHANNEL_ID, "snippet": {"title": EXPECTED_SIDEPLOT_CHANNEL_TITLE}, "contentDetails": {"relatedPlaylists": {"uploads": "uploads"}}}]}
         youtube.playlistItems().list().execute.return_value = {"items": [{"contentDetails": {"videoId": "v1"}}]}
         youtube.videos().list().execute.return_value = {"items": [{"id": "v1", "snippet": {"title": "A story", "publishedAt": "2026-11-01T00:00:00Z"}}]}
         analytics.reports().query().execute.return_value = {"columnHeaders": [{"name": "video"}, {"name": "views"}, {"name": "likes"}], "rows": [["v1", 12, 2]]}
         report = fetch_report(youtube, analytics, date(2026, 11, 13))
         self.assertEqual(report["videos"][0]["title"], "A story")
         self.assertEqual(report["videos"][0]["likes"], 2)
-        self.assertEqual(report["channel"]["channelId"], "channel1")
+        self.assertEqual(report["channel"]["channelId"], EXPECTED_SIDEPLOT_CHANNEL_ID)
         self.assertEqual(report["analyticsStartDate"], "2026-11-01")
         self.assertIn("may lag", report["dataFreshnessNote"])
         self.assertTrue(any(call.kwargs.get("filters") == "video==v1" for call in analytics.reports.return_value.query.call_args_list))
@@ -337,6 +341,10 @@ class PlanningReportBootstrapTests(unittest.TestCase):
         return {
             "asOfDate": as_of.isoformat(),
             "analyticsStartDate": (as_of - timedelta(days=40)).isoformat(),
+            "channel": {
+                "channelId": EXPECTED_SIDEPLOT_CHANNEL_ID,
+                "title": EXPECTED_SIDEPLOT_CHANNEL_TITLE,
+            },
             "videos": [
                 {
                     "videoId": f"v{index}",
@@ -663,6 +671,166 @@ class VideoFeedbackTests(unittest.TestCase):
         self.assertIn("not valid JSON", item.publication)
         self.assertIn("publication not confirmed", item.publication)
         self.assertNotIn("completed", item.publication)
+
+
+class ChannelIdentityGuardTests(unittest.TestCase):
+    """Auto-selection refuses a wrong-channel export instead of guessing."""
+
+    SIDEPLOT = {
+        "channelId": EXPECTED_SIDEPLOT_CHANNEL_ID,
+        "title": EXPECTED_SIDEPLOT_CHANNEL_TITLE,
+    }
+    OTHER = {"channelId": "UC-someone-else", "title": "A Different Channel"}
+
+    @staticmethod
+    def _report(channel=None, *, refreshed="2026-11-13"):
+        data = {
+            "asOfDate": "2026-11-13",
+            "retentionRefresh": {"refreshedAt": refreshed},
+            "videos": [],
+        }
+        if channel is not None:
+            data["channel"] = channel
+        return data
+
+    @staticmethod
+    def _write(folder, name, payload):
+        from pathlib import Path
+
+        path = Path(folder) / name
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def test_identity_accepts_id_or_legacy_title_and_refuses_other(self):
+        self.assertEqual(channel_identity_status({"channel": self.SIDEPLOT}), "match")
+        self.assertEqual(channel_identity_status({"channel": {"title": "sideplot"}}), "match")
+        self.assertEqual(channel_identity_status({"channel": self.OTHER}), "wrong")
+        # A conflicting id wins over a familiar-looking title.
+        self.assertEqual(
+            channel_identity_status({
+                "channel": {"channelId": self.OTHER["channelId"], "title": "Sideplot"}
+            }),
+            "wrong",
+        )
+        self.assertEqual(channel_identity_status({"channel": None}), "unknown")
+        self.assertEqual(channel_identity_status({}), "unknown")
+
+    def test_selector_skips_a_newer_wrong_channel_export(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as folder:
+            older = self._write(folder, "youtube_analytics_2026-11-01.json", self._report(self.SIDEPLOT))
+            self._write(folder, "youtube_analytics_2026-11-13.json", self._report(self.OTHER))
+            path, status, reason = select_sideplot_dated_report(folder)
+
+        self.assertEqual((path, status, reason), (older, "selected", ""))
+
+    def test_selector_fails_closed_when_only_a_wrong_channel_export_exists(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as folder:
+            self._write(folder, "youtube_analytics_2026-11-13.json", self._report(self.OTHER))
+            path, status, reason = select_sideplot_dated_report(folder)
+
+        self.assertIsNone(path)
+        self.assertEqual(status, "wrong_channel")
+        self.assertIn("expected Sideplot channel", reason)
+        self.assertNotIn("A Different Channel", reason, "no channel title leaks into the reason")
+
+    def test_selector_never_auto_seeds_an_unidentified_legacy_export(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as folder:
+            self._write(folder, "youtube_analytics_2026-11-13.json", self._report())
+            path, status, reason = select_sideplot_dated_report(folder)
+
+        self.assertIsNone(path)
+        self.assertEqual(status, "unverifiable")
+        self.assertIn("no verifiable channel identity", reason)
+
+    def test_refusal_happens_before_credentials_or_writes(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as folder:
+            planning = Path(folder) / "SideplotAnalytics" / "sideplot_report.json"
+            planning.parent.mkdir(parents=True)
+            self._write(planning.parent, "youtube_analytics_2026-11-13.json", self._report(self.OTHER))
+            with patch("backend.youtube_analytics.PLANNING_REPORT_PATH", planning), \
+                 patch("backend.youtube_analytics._credentials") as credentials, \
+                 patch("googleapiclient.discovery.build") as build:
+                with self.assertRaisesRegex(ValueError, "expected Sideplot channel"):
+                    refresh_planning_report(planning)
+            credentials.assert_not_called()
+            build.assert_not_called()
+            self.assertFalse(planning.exists())
+            self.assertFalse(planning.with_name(planning.name + ".tmp").exists())
+
+    def test_wrong_channel_export_is_a_blocker_in_evidence_not_metrics(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as folder:
+            planning = Path(folder) / "SideplotAnalytics" / "sideplot_report.json"
+            planning.parent.mkdir(parents=True)
+            self._write(planning.parent, "youtube_analytics_2026-11-13.json", self._report(self.OTHER))
+            with patch("backend.youtube_analytics.PLANNING_REPORT_PATH", planning):
+                evidence = retention_evidence(planning, today=date(2026, 11, 19))
+
+        self.assertEqual(evidence.status, "wrong_channel")
+        self.assertFalse(evidence.usable)
+        self.assertIn("expected Sideplot channel", evidence.reason)
+        self.assertEqual(evidence.to_dict()["source"], "sideplot_report.json")
+
+    def test_an_existing_wrong_channel_planning_report_is_refused_but_preserved(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as folder:
+            planning = self._write(folder, "sideplot_report.json", self._report(self.OTHER))
+            evidence = retention_evidence(planning, today=date(2026, 11, 19))
+            with patch("backend.youtube_analytics._credentials"), \
+                 patch("googleapiclient.discovery.build"):
+                with self.assertRaisesRegex(ValueError, "expected Sideplot channel"):
+                    refresh_planning_report(planning)
+            stored = json.loads(planning.read_text(encoding="utf-8"))
+
+        self.assertEqual(evidence.status, "wrong_channel")
+        self.assertEqual(stored["channel"], self.OTHER, "the legacy file is not overwritten")
+
+    def test_legacy_planning_report_still_reads_when_named_explicitly(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as folder:
+            report = self._report(refreshed="2026-11-18")
+            report["videos"] = [{
+                "views": 2000, "ageDaysAtAsOf": 60,
+                "retentionRefreshedAt": "2026-11-18",
+                "retentionCurve": [
+                    {"elapsedVideoTimeRatio": target, "relativeRetentionPerformance": value,
+                     "audienceWatchRatio": 1.0}
+                    for target, value in zip((0.10, 0.50, 0.90), (0.72, 0.65, 0.55))
+                ],
+            } for _ in range(6)]
+            path = self._write(folder, "sideplot_report.json", report)
+            evidence = retention_evidence(path, today=date(2026, 11, 19))
+
+        self.assertEqual(evidence.status, "ready")
+        self.assertEqual(evidence.sample_size, 6)
+        self.assertEqual(evidence.to_dict()["source"], "sideplot_report.json")
+
+    def test_fetch_refuses_a_wrong_selected_channel(self):
+        youtube, analytics = Mock(), Mock()
+        youtube.channels().list().execute.return_value = {"items": [
+            {"id": EXPECTED_SIDEPLOT_CHANNEL_ID,
+             "snippet": {"title": EXPECTED_SIDEPLOT_CHANNEL_TITLE},
+             "contentDetails": {"relatedPlaylists": {"uploads": "uploads"}}},
+            {"id": "UC-other", "snippet": {"title": "Another Channel"},
+             "contentDetails": {"relatedPlaylists": {"uploads": "other-uploads"}}},
+        ]}
+        with self.assertRaisesRegex(RuntimeError, "not the expected Sideplot Brand channel"):
+            fetch_report(youtube, analytics, date(2026, 11, 13), channel_id="UC-other")
+        youtube.playlistItems.assert_not_called()
+        analytics.reports.assert_not_called()
 
 
 if __name__ == "__main__":

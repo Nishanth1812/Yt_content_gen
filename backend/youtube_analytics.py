@@ -6,7 +6,7 @@ import math
 import os
 import re
 import statistics
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Mapping
@@ -21,6 +21,12 @@ BRAND_TOKEN_PATH = TOKEN_PATH
 CLIENT_SECRETS = Path(__file__).with_name("client_secrets.json")
 BASE_METRICS = "views,averageViewDuration,averageViewPercentage,likes,shares"
 PLANNING_REPORT_PATH = Path.home() / "SideplotAnalytics" / "sideplot_report.json"
+#: The established Sideplot Brand channel identity. The id is the one recorded
+#: in the existing planning report and the title matches the scheduler's
+#: expected Brand channel. It is used only to *refuse* other channels: a file is
+#: never assumed to be Sideplot just because of its filename.
+EXPECTED_SIDEPLOT_CHANNEL_ID = "UCVNwqFSbPsk8uv2KEraspIQ"
+EXPECTED_SIDEPLOT_CHANNEL_TITLE = "Sideplot"
 #: The one filename shape the normal dated export writes (see ``main``). Only
 #: these are considered when a fresh machine needs a planning report seeded.
 _DATED_REPORT_NAME = re.compile(r"^youtube_analytics_(\d{4}-\d{2}-\d{2})\.json$")
@@ -104,6 +110,48 @@ def _is_planning_path(path: Path) -> bool:
     return path == Path(PLANNING_REPORT_PATH).expanduser()
 
 
+def channel_identity(report: Any) -> tuple[str, str]:
+    """The (channel id, title) a report claims, or empty strings when absent."""
+    channel = report.get("channel") if isinstance(report, Mapping) else None
+    if not isinstance(channel, Mapping):
+        return "", ""
+    return (
+        str(channel.get("channelId") or "").strip(),
+        str(channel.get("title") or "").strip(),
+    )
+
+
+def channel_identity_status(report: Any) -> str:
+    """``match``, ``wrong`` or ``unknown`` for a report's channel identity.
+
+    A channel id is authoritative when present. An older export that carries
+    only the Brand title is still a ``match`` (that is how the scheduler
+    identifies the channel), but a positively different id or title is always
+    ``wrong``. A report with no identity at all is ``unknown``: it may be read
+    when a caller names it explicitly, but it is never auto-selected.
+    """
+    channel_id, title = channel_identity(report)
+    if channel_id:
+        return "match" if channel_id == EXPECTED_SIDEPLOT_CHANNEL_ID else "wrong"
+    if title:
+        return "match" if title.casefold() == EXPECTED_SIDEPLOT_CHANNEL_TITLE.casefold() else "wrong"
+    return "unknown"
+
+
+def _wrong_channel_message(name: str) -> str:
+    return (
+        f"{name} does not belong to the expected Sideplot channel; refusing to use it as Sideplot "
+        "analytics. Run `python -m backend.youtube_analytics` with the Sideplot Brand channel selected."
+    )
+
+
+def _unverifiable_message(name: str) -> str:
+    return (
+        f"{name} has no verifiable channel identity; refusing to auto-seed an unidentified report as "
+        "Sideplot analytics. Refresh an explicitly named report instead."
+    )
+
+
 def latest_dated_report(directory=None):
     """Newest valid dated export in the local report directory, or ``None``.
 
@@ -111,6 +159,9 @@ def latest_dated_report(directory=None):
     ``youtube_analytics_YYYY-MM-DD.json`` shape is considered, so an unrelated
     JSON file in the folder is never mistaken for a channel export. The date in
     the filename is the snapshot date ``main`` used to name the file.
+
+    This is a filename-only helper. Auto-seeding and the read-only fallback use
+    :func:`select_sideplot_dated_report`, which also checks the channel identity.
     """
     folder = Path(directory) if directory is not None else Path(PLANNING_REPORT_PATH).expanduser().parent
     try:
@@ -128,6 +179,55 @@ def latest_dated_report(directory=None):
             continue
         candidates.append((stamp, entry))
     return max(candidates, key=lambda pair: pair[0])[1] if candidates else None
+
+
+def select_sideplot_dated_report(directory=None) -> tuple[Path | None, str, str]:
+    """Newest dated export positively identified as Sideplot, or a blocker.
+
+    Returns ``(path, status, reason)`` where ``status`` is ``selected`` or one
+    of ``no_export``, ``wrong_channel``, ``unverifiable``. Both auto-seeding and
+    the read-only fallback use this instead of trusting a filename: a newer
+    export from another channel is refused rather than seeding Sideplot.
+    """
+    folder = Path(directory) if directory is not None else Path(PLANNING_REPORT_PATH).expanduser().parent
+    try:
+        entries = tuple(folder.iterdir())
+    except OSError:
+        entries = ()
+    candidates = []
+    for entry in entries:
+        match = _DATED_REPORT_NAME.match(entry.name)
+        if match is None or not entry.is_file():
+            continue
+        try:
+            stamp = date.fromisoformat(match.group(1))
+        except ValueError:
+            continue
+        candidates.append((stamp, entry))
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    if not candidates:
+        return None, "no_export", (
+            "No local Sideplot Analytics report found. Run `python -m backend.youtube_analytics --authorize` "
+            "once to write a dated snapshot, then refresh retention."
+        )
+    problem: tuple[str, str] | None = None
+    for _stamp, entry in candidates:
+        try:
+            report = _read_json_report(entry)
+        except ValueError:
+            if problem is None:
+                problem = ("unverifiable", f"{entry.name} is malformed; refusing to auto-seed it as Sideplot analytics.")
+            continue
+        identity = channel_identity_status(report)
+        if identity == "match":
+            return entry, "selected", ""
+        if problem is None:
+            problem = (
+                ("wrong_channel", _wrong_channel_message(entry.name))
+                if identity == "wrong"
+                else ("unverifiable", _unverifiable_message(entry.name))
+            )
+    return None, *(problem or ("unverifiable", "No usable Sideplot dated export was found."))
 
 
 def _read_json_report(path: Path) -> dict[str, Any]:
@@ -156,13 +256,12 @@ def refresh_planning_report(report_path=PLANNING_REPORT_PATH, token_path=BRAND_T
     path = Path(report_path).expanduser()
     if path.exists():
         report = _read_json_report(path)
+        if channel_identity_status(report) == "wrong":
+            raise ValueError(_wrong_channel_message(path.name))
     elif _is_planning_path(path):
-        seed = latest_dated_report(path.parent)
+        seed, _status, reason = select_sideplot_dated_report(path.parent)
         if seed is None:
-            raise ValueError(
-                "No local Sideplot Analytics report found. Run `python -m backend.youtube_analytics --authorize` "
-                "once to write a dated snapshot, then refresh retention."
-            )
+            raise ValueError(reason)
         report = _read_json_report(seed)
     else:
         raise ValueError(
@@ -233,6 +332,7 @@ class RetentionEvidence:
 
     status: str
     reason: str = ""
+    source: str = ""
     as_of: str = ""
     curves_refreshed_at: str = ""
     snapshot_age_days: int | None = None
@@ -264,6 +364,7 @@ class RetentionEvidence:
         return {
             "status": self.status,
             "reason": self.reason,
+            "source": self.source,
             "as_of": self.as_of,
             "curves_refreshed_at": self.curves_refreshed_at,
             "snapshot_age_days": self.snapshot_age_days,
@@ -288,23 +389,27 @@ class RetentionEvidence:
         return _format_guidance(self)
 
 
-def _report_error(status: str, message: str) -> RetentionEvidence:
-    return RetentionEvidence(status=status, reason=message)
+def _report_error(status: str, message: str, source: str = "") -> RetentionEvidence:
+    return RetentionEvidence(status=status, reason=message, source=source)
 
 
-def _load_report(report_path) -> tuple[dict[str, Any] | None, RetentionEvidence | None]:
+def _load_report(report_path) -> tuple[dict[str, Any] | None, RetentionEvidence | None, str]:
     """Read the local report, or return the evidence that explains why not.
 
-    On a fresh machine the only local file may be the dated export. Read it
-    read-only so the planning loop can say "no curves yet, refresh" instead of
-    pretending no report exists; the curves are still only created by
-    ``refresh_planning_report``.
+    On a fresh machine the only local file may be a dated export. It is read
+    read-only, and only when its channel identity positively matches Sideplot,
+    so the planning loop can say "no curves yet, refresh" instead of pretending
+    no report exists; curves are still only created by ``refresh_planning_report``.
+    The returned string is the basename of the file actually consulted.
     """
     path = Path(report_path).expanduser()
+    source = path.name
     if not path.exists() and _is_planning_path(path):
-        seed = latest_dated_report(path.parent)
+        seed, status, reason = select_sideplot_dated_report(path.parent)
         if seed is not None:
-            path = seed
+            path, source = seed, seed.name
+        elif status in ("wrong_channel", "unverifiable"):
+            return None, RetentionEvidence(status="wrong_channel", reason=reason), source
     try:
         report = json.loads(path.read_text(encoding="utf-8"))
     except OSError:
@@ -312,18 +417,22 @@ def _load_report(report_path) -> tuple[dict[str, Any] | None, RetentionEvidence 
             "no_report",
             "No readable local Sideplot Analytics report. Run `python -m backend.youtube_analytics --authorize` "
             "once, then `python -m pipeline.sideplot_feedback --refresh`.",
-        )
+        ), source
     except ValueError:
         return None, _report_error(
             "malformed",
             "The local Sideplot Analytics report is malformed; regenerate it before using retention guidance.",
-        )
+        ), source
     if not isinstance(report, dict) or not isinstance(report.get("videos"), list):
         return None, _report_error(
             "malformed",
             "The local Sideplot Analytics report is malformed; regenerate it before using retention guidance.",
-        )
-    return report, None
+        ), source
+    if channel_identity_status(report) == "wrong":
+        return None, RetentionEvidence(
+            status="wrong_channel", reason=_wrong_channel_message(source)
+        ), source
+    return report, None, source
 
 
 def retention_evidence(report_path=PLANNING_REPORT_PATH, *, today=None) -> RetentionEvidence:
@@ -334,9 +443,9 @@ def retention_evidence(report_path=PLANNING_REPORT_PATH, *, today=None) -> Reten
     fall back to planning without analytics instead of failing the build.
     """
     today = today or date.today()
-    report, unavailable = _load_report(report_path)
+    report, unavailable, source = _load_report(report_path)
     if unavailable is not None:
-        return unavailable
+        return replace(unavailable, source=source)
 
     try:
         as_of = date.fromisoformat(str(report["asOfDate"]))
@@ -344,6 +453,7 @@ def retention_evidence(report_path=PLANNING_REPORT_PATH, *, today=None) -> Reten
         return _report_error(
             "malformed",
             "The local Sideplot Analytics report has no valid snapshot date; regenerate it before using retention guidance.",
+            source,
         )
     snapshot_age = (today - as_of).days
     if not 0 <= snapshot_age <= RETENTION_MAX_AGE_DAYS_CACHED:
@@ -355,6 +465,7 @@ def retention_evidence(report_path=PLANNING_REPORT_PATH, *, today=None) -> Reten
             ),
             as_of=as_of.isoformat(),
             snapshot_age_days=snapshot_age,
+            source=source,
         )
 
     refresh_info = report.get("retentionRefresh")
@@ -367,6 +478,7 @@ def retention_evidence(report_path=PLANNING_REPORT_PATH, *, today=None) -> Reten
             reason="No retention curves are cached. Run `python -m pipeline.sideplot_feedback --refresh` (up to eight read-only video queries).",
             as_of=as_of.isoformat(),
             snapshot_age_days=snapshot_age,
+            source=source,
         )
     curve_age = (today - curve_date).days
     if not 0 <= curve_age <= RETENTION_MAX_AGE_DAYS_CACHED:
@@ -377,6 +489,7 @@ def retention_evidence(report_path=PLANNING_REPORT_PATH, *, today=None) -> Reten
             curves_refreshed_at=curve_date.isoformat(),
             snapshot_age_days=snapshot_age,
             curve_age_days=curve_age,
+            source=source,
         )
 
     sample: list[dict[float, tuple[float, float]]] = []
@@ -406,6 +519,7 @@ def retention_evidence(report_path=PLANNING_REPORT_PATH, *, today=None) -> Reten
         views.append(float(video_views))
 
     common = {
+        "source": source,
         "as_of": as_of.isoformat(),
         "curves_refreshed_at": curve_date.isoformat(),
         "snapshot_age_days": snapshot_age,
@@ -658,7 +772,7 @@ class VideoFeedback:
 
 def read_report(report_path) -> dict[str, Any] | None:
     """Return the local report dict, or ``None`` when it is missing/malformed."""
-    report, _ = _load_report(report_path)
+    report, _, _ = _load_report(report_path)
     return report
 
 
@@ -902,6 +1016,16 @@ def fetch_report(youtube, analytics, as_of=None, channel_id=None):
     elif len(items) > 1:
         raise RuntimeError("This account has multiple channels. Re-run with --channel-id set to the intended channel ID.")
     selected_channel = items[0]
+    if channel_identity_status({
+        "channel": {
+            "channelId": selected_channel["id"],
+            "title": selected_channel["snippet"]["title"],
+        }
+    }) == "wrong":
+        raise RuntimeError(
+            "The selected YouTube channel is not the expected Sideplot Brand channel; refusing to write "
+            "a Sideplot analytics report for it. Re-run with the Sideplot channel selected."
+        )
     uploads_id = selected_channel["contentDetails"]["relatedPlaylists"]["uploads"]
     video_ids, page_token = [], None
     while True:

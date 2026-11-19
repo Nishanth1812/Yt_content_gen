@@ -260,6 +260,7 @@ def build_from_script(
         force_refresh=force,
         output_root=videos_root,
         cache_root=cache_root,
+        cues=cues,
     )
     report["status"] = "rendered"
     report["output_dir"] = str(output)

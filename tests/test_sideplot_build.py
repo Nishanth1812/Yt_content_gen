@@ -706,5 +706,61 @@ class BriefIntentTests(unittest.TestCase):
             self.assertEqual(value["instagram_caption"], "A factual signal.")
 
 
+class RendererCueForwardingTests(unittest.TestCase):
+    """The analytics snapshot must be one object from plan through renderer.
+
+    ``build_from_script`` annotates the plan with ``cues`` and records that
+    evidence in the report, but the renderer consumes its own snapshot. Passing
+    a different (or freshly reloaded) snapshot to ``run_sideplot`` lets the plan
+    and the finished video describe different analytics, which is the bug these
+    tests pin down.
+    """
+
+    def _render(self, folder: Path, **build_kwargs):
+        script = folder / "script.txt"
+        script.write_text(SCRIPT, encoding="utf-8")
+        provider = _FixtureProvider(folder)
+        output = folder / "rendered"
+
+        def fake_run_sideplot(package_path, **kwargs):
+            output.mkdir(parents=True, exist_ok=True)
+            return output
+
+        with patch("pipeline.sideplot_assets._materialise", side_effect=_materialise), patch(
+            "pipeline.sideplot_build.search_authentic_audio", return_value=[]
+        ), patch("pipeline.sideplot_build.run_sideplot", side_effect=fake_run_sideplot) as runner:
+            result = build_from_script(
+                script,
+                output_root=folder / "runs",
+                topic="UVB-76 / The Buzzer",
+                providers=[provider],
+                dry_run=False,
+                **build_kwargs,
+            )
+        return result, runner
+
+    def test_exact_cues_object_is_forwarded_to_run_sideplot(self):
+        from pipeline.sideplot_feedback import unavailable
+
+        cues = unavailable("regression fixture", status="disabled")
+        with tempfile.TemporaryDirectory() as raw:
+            _result, runner = self._render(Path(raw), cues=cues)
+
+        runner.assert_called_once()
+        self.assertIs(
+            runner.call_args.kwargs["cues"],
+            cues,
+            "run_sideplot must receive the very same cues object, not a reloaded snapshot",
+        )
+
+    def test_build_without_cues_still_reaches_the_renderer(self):
+        """Callers that predate the cues argument keep working unchanged."""
+        with tempfile.TemporaryDirectory() as raw:
+            _result, runner = self._render(Path(raw))
+
+        runner.assert_called_once()
+        self.assertIsNone(runner.call_args.kwargs["cues"])
+
+
 if __name__ == "__main__":
     unittest.main()

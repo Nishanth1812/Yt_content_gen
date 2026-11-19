@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -87,6 +88,76 @@ class PlanningCues:
 def unavailable(reason: str, *, status: str = "no_report") -> PlanningCues:
     """Cues for "no analytics": nothing is prescribed and nothing is hidden."""
     return PlanningCues(evidence=RetentionEvidence(status=status, reason=reason))
+
+
+def analytics_block(cues: Any, *, source: str = "") -> dict[str, Any]:
+    """A sanitized, self-contained record of what local analytics support.
+
+    Only provenance and advice enter a build report: no video id, video title,
+    channel id or network call. ``available`` says whether real curves were
+    read; ``usable`` says whether the confidence gate permits an editorial cue;
+    ``advisory_only`` makes the non-prescriptive status explicit to reviewers.
+    """
+    evidence = getattr(cues, "evidence", None)
+    if evidence is None or not hasattr(evidence, "to_dict"):
+        return {
+            "available": False,
+            "advisory_only": True,
+            "source": source,
+            "status": "unavailable",
+            "confidence": "none",
+            "usable": False,
+            "guidance": "",
+            "evidence": {},
+        }
+    payload = evidence.to_dict()
+    return {
+        "available": payload.get("status") == "ready",
+        "advisory_only": True,
+        "source": source or payload.get("source", "") or Path(PLANNING_REPORT_PATH).name,
+        "source_date": payload.get("as_of", ""),
+        "curves_refreshed_at": payload.get("curves_refreshed_at", ""),
+        "status": payload.get("status", ""),
+        "confidence": payload.get("confidence", "none"),
+        "usable": bool(getattr(cues, "usable", False)),
+        "guidance": str(getattr(cues, "guidance", "") or ""),
+        "evidence": payload,
+    }
+
+
+def record_analytics(cues: Any, output_dir: str | Path, *, source: str = "") -> Path | None:
+    """Attach :func:`analytics_block` to an already finished ``build_report.json``.
+
+    This is the backward-compatible fallback for callers holding a report that
+    predates the runner's own annotation. Normal runs do not need it:
+    ``pipeline.sideplot_runner.run_sideplot`` writes the same block into the
+    report it persists, on every call path (CLI, script build and direct API),
+    so there is no late or duplicate write. This helper adds one key, never
+    overwrites an existing analytics block, and is a no-op when there is no
+    build report (for example a dry run). It writes only inside the rendered
+    output directory, never in the workspace or cache, so refreshing guidance
+    cannot invalidate paid media.
+    """
+    path = Path(output_dir) / "build_report.json"
+    if not path.is_file():
+        return None
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(report, dict) or "analytics" in report:
+        return None
+    report["analytics"] = analytics_block(cues, source=source)
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        temporary.write_text(
+            json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return path
 
 
 def _plan_warnings(plan: Any, evidence: RetentionEvidence) -> tuple[str, ...]:

@@ -64,7 +64,12 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("--fiction/--factual apply to --script builds; a package already carries its own copy")
             if args.refresh_analytics:
                 parser.error("--refresh-analytics requires --script")
-            output = run_sideplot(args.package, force_refresh=args.force_refresh, output_root=args.output_root, resume_run_id=args.resume)
+            # The runner writes the sanitized evidence into the build report on
+            # every path, so the CLI only reads it once for the printed line and
+            # passes the same cues through; it never writes a second copy.
+            cues = planning_cues()
+            print(f"planning: {cues.guidance}")
+            output = run_sideplot(args.package, force_refresh=args.force_refresh, output_root=args.output_root, resume_run_id=args.resume, cues=cues)
             print(f"{output}")
             if args.publish:
                 print(f"upload: {publish_upload(output, args.videos_root)}")
@@ -102,6 +107,8 @@ def main(argv: list[str] | None = None) -> int:
             cues=cues,
         )
         print(f"package: {result.package_path}")
+        # build_from_script delegates to run_sideplot, which annotates the
+        # build_report.json itself. No second, late write from the CLI.
         for warning in result.research.get("warnings", []):
             print(f"warning: {warning}")
         if args.thumbnail:
