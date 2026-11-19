@@ -17,7 +17,14 @@ Design rules:
   measured"`` with warning severity and a detail naming what the caller
   must supply. A required artifact (the delivered video) that cannot be
   probed at all fails hard instead.
-* Nothing is ever reported as passing with a fabricated number.
+* Nothing is ever reported as passing with a fabricated number. An
+  unmeasured gate therefore has ``passed=False`` too: an absent input is
+  neither a measured pass nor a measured failure, and must never be counted
+  as a pass. Advisory (warning-severity) gates still do not block the build,
+  so legacy reports that lack the newer inputs remain schedulable.
+* Every result carries a machine-readable ``status`` (``"pass"``,
+  ``"fail"`` or ``"not_measured"``) so callers can tell those three states
+  apart without string-matching ``measured``.
 
 The speaker-alignment / drift / loudness inputs are the plain ``to_dict()``
 shapes of the Phase 1 dataclasses (:class:`pipeline.audio.aligner
@@ -55,6 +62,7 @@ __all__ = [
     "GATE_NAMES",
     "HOOK_DELIVERY_LIMIT_SECONDS",
     "TEXT_SHARE_CEILING",
+    "NOT_MEASURED",
     "GateResult",
     "QaContext",
     "QaReport",
@@ -112,6 +120,10 @@ SHOT_COVER_GAP_SECONDS = 0.2
 STREAM_START_SLACK_SECONDS = 0.05
 Loudness_fallback = -70.0  # reported for silence / "-inf" measurements
 
+#: The single literal that marks a gate whose input was unavailable. Kept as a
+#: constant so ``GateResult.status`` and every producer agree on the sentinel.
+NOT_MEASURED = "not measured"
+
 #: Phrases a narration may never contain (filler, platform bait, series-yap).
 BANNED_PHRASES: tuple[str, ...] = (
     "in this video",
@@ -147,6 +159,18 @@ class GateResult:
     detail: str = ""  # extra context
     severity: str = "error"  # "error" | "warning"
 
+    @property
+    def status(self) -> str:
+        """Machine-readable outcome: ``"pass"``, ``"fail"`` or ``"not_measured"``.
+
+        Derived from the existing fields so every gate return site stays
+        unchanged and old callers keep working. An unavailable input is never
+        conflated with a measured fail even though both have ``passed=False``.
+        """
+        if self.measured == NOT_MEASURED:
+            return "not_measured"
+        return "pass" if self.passed else "fail"
+
     def to_dict(self) -> dict:
         return {
             "name": self.name,
@@ -155,6 +179,7 @@ class GateResult:
             "expected": self.expected,
             "detail": self.detail,
             "severity": self.severity,
+            "status": self.status,
         }
 
 
@@ -200,9 +225,24 @@ class QaReport:
         """Every WARNING-severity gate that did not pass."""
         return tuple(g for g in self.gates if g.severity == "warning" and not g.passed)
 
+    def not_measured(self) -> tuple[GateResult, ...]:
+        """Every gate whose input was unavailable (never counted as a pass)."""
+        return tuple(g for g in self.gates if g.status == "not_measured")
+
+    def summary(self) -> dict[str, int]:
+        """Counts that keep measured outcomes distinct from unavailable inputs."""
+        return {
+            "gates": len(self.gates),
+            "passed": sum(g.status == "pass" for g in self.gates),
+            "failed": sum(g.status == "fail" for g in self.gates),
+            "not_measured": len(self.not_measured()),
+            "warnings": len(self.warnings()),
+        }
+
     def to_dict(self) -> dict:
         return {
             "passed": self.passed,
+            "summary": self.summary(),
             "gates": [gate.to_dict() for gate in self.gates],
         }
 
@@ -729,7 +769,7 @@ def _gate(name: str):
                 return GateResult(
                     name,
                     False,
-                    "not measured",
+                    NOT_MEASURED,
                     "gate raised an exception; see detail",
                     f"{name} gate raised: {error}",
                     _GATE_SEVERITY.get(name, "error"),
@@ -742,13 +782,18 @@ def _gate(name: str):
 
 
 def _not_measured(name: str, expected: str, detail: str) -> GateResult:
-    """Explicit 'input unavailable' result: never a fabricated pass."""
-    return GateResult(name, True, "not measured", expected, detail, "warning")
+    """Explicit 'input unavailable' result: never a fabricated pass.
+
+    ``passed=False`` records that nothing was measured; the warning severity
+    keeps this advisory so a legacy report lacking a newer input is not
+    silently turned into a hard failure by the scheduler.
+    """
+    return GateResult(name, False, NOT_MEASURED, expected, detail, "warning")
 
 
 def _hard_unavailable(name: str, expected: str, detail: str) -> GateResult:
     """The delivered video itself is unusable: fail hard, measure nothing."""
-    return GateResult(name, False, "not measured", expected, detail, "error")
+    return GateResult(name, False, NOT_MEASURED, expected, detail, "error")
 
 
 def _video_missing(inputs: _QaInputs) -> str:
