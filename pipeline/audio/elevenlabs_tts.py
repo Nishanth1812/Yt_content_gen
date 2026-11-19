@@ -10,7 +10,10 @@ independent of the music bed, the sound effects, the render folder and a
 ``--force`` re-render, so re-rendering a video never pays for the same
 narration twice. Only a complete, measurable response is stored, atomically,
 and a cross-platform file lock stops two identical concurrent requests from
-both reaching the API.
+both reaching the API. Byte-for-byte reuse comes from that cache, NOT from the
+request seed: the seed is a provider hint that can bias a new take toward a
+stable delivery, but ElevenLabs does not promise identical audio for two
+separate requests, even with the same seed.
 
 The key is read from ``ELEVENLABS_API_KEY`` (``.env`` is loaded through
 ``python-dotenv``); this module never reads, prints or embeds the key.
@@ -40,6 +43,19 @@ DEFAULT_VOICE_ID = "JBFqnCBsd6RMkjVDRZzb"
 DEFAULT_MODEL = "eleven_flash_v2_5"
 DEFAULT_OUTPUT_FORMAT = "mp3_44100_128"
 DEFAULT_TIMEOUT_SECONDS = 120.0
+
+#: One recognisable narrator for every Sideplot video. These are the documented
+#: ElevenLabs synthesis controls this model actually honours — the pre-made
+#: voice and model above, plus voice settings and a request seed. Keeping them
+#: in one place means an unset field cannot silently change the request shape.
+#: The seed is a provider hint, not a determinism guarantee: a brand-new paid
+#: request may still differ, so identical bytes are guaranteed by the cache
+#: below, not by the seed. Slightly lower stability gives a more expressive
+#: delivery; a high similarity boost holds it to the same voice identity. They
+#: are delivery controls only: they do not prove or measure any emotion.
+SIDEPLOT_NARRATOR_STABILITY = 0.45
+SIDEPLOT_NARRATOR_SIMILARITY_BOOST = 0.75
+SIDEPLOT_NARRATOR_SEED = 20261120
 
 CACHE_ENV_VAR = "ELEVENLABS_TTS_CACHE_DIR"
 #: Long enough for one whole-script request, short enough to fail a wedged run.
@@ -165,6 +181,67 @@ class ElevenLabsTTSConfig:
             ).strip(),
             seed=_optional_int("ELEVENLABS_TTS_SEED"),
             timeout_seconds=timeout if timeout is not None else DEFAULT_TIMEOUT_SECONDS,
+        )
+
+    @classmethod
+    def for_sideplot_narration(
+        cls,
+        *,
+        voice_id: str | None = None,
+        model: str | None = None,
+        output_format: str | None = None,
+        stability: float | None = None,
+        story_stability: float | None = None,
+        similarity_boost: float | None = None,
+        seed: int | None = None,
+    ) -> "ElevenLabsTTSConfig":
+        """The single Sideplot narrator, with operator and package overrides.
+
+        ``stability``/``similarity_boost``/``seed`` are explicit package values;
+        ``story_stability`` is the runner's delivery leaning for this story. The
+        precedence is package value > operator env > story leaning > the stable
+        narrator default, so an operator's explicit env choice is never undone
+        by an inferred setting. None of these are provider emotion tags: Flash
+        reads bracketed markup aloud, so story delivery comes from the supported
+        voice settings and the script's own punctuation, never from a tag.
+        """
+        env = cls.from_env()
+        resolved_stability = (
+            stability
+            if stability is not None
+            else (
+                env.stability
+                if env.stability is not None
+                else (
+                    story_stability
+                    if story_stability is not None
+                    else SIDEPLOT_NARRATOR_STABILITY
+                )
+            )
+        )
+        return cls(
+            voice_id=voice_id or env.voice_id,
+            model=model or env.model,
+            output_format=output_format or env.output_format,
+            stability=resolved_stability,
+            similarity_boost=(
+                similarity_boost
+                if similarity_boost is not None
+                else (
+                    env.similarity_boost
+                    if env.similarity_boost is not None
+                    else SIDEPLOT_NARRATOR_SIMILARITY_BOOST
+                )
+            ),
+            use_speaker_boost=env.use_speaker_boost,
+            language_code=env.language_code,
+            apply_text_normalization=env.apply_text_normalization,
+            seed=(
+                seed
+                if seed is not None
+                else (env.seed if env.seed is not None else SIDEPLOT_NARRATOR_SEED)
+            ),
+            timeout_seconds=env.timeout_seconds,
         )
 
     @property

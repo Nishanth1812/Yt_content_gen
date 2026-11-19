@@ -11,6 +11,7 @@ import shutil
 import threading
 import time
 import urllib.parse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +36,52 @@ from pipeline.sideplot_media import (
     run_command as _run,
 )
 from pipeline.sideplot_package import load_package
+
+
+#: The whole-script ElevenLabs take is the only paid narration request, so one
+#: narrator identity serves every scene. A story's tone is carried by a single
+#: documented voice setting (stability) chosen from its dominant scene emotion,
+#: plus the script's own punctuation. No provider emotion tag is ever sent:
+#: eleven_flash_v2_5 reads bracketed markup aloud.
+_DELIVERY_STABILITY = {
+    "calm": 0.45,
+    "neutral": 0.45,
+    "restrained": 0.45,
+    "hushed": 0.56,
+    "quiet": 0.56,
+    "whisper": 0.56,
+    "whispering": 0.56,
+    "flat": 0.58,
+    "chilling": 0.58,
+    "final": 0.58,
+    "uneasy": 0.38,
+    "dread": 0.38,
+    "tense": 0.38,
+    "quickening": 0.34,
+    "urgent": 0.34,
+}
+#: The channel brief caps a finished video at under 25s. The render profile's
+#: 30s ceiling is a hard safety limit, not the editorial target: a CTA hold is
+#: only granted when the whole edit, hold included, still fits the brief.
+_CHANNEL_DURATION_CEILING_SECONDS = 25.0
+#: Hold the final shot about two seconds after the payoff so a clear, readable
+#: on-screen invitation can land. It never sits on narration and is skipped
+#: entirely when the edit cannot fit it (loops, test renders, opt-outs, edits
+#: already at the ceiling).
+_CTA_HOLD_SECONDS = 2.0
+_CTA_LEAD_SECONDS = 0.12
+_CTA_MIN_SECONDS = 1.8
+#: Target minimum narration slice. A slice shorter than this reads as a stutter
+#: at a cut, but the floor is a preference, not a guarantee: when the whole take
+#: is shorter than the slice count x 600ms, the real duration is shared
+#: proportionally rather than padded with silence or dropping a line.
+_MIN_NARRATION_SLICE_MS = 600
+#: Safe-area geometry on the 1080x1920 reference master. The hook starts at or
+#: below the top line and the sign-off ends at or above the bottom line; both
+#: margins are scaled with frame height in ``_write_ass``.
+_SAFE_TOP_Y = 250
+_SAFE_BOTTOM_Y = 1250
+_REFERENCE_HEIGHT = 1920
 
 
 def _ffconcat_quote(path: Path) -> str:
@@ -251,6 +298,62 @@ def _narration_model(package: dict[str, Any], provider: str) -> str:
     return ""
 
 
+def _delivery_stability(package: dict[str, Any]) -> float:
+    """The stability for this story's single whole-script narrator take.
+
+    The dominant scene emotion decides the leaning (the most frequent word
+    wins, ties go to the steadier delivery) so one early or late line cannot
+    re-roll the whole performance. It stays within one narrator identity and is
+    a documented ElevenLabs voice setting, not a claim about measured emotion.
+    """
+    from pipeline.audio.elevenlabs_tts import SIDEPLOT_NARRATOR_STABILITY
+
+    counts: Counter[str] = Counter()
+    for scene in package.get("scenes", []):
+        counts.update(re.findall(r"[a-z]+", str(scene.get("emotion", "")).casefold()))
+    style_words = re.findall(
+        r"[a-z]+", str((package.get("voice") or {}).get("style", "")).casefold()
+    )
+    ranked = sorted(
+        counts,
+        key=lambda token: (counts[token], _DELIVERY_STABILITY.get(token, 0.0)),
+        reverse=True,
+    )
+    for word in [*ranked, *style_words]:
+        if word in _DELIVERY_STABILITY:
+            return _DELIVERY_STABILITY[word]
+    return SIDEPLOT_NARRATOR_STABILITY
+
+
+def _configured_number(value: Any, cast: Any) -> float | int | None:
+    """Parse an explicit package setting, or None when it is absent/invalid."""
+    if value is None or value == "":
+        return None
+    try:
+        return cast(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _elevenlabs_config(package: dict[str, Any]) -> Any:
+    """The one narrator config used for synthesis and for the run report."""
+    from pipeline.audio.elevenlabs_tts import ElevenLabsTTSConfig
+
+    voice = package.get("voice") or {}
+    overrides = {
+        field: str(voice[field]).strip()
+        for field in ("voice_id", "model", "output_format")
+        if isinstance(voice.get(field), str) and str(voice[field]).strip()
+    }
+    return ElevenLabsTTSConfig.for_sideplot_narration(
+        **overrides,
+        stability=_configured_number(voice.get("stability"), float),
+        story_stability=_delivery_stability(package),
+        similarity_boost=_configured_number(voice.get("similarity_boost"), float),
+        seed=_configured_number(voice.get("seed"), int),
+    )
+
+
 def _generate_narration(package: dict[str, Any], destination: Path, *, force: bool) -> tuple[list[tuple[Path, float]], int]:
     scenes = package["scenes"]
     provider = _narration_provider(package)
@@ -278,23 +381,9 @@ def _elevenlabs_segment(text: str, destination: Path, package: dict[str, Any]) -
     paid narration instead of buying it again. No Fish delivery tags are sent
     (Flash would read them aloud); only punctuation-based prosody is applied.
     """
-    from dataclasses import replace
+    from pipeline.audio.elevenlabs_tts import ElevenLabsTTSProvider, elevenlabs_key
 
-    from pipeline.audio.elevenlabs_tts import (
-        ElevenLabsTTSConfig,
-        ElevenLabsTTSProvider,
-        elevenlabs_key,
-    )
-
-    voice_cfg = package.get("voice") or {}
-    config = ElevenLabsTTSConfig.from_env()
-    overrides = {
-        field: str(voice_cfg[field]).strip()
-        for field in ("voice_id", "model", "output_format")
-        if isinstance(voice_cfg.get(field), str) and str(voice_cfg[field]).strip()
-    }
-    if overrides:
-        config = replace(config, **overrides)
+    config = _elevenlabs_config(package)
     provider = ElevenLabsTTSProvider(api_key=elevenlabs_key(), config=config)
     result = provider.synthesize(_add_prosody(text), destination / "narration")
     return result.path, result.duration_seconds, provider.cache_hit
@@ -337,13 +426,31 @@ def _split_narration(full_audio: Path, texts: list[str], out_dir: Path) -> list[
     weights = [len(t) + 1 for t in texts]
     gaps = [((a + b) // 2, b - a) for a, b in detect_silence(seg, min_silence_len=80, silence_thresh=seg.dBFS - 16)]
     bounds, acc = [0], 0
-    for weight in weights[:-1]:
+    # The 600ms floor is a target, not a promise. If the measured take is too
+    # short, share it proportionally: padding silence or dropping a scene would
+    # misrepresent the narration the caller asked to split.
+    minimum = min(_MIN_NARRATION_SLICE_MS, max(1, total // max(1, len(weights))))
+    for index, weight in enumerate(weights[:-1], start=1):
         acc += weight
         ideal = round(total * acc / sum(weights))
-        # The longest pause near the estimate is the sentence break; a short one is just a breath inside a line.
-        near = max(((g, n) for g, n in gaps if abs(g - ideal) <= 600), key=lambda gn: gn[1] - abs(gn[0] - ideal) / 4, default=(ideal, 0))[0]
-        # shortcut: proportional+silence snapping, no forced alignment; upgrade if a boundary lands mid-word
-        bounds.append(near if near - bounds[-1] >= 300 and total - near >= 300 else ideal)
+        remaining = len(weights) - index
+        lower, upper = bounds[-1] + minimum, total - minimum * remaining
+        if upper < lower:  # too little audio for the requested slice count
+            lower, upper = bounds[-1], total
+        ideal = min(max(ideal, lower), upper)
+        # Proportional+silence snapping, not forced alignment: where a real
+        # pause exists near the estimate, cut there so a word is not split and
+        # no slice becomes a stutter. Otherwise keep the clamped estimate.
+        near = max(
+            (
+                (gap, length)
+                for gap, length in gaps
+                if lower <= gap <= upper and abs(gap - ideal) <= 600
+            ),
+            key=lambda pair: (pair[1], -abs(pair[0] - ideal)),
+            default=None,
+        )
+        bounds.append(near[0] if near is not None else ideal)
     bounds.append(total)
     out_dir.mkdir(parents=True, exist_ok=True)
     slices = []
@@ -586,6 +693,113 @@ def _emphasise(text: str, words: list[str]) -> str:
     return "".join(pieces)
 
 
+def _hook_overlay(package: dict[str, Any], scenes: list[dict[str, Any]]) -> tuple[str, float, float, str] | None:
+    """The opening hook card, kept in the top safe area for long enough to read."""
+    if not scenes:
+        return None
+    hook = package.get("hook") or {}
+    text = str(hook.get("overlay_text") or "").strip()
+    if not text:
+        return None
+    first = scenes[0]
+    seconds = max(1.5, _configured_number(hook.get("overlay_seconds"), float) or 1.8)
+    start = float(first["start"])
+    end = min(float(first["end"]), start + seconds)
+    if end - start < 1.2:
+        return None
+    # Top keeps the hook clear of the bottom-centre captions at any runtime.
+    return text, start, end, "top"
+
+
+def _cta_config(package: dict[str, Any]) -> dict[str, Any]:
+    """CTA options from ``branding``, the schema-allowed home for them.
+
+    A top-level ``cta`` block is not in ``pipeline.sideplot_package.TOP_LEVEL``,
+    so accepting it here would silently bless a package the validator rejects.
+    Operators use ``branding.cta_text`` / ``branding.cta_enabled`` instead.
+    """
+    brand = package.get("branding") or {}
+    if not isinstance(brand, Mapping):
+        return {}
+    return {key: brand[brand_key] for brand_key, key in (("cta_enabled", "enabled"), ("cta_text", "text")) if brand_key in brand}
+
+
+def _cta_copy(package: dict[str, Any], profile: SideplotProfile) -> str:
+    """One readable, cross-platform on-screen invitation, never narration.
+
+    "Follow for more stories" is actionable on both Shorts and Reels without a
+    platform verb or a handle, so the spoken payoff and the platform copy keep
+    their own (platform-specific) wording from the style guide. A package may
+    override it with the schema-allowed ``branding.cta_text``.
+    """
+    text = str(_cta_config(package).get("text") or "").strip()
+    return text or "Follow for more stories"
+
+
+def _cta_decision(
+    package: dict[str, Any], scenes: list[dict[str, Any]], duration: float, *, profile: SideplotProfile
+) -> dict[str, Any]:
+    """The single hold/CTA decision shared by the reserve and the overlay.
+
+    Loops, test renders, an explicit opt-out and edits that cannot fit the hold
+    under the channel's under-25s brief skip both the hold *and* the sign-off.
+    Narration and its measured timings are never shortened to make room.
+    """
+    if not scenes:
+        return {"show": False, "hold": 0.0, "reason": "no_scenes"}
+    if package.get("loop", {}).get("enabled"):
+        return {"show": False, "hold": 0.0, "reason": "loop"}
+    if package.get("test_only"):
+        return {"show": False, "hold": 0.0, "reason": "test_only"}
+    if _cta_config(package).get("enabled") is False:
+        return {"show": False, "hold": 0.0, "reason": "opt_out"}
+    ceiling = min(float(profile.max_duration_seconds), _CHANNEL_DURATION_CEILING_SECONDS)
+    if duration + _CTA_HOLD_SECONDS >= ceiling:
+        return {"show": False, "hold": 0.0, "reason": "ceiling"}
+    return {"show": True, "hold": float(_CTA_HOLD_SECONDS), "reason": ""}
+
+
+def _cta_decision_for(
+    package: dict[str, Any], scenes: list[dict[str, Any]], duration: float, *, profile: SideplotProfile
+) -> dict[str, Any]:
+    """Memoise the decision on the in-memory package so both callers agree."""
+    decision = package.get("_cta_decision")
+    if not isinstance(decision, dict):
+        decision = _cta_decision(package, scenes, duration, profile=profile)
+        package["_cta_decision"] = decision
+    return decision
+
+
+def _reserve_ending(
+    package: dict[str, Any], scenes: list[dict[str, Any]], duration: float, *, profile: SideplotProfile
+) -> float:
+    """Hold the final shot ~2s so the payoff lands and can host the CTA.
+
+    Uses the same decision as :func:`_cta_overlay`, so a skipped hold can never
+    leave a sign-off floating in an unreserved ending (or vice versa).
+    """
+    decision = _cta_decision_for(package, scenes, duration, profile=profile)
+    if not decision["show"]:
+        return duration
+    scenes[-1]["end"] = round(duration + decision["hold"], 3)
+    return round(duration + decision["hold"], 3)
+
+
+def _cta_overlay(
+    package: dict[str, Any], scenes: list[dict[str, Any]], duration: float, *, profile: SideplotProfile
+) -> tuple[str, float, float, str] | None:
+    """A post-payoff card that starts after the last spoken word, never on it."""
+    decision = _cta_decision_for(package, scenes, duration, profile=profile)
+    if not decision["show"] or not scenes:
+        return None
+    last = scenes[-1]
+    start = float(last["narration_end"]) + _CTA_LEAD_SECONDS
+    end = duration - 0.05
+    if end - start < _CTA_MIN_SECONDS:
+        return None
+    return _cta_copy(package, profile), round(start, 3), round(end, 3), "cta"
+
+
 def _write_ass(
     captions: list[tuple[str, float, float]],
     overlays: list[tuple[str, float, float, str]],
@@ -596,20 +810,37 @@ def _write_ass(
 ) -> None:
     profile = profile or SIDELPLOT_PROFILE
     margins = profile.overlay_margin_v
+    # The sign-off is the only text left after the payoff, so it uses the
+    # channel's full, proven overlay size. The old 0.7 shrink (~30px cap height
+    # on the reference frame) was reviewed as too small to read on a phone.
+    # It stays in the lower safe band, well clear of the caption strip below.
+    cta_size = max(48, profile.overlay_size)
+    # ASS measures a top-aligned margin down from the top and a bottom-aligned
+    # margin up from the bottom. Pin the hook below the unsafe top strip and the
+    # sign-off above y=1250 on the reference frame, scaling with frame height.
+    scale = profile.height / _REFERENCE_HEIGHT
+    hook_margin_v = round(_SAFE_TOP_Y * scale)
+    cta_margin_v = round((profile.height - _SAFE_BOTTOM_Y) * scale)
     styles = [
         f"Style: Caption,{profile.caption_font},{profile.caption_size},{profile.caption_primary},&H000000FF,"
         f"{profile.caption_outline},&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,90,90,{profile.caption_margin_v},1",
         f"Style: OverlayTop,{profile.overlay_font},{profile.overlay_size},{profile.overlay_primary},&H000000FF,"
-        f"{profile.overlay_outline},&H00000000,1,0,0,0,100,100,0,0,1,2,1,8,90,90,{margins['top']},1",
+        f"{profile.overlay_outline},&H00000000,1,0,0,0,100,100,0,0,1,2,1,8,90,90,{hook_margin_v},1",
         f"Style: OverlayCenter,{profile.overlay_font},{profile.overlay_size},{profile.overlay_primary},&H000000FF,"
         f"{profile.overlay_outline},&H00000000,1,0,0,0,100,100,0,0,1,2,1,5,90,90,{margins['center']},1",
         f"Style: OverlayBottom,{profile.overlay_font},{profile.overlay_size},{profile.overlay_primary},&H000000FF,"
         f"{profile.overlay_outline},&H00000000,1,0,0,0,100,100,0,0,1,2,1,2,90,90,{margins['bottom']},1",
+        # Full readable size, bottom-aligned above the platform UI strip
+        # (baseline y<=1250 on the reference frame). At this size the sign-off
+        # still clears the caption band by >300px and never shares a region with
+        # the top hook; it appears only after the last spoken word.
+        f"Style: CTA,{profile.overlay_font},{cta_size},{profile.overlay_primary},&H000000FF,"
+        f"{profile.overlay_outline},&H00000000,1,0,0,0,100,100,0,0,1,2,1,2,90,90,{cta_margin_v},1",
     ]
     rows = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920", "WrapStyle: 2", "ScaledBorderAndShadow: yes", "", "[V4+ Styles]", "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding", *styles, "", "[Events]", "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text"]
     for text, start, end in captions:
         rows.append(f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Caption,,0,0,0,,{_emphasise(text, emphasis_words or [])}")
-    style = {"top": "OverlayTop", "center": "OverlayCenter", "bottom": "OverlayBottom"}
+    style = {"top": "OverlayTop", "center": "OverlayCenter", "bottom": "OverlayBottom", "cta": "CTA"}
     for text, start, end, position in overlays:
         rows.append(f"Dialogue: 1,{_ass_time(start)},{_ass_time(end)},{style[position]},,0,0,0,,{_ass_text(text)}")
     atomic_write_text(path, "\n".join(rows) + "\n")
@@ -959,6 +1190,14 @@ def _quality_report(
         errors.append("expected H.264 video and AAC audio")
     if abs(probe["duration_seconds"] - duration) > 1.0:
         errors.append("render duration differs from edit timeline")
+    # The under-25s brief is editorial, not a renderability gate: narration is
+    # never clipped to reach it, and an existing edit must not start failing QA
+    # for a few tenths. Surface any overage explicitly and actionably instead.
+    if duration > _CHANNEL_DURATION_CEILING_SECONDS:
+        warnings.append(
+            f"finished edit is {duration:.1f}s, over the under-{_CHANNEL_DURATION_CEILING_SECONDS:.0f}s Sideplot "
+            "brief; shorten the story to meet the channel runtime target (narration was not clipped)."
+        )
 
     empty_scenes = [scene["id"] for scene in scenes if float(scene["end"]) - float(scene["start"]) <= 0.0]
     if empty_scenes:
@@ -1011,7 +1250,9 @@ def _quality_report(
     production_qa = _production_qa(package, scenes, captions, master, duration, audio, profile)
     if "error" in production_qa:
         warnings.append(production_qa["error"])
+        production_status = "unmeasured"
     else:
+        production_status = "passed" if production_qa.get("passed") else "warnings"
         strict = os.getenv("SIDEPLOT_STRICT_QA", "").lower() in {"1", "true", "yes"}
         for gate in production_qa["failures"]:
             if gate["name"] not in _QA_SURFACED_GATES:
@@ -1035,6 +1276,7 @@ def _quality_report(
         "black_intervals": black,
         "final_black_sample": list(final_black) if final_black is not None else None,
         "status": "PASS" if not errors else "FAIL",
+        "production_qa_status": production_status,
     }
     return errors, {"summary": summary, "errors": errors, "warnings": warnings, "media": probe, "production_qa": production_qa}
 
@@ -1214,6 +1456,26 @@ def _metadata_payload(package: Mapping[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _run_analytics_block(cues: Any | None = None) -> dict[str, Any]:
+    """Sanitized local planning evidence for the build report.
+
+    Every call path (CLI, ``build_from_script`` and a direct ``run_sideplot``)
+    gets the same advisory block because it is written by the runner itself,
+    in the report it already persists. The local report is read only: no
+    refresh or other network call is made here. A caller that already read the
+    evidence may pass ``cues`` so the printed and recorded views cannot drift;
+    otherwise the default reader is used. Evidence is advisory and never
+    changes the package, its fingerprint or any paid cache key.
+    """
+    from pipeline.sideplot_feedback import analytics_block, planning_cues, unavailable
+
+    try:
+        resolved = cues if cues is not None else planning_cues()
+        return analytics_block(resolved)
+    except Exception as error:  # noqa: BLE001 - analytics must never fail a render
+        return analytics_block(unavailable(f"analytics unavailable: {error}", status="unavailable"))
+
+
 def run_sideplot(
     package_path: str | Path,
     *,
@@ -1221,6 +1483,7 @@ def run_sideplot(
     output_root: str | Path | None = None,
     resume_run_id: str | None = None,
     cache_root: str | Path | None = None,
+    cues: Any | None = None,
 ) -> Path:
     if force_refresh and resume_run_id:
         raise ValueError("force refresh cannot be combined with resume")
@@ -1268,7 +1531,7 @@ def run_sideplot(
     else:
         work.mkdir(parents=True, exist_ok=False)
     atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": "RUNNING", "package": package["_package_path"], "package_sha256": package_digest})
-    report: dict[str, Any] = {"content_id": package["content_id"], "run_id": run_id, "stages": {}, "stage_seconds": {}, "status": "RUNNING", "warnings": []}
+    report: dict[str, Any] = {"content_id": package["content_id"], "run_id": run_id, "stages": {}, "stage_seconds": {}, "status": "RUNNING", "warnings": [], "analytics": _run_analytics_block(cues)}
     current_stage = "asset_acquisition"
     try:
         phase_started = time.monotonic()
@@ -1294,9 +1557,17 @@ def run_sideplot(
             # lock): a hit reused the paid take, a miss bought a new one. Report
             # that fact only; never infer a price from the character count.
             report["voice_request"] = "cached" if cache_hits else "paid"
+            narrator = _elevenlabs_config(package)
+            report["voice_identity"] = {
+                "voice_id": narrator.voice_id,
+                "model": narrator.model,
+                "voice_settings": narrator.voice_settings(),
+                "seed": narrator.seed,
+            }
         scenes, duration = _timeline(package, narration)
         if abs(duration - float(package["target_duration"])) > 3:
             report["warnings"].append(f"Measured duration {duration:.1f}s differs from target {float(package['target_duration']):.1f}s; target is advisory.")
+        duration = _reserve_ending(package, scenes, duration, profile=SIDELPLOT_PROFILE)
         for scene in scenes:
             if abs(scene["duration_hint_delta"]) > 1:
                 report["warnings"].append(f"Scene {scene['id']} duration hint differs from measured narration by {scene['duration_hint_delta']:+.1f}s.")
@@ -1362,9 +1633,21 @@ def run_sideplot(
             for event in scene["overlays"]:
                 position = event.get("position", "center")
                 overlays.append((str(event.get("text", "")), scene["start"] + float(event.get("start", 0)), scene["start"] + float(event.get("end", 1.5)), position))
-        hook_text = (package.get("hook") or {}).get("overlay_text")
-        if hook_text:
-            overlays.append((str(hook_text), scenes[0]["start"], min(scenes[0]["end"], scenes[0]["start"] + 1.8), "top"))
+        hook = _hook_overlay(package, scenes)
+        if hook:
+            overlays.append(hook)
+        cta = _cta_overlay(package, scenes, duration, profile=profile)
+        if cta:
+            overlays.append(cta)
+            report["cta"] = {"text": cta[0], "start": cta[1], "end": cta[2], "position": cta[3], "visible_seconds": round(cta[2] - cta[1], 3)}
+        elif package.get("_cta_decision", {}).get("reason") == "ceiling":
+            report["warnings"].append(
+                f"CTA omitted: the measured edit is {duration:.1f}s, so adding the {_CTA_HOLD_SECONDS:.1f}s "
+                f"sign-off hold would breach the under-{_CHANNEL_DURATION_CEILING_SECONDS:.0f}s Sideplot brief; "
+                f"narration and its measured timings were left unchanged. Shorten the script (or the final "
+                f"scene's hold) by at least {_CTA_HOLD_SECONDS:.1f}s to restore the sign-off, or keep the "
+                f"invitation in platform copy."
+            )
         atomic_write_text(scratch / "captions.srt", _srt(captions))
         atomic_write_text(work / "captions.srt", _srt(captions))
         ass_path = scratch / "captions.ass"
@@ -1438,7 +1721,7 @@ def run_sideplot(
             outputs.append("preview.mp4")
         if profile.keep_audio_stems:
             outputs += ["audio/narration.wav", "audio/final_mix.wav"]
-        report.update({"status": "TEST_ONLY_RENDER" if package.get("test_only") else "READY_FOR_REVIEW", "duration_seconds": probe["duration_seconds"], "media": probe, "qa": "passed", "output_files": sorted(outputs), "tts_characters": sum(len(scene["narration"]) for scene in package["scenes"]), "tts_model": _narration_model(package, provider), "elapsed_seconds": round(time.monotonic() - started, 2)})
+        report.update({"status": "TEST_ONLY_RENDER" if package.get("test_only") else "READY_FOR_REVIEW", "duration_seconds": probe["duration_seconds"], "media": probe, "qa": qa["summary"]["production_qa_status"], "output_files": sorted(outputs), "tts_characters": sum(len(scene["narration"]) for scene in package["scenes"]), "tts_model": _narration_model(package, provider), "elapsed_seconds": round(time.monotonic() - started, 2)})
         atomic_write_json(work / "qa_report.json", {"status": report["status"], **qa, "master_sha256": file_hash(master), "timeline_duration_seconds": duration, "scene_count": len(scenes), "caption_count": len(captions), "asset_count": len(asset_manifest)})
         atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": report["status"], "package": package["_package_path"], "package_sha256": package_digest})
         atomic_write_json(work / "build_report.json", report)

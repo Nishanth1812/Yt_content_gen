@@ -279,5 +279,88 @@ class RepeatedVisualTests(unittest.TestCase):
         self.assertEqual(_repeated_visuals(scenes), [])
 
 
+class OnScreenCtaTests(unittest.TestCase):
+    """The requested sign-off is on-screen only, never a spoken promo."""
+
+    def test_cta_copy_is_cross_platform_and_never_a_spoken_promo(self):
+        from pipeline.qa.production_qa import BANNED_PHRASES
+        from pipeline.sideplot_runner import _cta_copy
+
+        text = _cta_copy({"branding": {"handle": "@sideplot"}}, SIDEPLOT_PROFILE)
+        self.assertEqual(text, "Follow for more stories")
+        self.assertIn("follow", text.casefold())
+        for phrase in BANNED_PHRASES:
+            self.assertNotIn(phrase, text.casefold())
+        script = "The door opened. Nobody was there."
+        self.assertNotIn(text, script)
+
+
+class UnmeasuredQaVerdictTests(unittest.TestCase):
+    """A build report must not say 'passed' when the shared gate never ran."""
+
+    def test_unavailable_gate_is_reported_as_unmeasured(self):
+        package = {"scenes": [{"narration": "A line."}]}
+        scenes = [{"id": "s1", "start": 0.0, "end": 2.0, "narration_end": 2.0, "narration": "A line.", "visual_asset_id": "v"}]
+        probe = {
+            "width": SIDEPLOT_PROFILE.width, "height": SIDEPLOT_PROFILE.height, "fps": SIDEPLOT_PROFILE.fps,
+            "video_duration_seconds": 2.0, "video_frames": 60, "video_codec": "h264",
+            "audio_codec": "aac", "audio_present": True, "duration_seconds": 2.0,
+        }
+        with patch("pipeline.sideplot_runner._production_qa", return_value={"error": "gate unavailable"}), \
+                patch("pipeline.sideplot_runner._loudness", return_value={"integrated_lufs": -16.0, "true_peak_db": -2.0}), \
+                patch("pipeline.sideplot_runner._black_ranges", return_value=[]), \
+                patch("pipeline.sideplot_runner._run"):
+            errors, qa = _quality_report(
+                package, scenes, [], {}, probe, Path("master.mp4"), 2.0,
+                caption_source="narration", profile=SIDEPLOT_PROFILE,
+            )
+
+        self.assertEqual(errors, [])
+        self.assertEqual(qa["summary"]["production_qa_status"], "unmeasured")
+        self.assertTrue(any("gate unavailable" in warning for warning in qa["warnings"]))
+
+
+class DurationBriefWarningTests(unittest.TestCase):
+    """An edit over the under-25s brief is warned about, never silently kept."""
+
+    def _report(self, duration: float) -> dict:
+        probe = {
+            "width": SIDEPLOT_PROFILE.width, "height": SIDEPLOT_PROFILE.height,
+            "fps": SIDEPLOT_PROFILE.fps, "video_duration_seconds": duration,
+            "video_frames": round(duration * SIDEPLOT_PROFILE.fps),
+            "video_codec": "h264", "audio_codec": "aac", "audio_present": True,
+            "duration_seconds": duration,
+        }
+        scenes = [{
+            "id": "s1", "start": 0.0, "end": duration, "narration_end": duration,
+            "narration": "A line.", "visual_asset_id": "v",
+        }]
+        with patch("pipeline.sideplot_runner._loudness", return_value={"integrated_lufs": -16.0, "true_peak_db": -2.0}), \
+                patch("pipeline.sideplot_runner._black_ranges", return_value=[]), \
+                patch("pipeline.sideplot_runner._production_qa", return_value={"passed": True, "failures": []}), \
+                patch("pipeline.sideplot_runner._run"):
+            errors, qa = _quality_report(
+                {"scenes": [{"narration": "A line."}]}, scenes, [], {}, probe,
+                Path("master.mp4"), duration, caption_source="narration", profile=SIDEPLOT_PROFILE,
+            )
+        self.assertEqual(errors, [])
+        return qa
+
+    def test_over_brief_edit_is_warned_not_failed(self):
+        qa = self._report(26.0)
+        self.assertTrue(
+            any("under-25s Sideplot brief" in warning for warning in qa["warnings"]),
+            qa["warnings"],
+        )
+        self.assertEqual(qa["summary"]["status"], "PASS")
+
+    def test_brief_length_edit_has_no_over_brief_warning(self):
+        qa = self._report(24.5)
+        self.assertFalse(
+            any("under-25s Sideplot brief" in warning for warning in qa["warnings"]),
+            qa["warnings"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
