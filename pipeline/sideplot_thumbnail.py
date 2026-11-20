@@ -21,6 +21,12 @@ from core.config import SIDELPLOT_PROFILE, SideplotProfile
 DEFAULT_MODEL = "inclusionai/ming-image-0.1-design"
 DEFAULT_ENDPOINT = "https://openrouter.ai/api/v1/images/generations"
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+#: Only a near-silhouette subject gets help. A frame-extracted cover is still
+#: the exact master frame, so moderately lit covers must stay untouched.
+SUBJECT_LUMINANCE_FLOOR = 22.0
+#: Gentle, local lift applied only to a too-dark subject region, never to the
+#: whole frame or to a frame that already reads clearly.
+SUBJECT_LIFT = 1.6
 
 
 @dataclass(frozen=True)
@@ -39,7 +45,8 @@ def cover_prompt(topic: str, hook: str, *, profile: SideplotProfile | None = Non
         f"Vertical 9:16 key art for a short documentary short about {topic}. "
         f"Subject: {hook.rstrip('.')}. "
         "Mood: clean, modern, calm, slightly cinematic, credible, understated. "
-        "Photographic, shallow depth of field, restrained colour, one clear focal subject, "
+        "Photographic, shallow depth of field, restrained colour, one clearly readable focal subject "
+        "sharply lit against a darker uncluttered background, "
         "dark uncluttered space in the lower third for a caption, "
         "no text, no logos, no watermarks, no people's faces in close-up, "
         "no clickbait, no exclamation marks."
@@ -181,6 +188,32 @@ def _record_cover(folder: Path, filename: str, model: str, source: str, note: st
     metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def _lift_dark_subject(canvas: Any) -> Any:
+    """Lift a too-dark focal subject in place, feathered into the frame.
+
+    Only the central subject region is touched, and only when it is actually
+    dark. A frame whose subject already reads clearly is returned unchanged, so
+    this never becomes a global brightening pass over every cover or frame.
+    """
+    from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageStat
+
+    width, height = canvas.size
+    box = (round(width * 0.15), round(height * 0.05),
+           round(width * 0.85), round(height * 0.68))
+    region = canvas.crop(box)
+    if ImageStat.Stat(region.convert("L")).mean[0] >= SUBJECT_LUMINANCE_FLOOR:
+        return canvas
+    lifted = ImageEnhance.Brightness(region).enhance(SUBJECT_LIFT)
+    region_w, region_h = region.size
+    inset = max(1, min(region_w, region_h) // 12)
+    mask = Image.new("L", (region_w, region_h), 0)
+    ImageDraw.Draw(mask).rectangle((inset, inset, region_w - inset, region_h - inset), fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(radius=inset))
+    result = canvas.copy()
+    result.paste(lifted, (box[0], box[1]), mask)
+    return result
+
+
 def compose_cover(
     thumbnail: str | Path,
     destination: str | Path,
@@ -206,7 +239,7 @@ def compose_cover(
     resized = source.resize((max(1, round(source.width * scale)), max(1, round(source.height * scale))), Image.LANCZOS)
     left = (resized.width - target_w) // 2
     top = (resized.height - target_h) // 2
-    canvas = resized.crop((left, top, left + target_w, top + target_h))
+    canvas = _lift_dark_subject(resized.crop((left, top, left + target_w, top + target_h)))
     draw = ImageDraw.Draw(canvas)
     lines = _wrap(str(text), 18)[:3]
     if lines:

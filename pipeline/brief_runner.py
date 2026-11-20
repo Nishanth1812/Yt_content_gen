@@ -11,8 +11,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from core.config import PipelineConfig
+from core.config import (
+    SIDEPLOT_DEFAULT_TTS_PROVIDER,
+    PipelineConfig,
+    sideplot_tts_provider,
+)
 from pipeline.artifacts import ContentLayout, RunManifest, atomic_write_json, atomic_write_text
+from pipeline.audio.elevenlabs_tts import ElevenLabsTTSConfig, elevenlabs_key
 from pipeline.audio.openrouter_tts import OpenRouterTTSConfig
 from pipeline.audio.scribe import captions_from_transcript, transcribe_audio, write_srt
 from pipeline.audio.timeline import AudioTimeline
@@ -36,8 +41,28 @@ def _load_dotenv() -> None:
         pass
 
 
-def _preflight() -> None:
-    missing = [key for key in ("OPENROUTER_API_KEY", "PEXELS_API_KEY", "ELEVENLABS_API_KEY") if not os.getenv(key, "").strip()]
+def _narration_provider() -> str:
+    """Narration provider for a brief video: env switch, else ElevenLabs."""
+    return sideplot_tts_provider() or SIDEPLOT_DEFAULT_TTS_PROVIDER
+
+
+def _narration_model(provider: str) -> str:
+    """The model the selected provider will request, for reports and resume."""
+    if provider == "elevenlabs":
+        return ElevenLabsTTSConfig.from_env().model
+    if provider == "openrouter":
+        return FISH_MODEL
+    return ""
+
+
+def _preflight(provider: str) -> None:
+    required = ["PEXELS_API_KEY", "NVIDIA_API_KEY"]
+    if provider == "elevenlabs":
+        if not elevenlabs_key():
+            required.append("ELEVENLABS_API_KEY")
+    elif provider == "openrouter":
+        required.append("OPENROUTER_API_KEY")
+    missing = [key for key in required if not os.getenv(key, "").strip()]
     tools = [name for name in ("ffmpeg", "ffprobe") if not shutil.which(name)]
     problems = []
     if missing:
@@ -127,27 +152,32 @@ def _package_metadata(brief: VideoBrief, sources: list[dict], final_dir: Path) -
     metadata = build_social_metadata(
         brief, sources, contract=getattr(brief, "contract", None)
     )
+    from pipeline.sideplot_upload import build_metadata_txt
+
     metadata["youtube"]["video_file"] = "final.mp4"
     metadata["instagram"]["video_file"] = "final.mp4"
     atomic_write_json(final_dir / "youtube.json", metadata["youtube"])
     atomic_write_json(final_dir / "instagram.json", metadata["instagram"])
-    atomic_write_text(
-        final_dir / "metadata.txt",
-        "YOUTUBE SHORTS\n==============\n"
-        f"TITLE\n{metadata['youtube']['title']}\n\n"
-        f"DESCRIPTION\n{metadata['youtube']['description']}\n\n"
-        f"TAGS\n{', '.join(metadata['youtube']['tags'])}\n\n"
-        "INSTAGRAM REELS\n================\n"
-        f"CAPTION\n{metadata['instagram']['caption']}\n\n"
-        f"ALT TEXT\n{metadata['instagram']['alt_text']}\n",
-    )
+    # Share the upload path's copy-ready renderer so headings, hashtags and
+    # source/rights credits are identical whichever package produced the run.
+    flat = {
+        "youtube_title": metadata["youtube"]["title"],
+        "youtube_description": metadata["youtube"]["description"],
+        "youtube_tags": metadata["youtube"]["tags"],
+        "instagram_caption": metadata["instagram"]["caption"],
+        "instagram_hashtags": metadata["instagram"]["hashtags"],
+        "instagram_alt_text": metadata["instagram"]["alt_text"],
+    }
+    atomic_write_text(final_dir / "metadata.txt", build_metadata_txt(flat, sources=sources))
     return metadata
 
 
 def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None) -> int:
     """Generate a branded vertical video and platform packages from one brief."""
     _load_dotenv()
-    _preflight()
+    provider = _narration_provider()
+    tts_model = _narration_model(provider)
+    _preflight(provider)
     brief = load_video_brief(brief_path)
     layout = _content_layout()
     if resume_run_id:
@@ -165,7 +195,7 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
         manifest = RunManifest.create(
             run_id,
             layout,
-            {"mode": "brief", "brief_hash": brief.input_hash, "tts_model": FISH_MODEL},
+            {"mode": "brief", "brief_hash": brief.input_hash, "tts_model": tts_model},
             stages=BRIEF_STAGES,
         )
         atomic_write_json(paths["scripts"] / "brief.json", brief.to_dict())
@@ -214,7 +244,7 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
         audio_resumable = (
             manifest.is_audio_resumable()
             and isinstance(audio_stage.get("artifact"), dict)
-            and audio_stage["artifact"].get("tts_model") == FISH_MODEL
+            and audio_stage["artifact"].get("tts_model") == tts_model
         )
         if audio_resumable:
             audio_artifact = audio_stage["artifact"]
@@ -222,45 +252,67 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
             audio_duration = float(audio_artifact["duration_seconds"])
             audio_timeline = AudioTimeline.from_dict(audio_artifact.get("audio_timeline"))
             if not audio_timeline or not audio_timeline.segments:
-                raise RuntimeError("Fish Audio resume artifact has no measured segment timing")
+                raise RuntimeError("Narration resume artifact has no measured segment timing")
+            audio_provider = audio_artifact.get("tts_provider") or provider
             story.duration_seconds = audio_duration
         else:
             begin("audio")
-            from dataclasses import replace
             from pipeline.audio.processor import process_audio
 
-            tts_config = replace(
-                OpenRouterTTSConfig.from_env(),
-                model=FISH_MODEL,
-                response_format="mp3",
-                reference_audio=(
+            if provider == "elevenlabs":
+                # One whole-script request from the pre-made George voice. The
+                # brand reference clip cannot be used by ElevenLabs synthesis,
+                # so it is not passed: a reference here would only make drift
+                # QA compare two different voices.
+                tts_config = None
+                audio_prompt = None
+            else:
+                from dataclasses import replace
+
+                tts_config = replace(
+                    OpenRouterTTSConfig.from_env(),
+                    model=FISH_MODEL,
+                    style_instruction=(
+                        "Natural, intimate story narration with grounded conversational rhythm, "
+                        "subtle pauses between sentences, restrained suspense, and a quiet final reveal. "
+                        "Avoid an announcer cadence or exaggerated drama."
+                    ),
+                    response_format="mp3",
+                    reference_audio=(
+                        str(brief.brand.voice_reference)
+                        if brief.brand.voice_reference
+                        else OpenRouterTTSConfig.from_env().reference_audio
+                    ),
+                    reference_text=(
+                        brief.brand.voice_reference_text
+                        or OpenRouterTTSConfig.from_env().reference_text
+                    ),
+                )
+                audio_prompt = (
                     str(brief.brand.voice_reference)
                     if brief.brand.voice_reference
-                    else OpenRouterTTSConfig.from_env().reference_audio
-                ),
-                reference_text=(
-                    brief.brand.voice_reference_text
-                    or OpenRouterTTSConfig.from_env().reference_text
-                ),
-            )
+                    else None
+                )
             audio_path_str, audio_duration, audio_stages = process_audio(
                 story.voice_script,
                 archetype.name,
                 story.duration_seconds,
                 config=PipelineConfig,
-                audio_prompt_path=str(brief.brand.voice_reference) if brief.brand.voice_reference else None,
+                audio_prompt_path=audio_prompt,
                 music_mood=story.music_mood,
                 output_dir=str(paths["assets"]),
                 performance_plan=story.performance_plan,
-                required_tts_model=FISH_MODEL,
+                required_tts_model=tts_model,
                 tts_config=tts_config,
+                tts_provider=provider,
             )
-            if not audio_path_str or audio_stages.get("tts_model") != FISH_MODEL:
-                raise RuntimeError("Fish Audio did not produce the required narration")
+            if not audio_path_str or audio_stages.get("tts_model") != tts_model:
+                raise RuntimeError(f"{provider} did not produce the required narration")
             audio_path = Path(audio_path_str)
             audio_timeline = AudioTimeline.from_dict(audio_stages.get("audio_timeline"))
             if not audio_timeline or not audio_timeline.segments:
-                raise RuntimeError("Fish Audio narration did not produce measured segment timing")
+                raise RuntimeError(f"{provider} narration did not produce measured segment timing")
+            audio_provider = audio_stages.get("tts_provider") or provider
             story.duration_seconds = audio_duration
             finish(
                 "audio",
@@ -268,9 +320,9 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
                     "path": str(audio_path),
                     "duration_seconds": audio_duration,
                     "audio_timeline": audio_timeline.to_dict(),
-                    "tts_provider": audio_stages.get("tts_provider"),
-                    "tts_model": FISH_MODEL,
-                    "fallback_used": False,
+                    "tts_provider": audio_provider,
+                    "tts_model": tts_model,
+                    "fallback_used": bool(audio_stages.get("fallback_used", False)),
                 },
             )
 
@@ -329,7 +381,7 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
             transcript = transcribe_audio(audio_path, transcript_dir)
             captions, similarity = captions_from_transcript(transcript, brief.script)
             if not captions:
-                raise RuntimeError("Scribe produced no captions")
+                raise RuntimeError("Parakeet produced no captions")
             if similarity < 0.9:
                 raise RuntimeError(
                     f"Narration differs too much from the supplied script ({similarity:.1%})"
@@ -436,8 +488,8 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
                 },
                 "audio": {
                     "passed": audio_ok,
-                    "tts_provider": "openrouter",
-                    "tts_model": FISH_MODEL,
+                    "tts_provider": audio_provider,
+                    "tts_model": tts_model,
                     "duration_seconds": audio_duration,
                 },
                 "captions": {

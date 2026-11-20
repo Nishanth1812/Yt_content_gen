@@ -6,6 +6,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -15,17 +18,36 @@ import requests
 
 _END_PUNCTUATION = re.compile(r"[.!?][\"'’)]*$")
 _TOKEN = re.compile(r"[\w’'-]+", re.UNICODE)
-_ENDPOINT = "https://api.elevenlabs.io/v1/speech-to-text"
+_ENDPOINT = (
+    "https://1598d209-5e27-4d3c-8079-4751568b1081.invocation.api.nvcf.nvidia.com"
+    "/v1/audio/transcriptions"
+)
+
+
+def _normalized_words(items: list[Any]) -> list[dict[str, Any]]:
+    """Convert Parakeet word offsets (milliseconds) to the caption word shape."""
+    words: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("word") or item.get("text") or "").strip()
+        try:
+            start, end = float(item["start"]) / 1000.0, float(item["end"]) / 1000.0
+        except (KeyError, TypeError, ValueError):
+            continue
+        if text and end > start >= 0:
+            words.append({"type": "word", "text": text, "start": start, "end": end})
+    return words
 
 
 def transcribe_audio(audio_path: str | Path, cache_dir: str | Path) -> dict[str, Any]:
-    """Call Scribe with verbatim word timestamps and cache by audio contents."""
+    """Call NVIDIA Parakeet with word offsets and cache by audio contents."""
     audio = Path(audio_path)
     if not audio.is_file():
         raise FileNotFoundError(f"Narration audio does not exist: {audio}")
-    api_key = os.getenv("ELEVENLABS_API_KEY", "").strip()
+    api_key = os.getenv("NVIDIA_API_KEY", "").strip()
     if not api_key:
-        raise RuntimeError("ELEVENLABS_API_KEY is required for word-timed captions")
+        raise RuntimeError("NVIDIA_API_KEY is required for word-timed captions")
 
     digest = hashlib.sha256(audio.read_bytes()).hexdigest()
     cache_file = Path(cache_dir) / f"{digest}.json"
@@ -37,27 +59,41 @@ def transcribe_audio(audio_path: str | Path, cache_dir: str | Path) -> dict[str,
         except (OSError, TypeError, json.JSONDecodeError):
             pass
 
-    with audio.open("rb") as handle:
-        response = requests.post(
-            _ENDPOINT,
-            headers={"xi-api-key": api_key},
-            files={"file": (audio.name, handle, "audio/wav")},
-            data={
-                "model_id": "scribe_v2",
-                "diarize": "false",
-                "tag_audio_events": "true",
-                "timestamps_granularity": "word",
-            },
-            timeout=1800,
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is required to prepare audio for NVIDIA Parakeet")
+    with tempfile.TemporaryDirectory(prefix="parakeet_asr_") as work:
+        prepared_audio = Path(work) / "audio.wav"
+        subprocess.run(
+            [ffmpeg, "-y", "-v", "error", "-i", str(audio), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(prepared_audio)],
+            check=True,
+            capture_output=True,
+            timeout=300,
         )
+        with prepared_audio.open("rb") as handle:
+            response = requests.post(
+                _ENDPOINT,
+                headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+                files={"file": (prepared_audio.name, handle, "audio/wav")},
+                data={"language": "en-US", "word_time_offsets": "true"},
+                timeout=1800,
+            )
     if response.status_code != 200:
-        raise RuntimeError(f"Scribe returned HTTP {response.status_code}")
+        raise RuntimeError(f"Parakeet returned HTTP {response.status_code}")
     result = response.json()
     if not isinstance(result, dict) or not isinstance(result.get("words"), list):
-        raise RuntimeError("Scribe response did not contain word timestamps")
+        raise RuntimeError("Parakeet response did not contain word timestamps")
+    transcript = {
+        "text": str(result.get("text") or "").strip(),
+        "words": _normalized_words(result["words"]),
+    }
+    if not transcript["words"]:
+        raise RuntimeError("Parakeet returned no usable word-level timestamps")
     cache_file.parent.mkdir(parents=True, exist_ok=True)
-    cache_file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    return result
+    cache_file.write_text(
+        json.dumps(transcript, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return transcript
 
 
 def _timed_words(transcript: dict[str, Any]) -> list[tuple[str, float, float]]:
@@ -81,7 +117,7 @@ def captions_from_transcript(
     """Make compact captions and report how closely the audio matches the script."""
     timed_words = _timed_words(transcript)
     if not timed_words:
-        raise RuntimeError("Scribe returned no usable word-level timestamps")
+        raise RuntimeError("Parakeet returned no usable word-level timestamps")
 
     script_words = re.findall(r"\S+", script)
     expected = [word.casefold() for word in _TOKEN.findall(script)]

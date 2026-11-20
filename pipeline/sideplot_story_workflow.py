@@ -21,13 +21,14 @@ deliberately *not* part of the build:
   and agreeing (``evidence.usable``) is a *generic editorial cue* derived
   from it (e.g. "tighten the hook"), with no numbers, no segment names and no
   video identifiers. Everything else degrades to "no analytics cue".
-* One model call, only when explicitly invoked. Without ``--generate`` (or an
-  injected generator) the deterministic local template produces a clearly
-  labelled draft. ``--generate`` calls the existing free-provider interface
-  exactly once; a failure falls back to the template unless
-  ``--require-model`` is passed, in which case the run fails instead. There
-  is no retry loop and no per-candidate fan-out: one invocation, at most one
-  billable/free-quota call.
+* Bounded model use, only when explicitly invoked. Without ``--generate`` (or
+  an injected generator) the deterministic local template produces a clearly
+  labelled draft and no model is called. ``--generate`` calls the existing
+  free-provider interface once; a failure falls back to the template unless
+  ``--require-model`` is passed, in which case the run fails instead. A draft
+  that parses but fails validation may get ONE bounded revision through the
+  same generator (MAX_GENERATION_CALLS total, honest provenance in the brief).
+  There is no per-candidate fan-out and no new or paid provider path.
 * Output is a script file the existing build accepts. ``script.txt`` holds
   narration lines only, so ``python -m pipeline.sideplot --fiction --script
   "<path>"`` can plan it as the fiction the brief declares. The brief records
@@ -40,6 +41,11 @@ The story itself must be original fiction with a full hook -> turn -> payoff
 arc, an emotional core, realistic story-matched visuals and exactly one
 caption track. There are no guaranteed-performance claims anywhere in the
 output; the brief says what evidence it rests on and what it does not.
+
+Craft suggestions (worn phrasing, an unpaid question ending, unattributed
+dialogue) are recorded as non-blocking ``validation.advisories``. Hard
+validation is reserved for defects that break the script or the handoff, so a
+valid creative alternative is never failed for a wording heuristic.
 
 Run ``python -m pipeline.sideplot_story_workflow --topic "the lighthouse
 keeper" --genre mystery`` to write a reviewable draft into the Sideplot work
@@ -60,6 +66,13 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from core.constraints import PLATFORM_FOLLOW_RE
+# Reuse the story engine's tag audit so repeated attributions (three "said"
+# tags on three quotes) count as three tags, not one distinct word. The engine
+# imports only core modules plus performance_plan/story_generator, none of
+# which import this module, so there is no import cycle.
+from pipeline.story_engine import _dialogue_tag_stats
+
 SCHEMA = "sideplot_story_workflow/v1"
 BRIEF_FILENAME = "story_brief.json"
 SCRIPT_FILENAME = "script.txt"
@@ -76,6 +89,14 @@ HOOK_PLACEMENT_SECONDS = 3.0
 #: still readable for provenance, but they no longer count as usable evidence.
 RESEARCH_MAX_AGE_DAYS = 30
 MAX_MODEL_OUTPUT_TOKENS = 1200
+#: A topic this long (or containing a relative clause) reads as a prose prompt,
+#: not a noun phrase the deterministic scaffolds can quote inside short frames.
+#: Quoting it verbatim is what pushed two real runs to 35.5s and 31.8s.
+FULL_PROMPT_TOPIC_WORDS = 6
+#: At most two calls to the SAME injected generator: one draft and one bounded
+#: revision after a validation failure. No new provider, no retry on a
+#: provider/parse error, and never a silent extra call in the no-generator path.
+MAX_GENERATION_CALLS = 2
 
 RESEARCH_SCHEMA = "sideplot_niche_research/v1"
 
@@ -138,6 +159,69 @@ _HOOK_STOPWORDS = frozenset({
 #: keeps the concrete detail's content words and passes.
 HOOK_TOKEN_OVERLAP_MIN = 0.5
 
+#: Clause/function words carry no premise detail in a full-sentence topic.
+_PREMISE_STOPWORDS = _HOOK_STOPWORDS | frozenset({
+    "who", "whom", "whose", "which", "that", "where", "what",
+})
+#: Minimum share of a full prompt's stated details that must survive into the
+#: narration. A lexical tripwire for "the premise was dropped", never a
+#: semantic verdict: the problem text asks for human confirmation.
+PREMISE_TOKEN_OVERLAP_MIN = 0.7
+#: Minimum content-word overlap between the declared payoff and the FINAL
+#: narration sentence. Catches a reveal declared in `payoff` but buried before
+#: a filler closing line.
+PAYOFF_LAST_OVERLAP_MIN = 0.4
+
+#: Worn openers, pivots and closers that read as generic AI prose. They are
+#: "avoid" guidance in the model prompt and advisories in :func:`review_notes`,
+#: never hard failures: a reviewer may deliberately place a familiar phrase in
+#: fresh dialogue, and a lexical list cannot judge intent.
+STORY_CLICHE_PHRASES = (
+    "every account of",
+    "the story nobody tells",
+    "little did i know",
+    "what happened next",
+    "and that's when i knew",
+    "and that is when i knew",
+    "it all started when",
+    "to make matters worse",
+    "out of nowhere",
+    "as i turned around",
+    "i couldn't believe my eyes",
+    "you start to understand why",
+    "here's the thing",
+    "needless to say",
+    "in that moment i",
+    "slowly but surely",
+    "the more i thought about it",
+    "there was something about",
+)
+
+#: Craft rules carried verbatim into the model prompt. They are deliberately
+#: about story shape, not platform metrics: the channel brief asks for an
+#: original suspenseful arc with an earned ending, not growth bait.
+STORY_CRAFT_RULES = (
+    "STORY CRAFT (apply it to THIS topic, never fall back to a house template):\n"
+    "- One fresh concept per topic. Do not re-skin a previous twist with a new noun,\n"
+    "  and do not narrate a generic 'account of / the thing nobody tells' scaffolding.\n"
+    "- Every beat after the hook must add a NEW fact, object or consequence. Never\n"
+    "  restate the previous line in different words, and never pad with mood.\n"
+    "- The payoff is EARNED: a concrete reveal, reversal or unsettling implication\n"
+    "  that changes the meaning of the opening. Land it on a showable final image.\n"
+    "  No 'you start to understand why', no 'and then it was gone', no dangling\n"
+    "  question that leaves the mystery unpaid.\n"
+    "- Emotional connection comes from one specific human stake (loss, duty, guilt,\n"
+    "  dread), not from telling the viewer what to feel.\n"
+    "- Only use dialogue when the story benefits. A spoken line must be short, carry\n"
+    "  a named speaker tag ('the keeper said'), and be readable aloud by the SAME\n"
+    "  single narrator - no second voice and no actor-like directions.\n"
+    "- Name a person or thing before using he/she/it/they. Never leave a pronoun\n"
+    "  pointing at two possible subjects.\n"
+    "- No brackets, parentheses or asterisks in the script: those are scene cues,\n"
+    "  not words. Put them in visual_plan instead.\n"
+    "- Restrained, concrete language. Avoid stacked adjectives and purple prose."
+)
+
 
 def _content_tokens(text: str) -> list[str]:
     """Lowercase word tokens used for the hook-opening comparison."""
@@ -147,6 +231,63 @@ def _content_tokens(text: str) -> list[str]:
 def _hook_content_tokens(text: str) -> set[str]:
     """Content words only: enough to compare a hook with an opening line."""
     return {token for token in _content_tokens(text) if token not in _HOOK_STOPWORDS}
+
+
+def _premise_coverage(topic: str, narration: str) -> tuple[float, tuple[str, ...]]:
+    """What share of a full prompt's DISTINGUISHING details reach the narration.
+
+    A full prompt typically opens with a generic role ("a bookstore owner")
+    that a story can imply through action, then closes with the specific
+    premise ("a return slip for a book published next year"). Only that tail
+    is checked: requiring the generic head too would flag faithful drafts that
+    simply show the role instead of naming it. Returns (coverage, missing
+    words). Purely lexical - a paraphrase can be flagged, so the caller asks
+    for human confirmation rather than claiming a semantic verdict.
+    """
+    tokens = [token for token in _content_tokens(topic) if token not in _PREMISE_STOPWORDS]
+    if not tokens:
+        return 1.0, ()
+    expected = set(tokens[-(len(tokens) + 1) // 2:])
+    missing = tuple(sorted(expected - set(_content_tokens(narration))))
+    return (len(expected) - len(missing)) / len(expected), missing
+
+
+def _contains_cliche(text: str) -> str:
+    """First worn phrase in the text, or ''. Lexical check, not a verdict."""
+    lowered = str(text or "").lower()
+    for phrase in STORY_CLICHE_PHRASES:
+        if re.search(rf"\b{re.escape(phrase)}\b", lowered):
+            return phrase
+    return ""
+
+
+def _scene_cue_kind(text: str) -> str:
+    """Script-unfriendly cue left in spoken text, or ''.
+
+    Brackets, parentheticals and asterisk emphasis belong in the visual plan,
+    never in a script a single narrator reads straight through.
+    """
+    body = str(text or "")
+    if re.search(r"\[[^\]]*\]", body):
+        return "square-bracket stage direction"
+    if re.search(r"\([^)]*[A-Za-z]{2,}[^)]*\)", body):
+        return "parenthetical stage direction"
+    if re.search(r"\*[^*]+\*", body):
+        return "asterisk emphasis"
+    return ""
+
+
+def _repeated_sentence(text: str) -> str:
+    """First sentence repeated verbatim in the narration, or ''."""
+    seen: set[str] = set()
+    for sentence in _narration_sentences(text):
+        normalised = re.sub(r"[^a-z0-9]+", " ", sentence.lower()).strip()
+        if not normalised:
+            continue
+        if normalised in seen:
+            return sentence.strip()
+        seen.add(normalised)
+    return ""
 
 
 def _next_step_command(script_path: Path) -> str:
@@ -181,6 +322,17 @@ def _slugify(value: str, limit: int = 48) -> str:
 
 def _word_count(text: str) -> int:
     return len(re.findall(r"[A-Za-z0-9][A-Za-z0-9'\-]*", str(text or "")))
+
+
+#: A full stop followed by a closing quote still ends a sentence. The old
+#: ``(?<=[.!?])\s+`` split merged "...for her.' The lobby..." into one beat,
+#: so a four-sentence draft was falsely reported as having only three.
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])['\"\u201d\u2019]?\s+|\n+")
+
+
+def _narration_sentences(text: str) -> list[str]:
+    """Sentences for counting and review; a closing quote is not glue."""
+    return [part.strip() for part in _SENTENCE_SPLIT_RE.split(str(text or "")) if part.strip()]
 
 
 def estimate_seconds(text: str) -> float:
@@ -270,6 +422,7 @@ class StoryResult:
     validation_problems: tuple[str, ...]
     generation_calls: int
     caveats: tuple[str, ...]
+    review_advisories: tuple[str, ...] = ()  # non-blocking craft notes
 
 
 # ---------------------------------------------------------------------------
@@ -526,9 +679,22 @@ def build_prompt(
         f"Topic (chosen by the editor, do not substitute): {request.topic}",
         f"Genre: {request.genre}",
         "",
+        "TOPIC CONTRACT - the topic is the editor's explicit premise, not a seed to reinterpret:",
+        "- Every concrete detail the topic states is a REQUIRED fact of this fiction: each person,",
+        "  object, place, condition and time reference (for example 'burned down years ago' or",
+        "  'published next year', and a guest's specific request). Keep every one in the narration.",
+        "  Never silently drop, replace or generalise a detail because it is awkward for the arc.",
+        "- Do not invent new factual or causal claims the story does not establish. A cause may be",
+        "  stated only when the narration itself shows it; never present invented cause and effect,",
+        "  statistics or real-world explanations as fact. This is labelled fiction, not reporting.",
+        "- If a required detail will not fit the word budget, tighten the prose around it. Do not",
+        "  fabricate evidence and do not swap in a different premise; if you genuinely cannot honour",
+        "  the topic, return nothing rather than a story about something else.",
+        "",
         "Hard constraints — every one is mandatory:",
         f"- Final narration must run 20-25 seconds at a natural reading pace (about {int(WORDS_PER_SECOND * 20)}-{int(WORDS_PER_SECOND * 25)} words).",
-        "- Structure: hook -> turn -> payoff. Open inside the first 3 seconds on a concrete, visualizable anomaly: one specific, showable detail that is already wrong (an object, a light, a number, a behaviour), not a vague mood or a rhetorical question. Make the anomaly fit the chosen genre. Restate that detail in the FIRST narration line in your own words, keeping its key content words, so the opening visibly matches the declared `hook` field. The turn escalates or reverses it; the payoff lands an unsettling implication or reveal on the final beat. No filler outro, no call to action.",
+        "- Structure: hook -> turn -> payoff. Open inside the first 3 seconds on a concrete, visualizable anomaly: one specific, showable detail that is already wrong (an object, a light, a number, a behaviour), not a vague mood or a rhetorical question. Make the anomaly fit the chosen genre. Restate that detail in the FIRST narration line in your own words, keeping its key content words, so the opening visibly matches the declared `hook` field. The turn escalates or reverses it.",
+        "- The PAYOFF MUST BE THE FINAL NARRATION LINE: land the reveal there and add no descriptive line after it. Write the narration as 4-6 separate short lines, one sentence per line where possible, with the last line matching the declared `payoff` field. No filler outro, no call to action.",
         "- The narrated ending stays inside the story: no platform asks or promo (subscribe, follow the channel for more, link in the description, thanks for watching, comment below). Invitations belong in platform copy only.",
         "- Emotional connection: a viewer must feel something specific — dread, unease, empathy — not just puzzle over a premise.",
         "- Original fiction: do not reuse, paraphrase or pastiche any existing video, story, creepypasta, article or copyrighted work. Competitors' stories are off limits entirely.",
@@ -536,6 +702,11 @@ def build_prompt(
         "- Visuals: every shot must realistically depict what the narration says (establishing detail, escalation, reveal). Mark every visual as 'realistic' (depictable with stock/generated imagery or animation) or 'illustrative' (evocative, not literal). Never claim real footage exists.",
         "- Exactly one caption track, max five words per caption, timed to the narration.",
         "- Voice: restrained, low, unhurried; noir restraint over theatrics.",
+        "",
+        STORY_CRAFT_RULES,
+        "",
+        "Avoid these worn story phrases (they read as generic AI writing): "
+        + ", ".join(f"'{phrase}'" for phrase in STORY_CLICHE_PHRASES) + ".",
         "",
         "Public niche evidence (YouTube Data API, public counters only; treat as directional, never causal):",
         *[f"- {item}" for item in insights],
@@ -552,7 +723,7 @@ def build_prompt(
         "",
         "Return ONLY a JSON object (no markdown fences, no commentary) with exactly these keys:",
         '{"title": str, "hook": str, "turn": str, "payoff": str, "emotional_core": str,',
-        ' "narration": str (the full voice-over, sentences separated by newlines, 45-55 words),',
+        ' "narration": str (the full voice-over, 45-55 words, one sentence per line, payoff on the FINAL line),',
         ' "visual_plan": [ {"beat": "hook"|"turn"|"payoff", "direction": str, "kind": "realistic"|"illustrative"} ] (>= 3 entries),',
         ' "captions_tracks": 1 }',
         "Write original material. If you cannot honour a constraint, omit the request rather than fabricate evidence.",
@@ -560,41 +731,191 @@ def build_prompt(
     return "\n".join(lines)
 
 
+def _critical_problem_count(problems: Sequence[str]) -> int:
+    """Premise/arc defects outrank a mere length overrun when choosing a draft."""
+    markers = ("stated details", "final beat", "open on the hook", "fewer than", "missing a usable")
+    return sum(
+        1 for problem in problems
+        if any(marker in str(problem).lower() for marker in markers)
+    )
+
+
+def _revision_prompt(base_prompt: str, previous_raw: str, problems: Sequence[str]) -> str:
+    """One bounded revision request using the SAME contract and generator.
+
+    It reuses the already-built (private-data-free) prompt and feeds back only
+    the validation problems plus the model's own previous output. No analytics,
+    research titles, local paths or credentials are added. This is a second
+    call to the injected generator, never a new provider or an automatic paid
+    path.
+    """
+    return (
+        base_prompt
+        + "\n\nREVISION - your previous draft failed these checks. Fix them without dropping any "
+        "required topic detail and without inventing new facts:\n"
+        + "\n".join(f"- {problem}" for problem in problems)
+        + "\n\nYour previous output (revise it, do not just repeat it):\n"
+        + str(previous_raw)
+        + "\n\nReturn the same JSON object again, corrected, with the payoff on the final narration line."
+    )
+
+
 # ---------------------------------------------------------------------------
 # Deterministic fallback draft (no provider, no network, fully local)
 # ---------------------------------------------------------------------------
 
-def fallback_draft(request: StoryRequest) -> dict[str, Any]:
-    """A clearly labelled, deterministic local template draft.
+#: Deterministic, original scaffolds used when no model is invoked. Each is a
+#: complete hook -> turn -> payoff arc with a concrete anomaly, an escalating
+#: new fact and a declarative ending. A small set of shapes keeps the local
+#: fallback from being one repeated beat sequence; it is not a claim of full
+#: creative variety, and the topic hash only picks a shape. The topic is woven
+#: into the opening and a later beat, so the draft is about the supplied topic
+#: rather than merely naming it once. These are review scaffolds, not finished
+#: scripts or research-backed fact - the brief says so in its caveats.
+_FALLBACK_TEMPLATES: tuple[Mapping[str, Any], ...] = (
+    {
+        "kind": "archive_photograph",
+        "title": "The Photograph Out of Order",
+        "neutral_anchor": "the archive",
+        "neutral_label": "archive",
+        "hook": "In the file on {topic}, one photograph is out of order.",
+        "turn": "The archivist says the picture was added last week.",
+        "payoff": "The date stamp reads 1987; the file was sealed before I was born.",
+        "emotional_core": "the dread of finding a record that should not exist",
+        "lines": (
+            "In the file on {topic}, one photograph is out of order.",
+            "The {topic_label} file shows a door in none of the others.",
+            "I asked the archivist. She said, 'That picture was added last week.'",
+            "The date stamp reads 1987.",
+            "The file was sealed before I was born.",
+        ),
+        "visual_plan": (
+            {"beat": "hook", "direction": "A manila file on a desk, one photograph slid out of sequence.", "kind": "realistic"},
+            {"beat": "turn", "direction": "Abraded archive print showing a bricked doorway, lit from one side.", "kind": "illustrative"},
+            {"beat": "payoff", "direction": "Close-up of an ink date stamp reading 1987 on the photograph's border.", "kind": "realistic"},
+        ),
+    },
+    {
+        "kind": "night_switchboard",
+        "title": "The Call at 2:14",
+        "neutral_anchor": "the switchboard",
+        "neutral_label": "switchboard",
+        "hook": "The night log on {topic} has one call at 2:14.",
+        "turn": "A voice I knew answered when I asked who was calling.",
+        "payoff": "The line was cut in 1999, and the receiver was cold.",
+        "emotional_core": "the chill of hearing your own life reported back to you",
+        "lines": (
+            "The night log on {topic} has one call at 2:14.",
+            "The {topic_label} line rings every morning. Nobody ever speaks.",
+            "Last night I asked, 'Who is calling?'",
+            "A voice I knew answered, 'You are.'",
+            "I checked the line. It was cut in 1999.",
+            "The receiver was cold.",
+        ),
+        "visual_plan": (
+            {"beat": "hook", "direction": "An analogue switchboard at night, one line lamp lit, a clock reading 2:14.", "kind": "realistic"},
+            {"beat": "turn", "direction": "A hand hovering over a receiver as a strip of tape reel turns beside it.", "kind": "illustrative"},
+            {"beat": "payoff", "direction": "A severed phone cable behind a desk, the cut ends clean and still.", "kind": "realistic"},
+        ),
+    },
+    {
+        "kind": "inventory_key",
+        "title": "One Key Too Many",
+        "neutral_anchor": "the storeroom",
+        "neutral_label": "storeroom",
+        "hook": "The inventory for {topic} lists one key too many.",
+        "turn": "The caretaker warned me not to open the spare.",
+        "payoff": "In its place was the key I lost in 1998.",
+        "emotional_core": "the unease of an object returning from a time you cannot reach",
+        "lines": (
+            "The inventory for {topic} lists one key too many.",
+            "I count the {topic_label} keys twice. There are seven, and only six locks.",
+            "The caretaker said, 'Don't open the spare.'",
+            "This morning the spare was gone.",
+            "In its place was the key I lost in 1998.",
+        ),
+        "visual_plan": (
+            {"beat": "hook", "direction": "A numbered key rack on a pegboard, one empty hook beside six keys.", "kind": "realistic"},
+            {"beat": "turn", "direction": "A caretaker's hand covering a small brass key on a workbench.", "kind": "illustrative"},
+            {"beat": "payoff", "direction": "A tarnished key with a paper tag on a blank square of felt.", "kind": "realistic"},
+        ),
+    },
+)
 
-    Original writing, intended as a reviewable scaffold: the human (or a
-    later, explicitly invoked model pass) must rewrite the voice before
-    production. Never claims research support it does not have.
+
+def _topic_phrase(topic: str) -> str:
+    """Clean noun phrase for the prepositional frames in the scaffolds."""
+    return re.sub(r"\s+", " ", str(topic or "")).strip().rstrip(".,;:!?")
+
+
+def _topic_label(topic: str) -> str:
+    """Attributive form: drop a leading article so "the X file" reads well."""
+    return re.sub(
+        r"^(?:the|a|an)\s+", "", _topic_phrase(topic), count=1, flags=re.IGNORECASE
+    )
+
+
+def _is_full_prompt_topic(topic: str) -> bool:
+    """True when a topic reads as a prose prompt, not a quotable noun phrase.
+
+    The scaffolds splice the topic into short frames ("The night log on
+    {topic}"). A full sentence there both blows the 20-25s budget and reads as
+    an ungrammatical noun. Length or a relative clause is enough to detect it;
+    we never guess at a shortened version, because that would silently drop or
+    invent details the editor asked for.
     """
-    topic = request.topic
-    narration = "\n".join([
-        f"Every account of {topic} begins with the same open door.",
-        "Nobody agrees on who opened it.",
-        "At first it sounds like a rumour.",
-        "Then one detail repeats, and does not fit.",
-        "The people who saw it go quiet.",
-        "They change the subject. They lock the door.",
-        "You start to understand why.",
-    ])
-    return {
-        "title": f"The story nobody tells about {topic}",
-        "hook": f"Every account of {topic} begins with the same open door.",
-        "turn": "One detail repeats, and does not fit.",
-        "payoff": "The people who saw it go quiet - and you start to understand why.",
-        "emotional_core": f"unease settling into empathy for the people who carry the story of {topic}",
+    if len(_content_tokens(topic)) > FULL_PROMPT_TOPIC_WORDS:
+        return True
+    return bool(re.search(r"\b(?:who|which|that|where|whose)\b", topic, re.IGNORECASE))
+
+
+def fallback_draft(request: StoryRequest) -> dict[str, Any]:
+    """A clearly labelled, deterministic local story scaffold.
+
+    The topic digest picks one of a small set of complete arcs; a short topic
+    is used in the opening and in a later beat, so the draft is anchored to the
+    requested subject and reads as a noun phrase in each frame. A full prose
+    prompt is NOT spliced into those frames (that produced 35.5s/31.8s scripts
+    with the topic repeated verbatim): it stays verbatim in the brief title and
+    the narration uses a neutral anchor, with an explicit invalid-for-review
+    flag so no detail is silently dropped and no low-quality draft is "ready".
+    This is original fiction for human review, not verified fact and not a
+    promise of creative variety or performance. A model pass, if explicitly
+    invoked, must rewrite the voice before production.
+    """
+    topic = _topic_phrase(request.topic)
+    if not topic:
+        raise ValueError("A topic is required; nothing here invents one.")
+    digest = int(hashlib.sha256(topic.encode("utf-8")).hexdigest(), 16)
+    template = _FALLBACK_TEMPLATES[digest % len(_FALLBACK_TEMPLATES)]
+    full_prompt = _is_full_prompt_topic(topic)
+    if full_prompt:
+        # Keep the frames grammatical and inside the word budget. The full
+        # topic stays verbatim in the brief (topic/title) and is explicitly
+        # flagged as unrepresented in the narration, never silently truncated.
+        anchor = str(template["neutral_anchor"])
+        label = str(template["neutral_label"])
+    else:
+        anchor = topic
+        label = _topic_label(topic)
+    narration = "\n".join(
+        line.format(topic=anchor, topic_label=label) for line in template["lines"]
+    )
+    draft = {
+        "title": f"{template['title']} ({topic})",
+        "hook": str(template["hook"]).format(topic=anchor, topic_label=label),
+        "turn": str(template["turn"]).format(topic=anchor, topic_label=label),
+        "payoff": str(template["payoff"]).format(topic=anchor, topic_label=label),
+        "emotional_core": str(template["emotional_core"]).format(
+            topic=anchor, topic_label=label
+        ),
         "narration": narration,
-        "visual_plan": [
-            {"beat": "hook", "direction": "An open door in a dim hallway, seen from the street; the same door appears in every photograph.", "kind": "realistic"},
-            {"beat": "turn", "direction": "Close-up on a worn photograph or clipped newspaper cutting, the repeated detail circled by time, not by hand.", "kind": "illustrative"},
-            {"beat": "payoff", "direction": "A door closing slowly in a dim hallway; the strip of light under it narrows to a line and holds.", "kind": "realistic"},
-        ],
+        "visual_plan": [dict(item) for item in template["visual_plan"]],
         "captions_tracks": 1,
+        "_full_prompt_topic": full_prompt,
+        "_full_prompt_word_count": len(_content_tokens(topic)),
     }
+    return draft
 
 
 # ---------------------------------------------------------------------------
@@ -656,9 +977,13 @@ def validate_draft(draft: Mapping[str, Any], request: StoryRequest) -> tuple[str
             f"estimated narration runs {seconds:.1f}s; target is {request.target_seconds}s "
             f"(accepted band {low}-{high}s at {WORDS_PER_SECOND} words/second)"
         )
-    sentences = [s for s in re.split(r"(?<=[.!?])\s+|\n+", narration) if s.strip()]
-    if len(sentences) < 4:
-        problems.append("narration has fewer than 4 sentences; a hook -> turn -> payoff arc cannot land")
+    sentences = _narration_sentences(narration)
+    # A mechanical "four sentences" gate is not quality: a three-beat arc with
+    # a concrete turn and a landed payoff is a valid story. Only an arc too
+    # thin to hold hook -> turn -> payoff at all is a hard failure; three
+    # sentences get a craft advisory in review_notes instead.
+    if len(sentences) < 3:
+        problems.append("narration has fewer than 3 sentences; a hook -> turn -> payoff arc cannot land")
     for field in ("hook", "turn", "payoff", "emotional_core"):
         if not str(draft.get(field) or "").strip():
             problems.append(f"'{field}' is empty; the story must carry hook, turn, payoff and an emotional core")
@@ -685,16 +1010,53 @@ def validate_draft(draft: Mapping[str, Any], request: StoryRequest) -> tuple[str
         if hook_text.rstrip().endswith("?"):
             problems.append("hook is a rhetorical question; open on a concrete visualizable anomaly instead")
 
+    # A full-sentence topic is an explicit premise, not a mood board. If the
+    # draft silently drops its stated details or buries the declared payoff
+    # before a closing line, it is not a faithful story for this request.
+    # Both checks are lexical tripwires with an explicit review request.
+    if _is_full_prompt_topic(request.topic):
+        coverage, missing = _premise_coverage(request.topic, narration)
+        if coverage < PREMISE_TOKEN_OVERLAP_MIN:
+            problems.append(
+                f"Only {coverage:.0%} of the topic's distinguishing premise details reach the narration "
+                f"(missing: {', '.join(missing)}); a full prompt must not drop its stated premise. "
+                "Lexical check only - confirm on review that no stated detail was dropped."
+            )
+        payoff_text = str(draft.get("payoff") or "").strip()
+        final_sentence = sentences[-1] if sentences else ""
+        if payoff_text and final_sentence:
+            payoff_tokens = _hook_content_tokens(payoff_text)
+            last_tokens = _hook_content_tokens(final_sentence)
+            overlap = len(payoff_tokens & last_tokens) / len(payoff_tokens) if payoff_tokens else 1.0
+            if overlap < PAYOFF_LAST_OVERLAP_MIN:
+                problems.append(
+                    f"the declared payoff is not the final beat (only {overlap:.0%} of its content words "
+                    "appear in the last narration sentence); a filler line after the reveal is not a payoff. "
+                    "Lexical check only - confirm on review."
+                )
+
     # Style guide: no spoken promo or call to action in the narrated ending.
     # Platform copy carries invitations; the script must not.
     spoken = " ".join(str(draft.get(key) or "") for key in ("hook", "turn", "payoff", "narration"))
-    cta = _NARRATED_CTA_RE.search(spoken)
+    # Platform follows are obvious promotion even though bare "follow me" is
+    # not; the shared matcher keeps noir dialogue from tripping this gate.
+    cta = _NARRATED_CTA_RE.search(spoken) or PLATFORM_FOLLOW_RE.search(spoken)
     if cta:
         problems.append(
             f"narrated story includes a call to action ('{cta.group(0).lower()}'); "
             "invitations belong in platform copy, not in the narrated ending"
         )
 
+    # Scene cues are not spoken words. One narrator reads the script straight
+    # through, so bracketed, parenthetical or asterisk directions must live in
+    # visual_plan, never in the lines a viewer hears. Only the narration is
+    # checked here: a parenthetical in a brief summary is not a script cue and
+    # must not hard-fail an otherwise valid creative draft.
+    cue = _scene_cue_kind(narration)
+    if cue:
+        problems.append(
+            f"narration contains a {cue}; put scene cues in visual_plan, not in the script"
+        )
     plan = draft.get("visual_plan") or []
     if not isinstance(plan, list) or len(plan) < 3:
         problems.append("visual_plan has fewer than 3 beats; every shot must match a narration beat")
@@ -717,7 +1079,72 @@ def validate_draft(draft: Mapping[str, Any], request: StoryRequest) -> tuple[str
         caption_tracks = -1
     if caption_tracks != 1:
         problems.append("exactly one caption track is required")
+    if draft.get("_full_prompt_topic"):
+        problems.append(
+            "Topic is a full prompt whose stated details cannot fit a deterministic 20-25s "
+            "scaffold; the narration uses a neutral anchor and does NOT retell those details. "
+            "Marked invalid for review - generate with the model or edit by hand before building."
+        )
     return tuple(problems)
+
+
+def review_notes(draft: Mapping[str, Any], request: StoryRequest) -> tuple[str, ...]:
+    """Non-blocking craft advisories for a validator-clean draft.
+
+    These are lexical tripwires for habits that weaken a story - worn phrasing,
+    a question left as the payoff, unattributed dialogue - not semantic verdicts.
+    They are recorded in the brief for review and printed by the CLI, but they
+    never change ``status`` or fail a build: a valid creative alternative must
+    not be rejected because it happens to trip a wording heuristic.
+    """
+    notes: list[str] = []
+    sentence_count = len(_narration_sentences(str(draft.get("narration") or "")))
+    if sentence_count == 3:
+        notes.append(
+            "Narration uses three sentences; confirm the turn adds a new fact and the payoff "
+            "lands on the final beat rather than relying on a fourth sentence to carry it."
+        )
+    for field in ("hook", "turn", "payoff", "narration", "title"):
+        phrase = _contains_cliche(str(draft.get(field) or ""))
+        if phrase:
+            notes.append(f"Worn phrase '{phrase}' in {field}; find a fresher way to say it.")
+            break
+
+    payoff = str(draft.get("payoff") or "").strip()
+    if payoff.endswith("?"):
+        notes.append(
+            "Payoff is a question; land a concrete reveal or reversal so the mystery is paid off."
+        )
+    elif payoff and not _is_full_prompt_topic(request.topic):
+        sentences = _narration_sentences(str(draft.get("narration") or ""))
+        final_sentence = sentences[-1] if sentences else ""
+        payoff_tokens = _hook_content_tokens(payoff)
+        last_tokens = _hook_content_tokens(final_sentence)
+        if payoff_tokens and len(payoff_tokens & last_tokens) / len(payoff_tokens) < PAYOFF_LAST_OVERLAP_MIN:
+            notes.append(
+                "Declared payoff does not land on the final narration beat; confirm the reveal is last."
+            )
+
+    narration = str(draft.get("narration") or "")
+    # A verbatim repeat may be deliberate (an eerie refrain), so flag it for
+    # review rather than failing the draft.
+    repeated = _repeated_sentence(narration)
+    if repeated:
+        notes.append(
+            f"Narration repeats a sentence verbatim ('{repeated}'); check that the "
+            "beat adds a new fact rather than recycling one."
+        )
+    # Count attribution tags per quote span, not per distinct tag word: three
+    # quotes each tagged "said" are three tagged quotes, not one. The shared
+    # audit also ignores apostrophes in "couldn't"/"manager's"/"it's" and only
+    # counts a tag next to a quote, with one tag consumed per quote.
+    quotes, tagged = _dialogue_tag_stats(narration)
+    if quotes and tagged < quotes:
+        notes.append(
+            "Dialogue has too few speaker tags; name who speaks and name each person "
+            "before he/she/it/they so one narrator can read it clearly."
+        )
+    return tuple(dict.fromkeys(notes))
 
 
 # ---------------------------------------------------------------------------
@@ -734,6 +1161,7 @@ def _build_brief(
     draft: Mapping[str, Any],
     draft_source: str,
     problems: tuple[str, ...],
+    advisories: Sequence[str],
     now_iso: str,
     script_path: Path,
     script_bytes: bytes,
@@ -784,10 +1212,17 @@ def _build_brief(
         caveats.append("Niche research is partial (budget exhausted or calls failed); its medians describe only what was sampled.")
     if not analytics_block["usable"]:
         caveats.append("Local analytics did not support any editorial cue; no claim about what performs is made or implied.")
-    if draft_source != "model":
+    if not str(draft_source).startswith("model"):
         caveats.append(
             f"Draft source is '{draft_source}': a deterministic local template or a labelled fallback. "
             "Rewrite the voice before production; it is a scaffold, not a finished story."
+        )
+    if draft.get("_full_prompt_topic"):
+        caveats.append(
+            f"The supplied topic is a full prompt ({draft.get('_full_prompt_word_count', '?')} content words). "
+            "The deterministic scaffold cannot preserve its stated details inside 20-25s, so the narration "
+            "uses a neutral anchor. The full topic is kept verbatim in 'topic'/'title', and the draft is "
+            "marked invalid for review, not ready. Generate with the model or edit by hand before building."
         )
     caveats.append("No performance outcome is guaranteed or implied; this brief is an input to human review, not a prediction.")
     return {
@@ -826,7 +1261,15 @@ def _build_brief(
         # exact bytes create_story writes to script.txt, never from a re-read.
         SCRIPT_SHA256_FIELD: hashlib.sha256(script_bytes).hexdigest(),
         "visual_plan": list(draft.get("visual_plan") or []),
-        "validation": {"ok": not problems, "problems": list(problems)},
+        "validation": {
+            "ok": not problems,
+            "problems": list(problems),
+            "advisories": list(advisories),
+            "advisories_note": (
+                "Craft suggestions, not failures. They never block the build; a reviewer "
+                "may keep a flagged phrase when the story earns it."
+            ),
+        },
         "caveats": caveats,
         "next_step": _next_step_command(script_path),
         "next_step_note": "Review this brief and the script first. Nothing is rendered, synthesized or scheduled by this module.",
@@ -850,11 +1293,11 @@ def create_story(
     """Write a reviewable script.txt + story_brief.json for one topic.
 
     ``generator`` is the injected model callable used by tests and by the
-    explicit ``--generate`` path. When both are absent, the deterministic
-    local template is used. The generator is called at most once, and only
-    when one was supplied or generation was explicitly requested by the
-    caller (the CLI's ``--generate`` flag passes one). It is never called
-    implicitly by this function.
+    explicit ``--generate`` path. When it is absent, the deterministic local
+    template is used and no model is called. With a generator there is one
+    call, plus at most one bounded revision only when the first draft parsed
+    but failed validation (MAX_GENERATION_CALLS total, same generator, no new
+    provider and no automatic paid path). It is never called implicitly.
     """
     request = request.normalized()
     now = now or datetime.now(timezone.utc)
@@ -899,6 +1342,7 @@ def create_story(
     draft: Mapping[str, Any] | None = None
     draft_source = ""
     model_error: str | None = None
+    revision_note = ""
 
     if generator is not None:
         generation_calls = 1
@@ -906,8 +1350,44 @@ def create_story(
             raw = generator(prompt)
             draft = parse_model_draft(raw)
             draft_source = "model"
-        except Exception as exc:  # noqa: BLE001 - one call, no retries, typed failure
+        except Exception as exc:  # noqa: BLE001 - typed failure, never leak a message/key
             model_error = _error_type(exc)
+
+        # Bounded revision: ONLY after a parseable draft failed validation.
+        # No retry on provider/parse errors (that would burn quota on a broken
+        # provider), no new provider, and never more than MAX_GENERATION_CALLS
+        # calls to the already-authorised injected generator.
+        if draft is not None:
+            first_problems = validate_draft(draft, request)
+            if first_problems and generation_calls < MAX_GENERATION_CALLS:
+                revision_request = _revision_prompt(prompt, raw, first_problems)
+                generation_calls += 1  # count the attempt even if the provider throws
+                try:
+                    revised_raw = generator(revision_request)
+                    revised = parse_model_draft(revised_raw)
+                except Exception as exc:  # noqa: BLE001 - keep the original draft
+                    revision_note = (
+                        f"One bounded revision call failed ({_error_type(exc)}); the original "
+                        "model draft was kept and remains invalid for review."
+                    )
+                else:
+                    revised_problems = validate_draft(revised, request)
+                    first_score = (len(first_problems), _critical_problem_count(first_problems))
+                    revised_score = (len(revised_problems), _critical_problem_count(revised_problems))
+                    if revised_score < first_score:
+                        draft = revised
+                        draft_source = "model_revised" if not revised_problems else "model_revised_partial"
+                        revision_note = (
+                            "The first model draft failed validation; one bounded revision using the "
+                            "same generator was accepted "
+                            + ("cleanly." if not revised_problems else
+                               f"with {len(revised_problems)} problem(s) still open for review.")
+                        )
+                    else:
+                        revision_note = (
+                            "One bounded revision was tried and did not improve the draft; the "
+                            "original model draft was kept and remains invalid for review."
+                        )
 
     if draft is None:
         if model_error is not None and request.require_model:
@@ -927,6 +1407,7 @@ def create_story(
         draft_source = "deterministic_template" if model_error is None else f"deterministic_fallback_after_model_error:{model_error}"
 
     problems = validate_draft(draft, request)
+    advisories = review_notes(draft, request)
     # Build the script bytes exactly once. The brief's digest and the file on
     # disk come from this one value, so no re-read can race a concurrent write
     # and no newline/encoding translation can make a valid brief fail its own
@@ -935,8 +1416,11 @@ def create_story(
     script_bytes = (narration + "\n").encode("utf-8")
     brief = _build_brief(
         request, niche, evidence, cues_used, analytics_note,
-        draft, draft_source, problems, now_iso, script_path, script_bytes,
+        draft, draft_source, problems, advisories, now_iso, script_path, script_bytes,
     )
+    brief["generation_calls"] = generation_calls
+    if revision_note:
+        brief["caveats"].insert(0, revision_note)
 
     _atomic_write_bytes(script_path, script_bytes)
     _atomic_write(brief_path, json.dumps(brief, indent=2, ensure_ascii=False) + "\n")
@@ -952,6 +1436,7 @@ def create_story(
         validation_problems=problems,
         generation_calls=generation_calls,
         caveats=caveats,
+        review_advisories=advisories,
     )
 
 
@@ -975,7 +1460,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--analytics", type=_cli_path, default=None, help="local Sideplot retention report (default: the standard local report)")
     parser.add_argument("--output-dir", type=_cli_path, default=None, help="where script.txt and story_brief.json are written (default: Sideplot work area)")
     parser.add_argument("--target-seconds", type=int, default=TARGET_SECONDS_DEFAULT, help=f"target narration length, {TARGET_SECONDS_RANGE[0]}-{TARGET_SECONDS_RANGE[1]}s (default {TARGET_SECONDS_DEFAULT})")
-    parser.add_argument("--generate", action="store_true", help="call the existing free model provider exactly once to draft the story")
+    parser.add_argument("--generate", action="store_true", help="call the existing free model provider to draft the story (one call, plus at most one bounded revision if validation fails)")
     parser.add_argument("--require-model", action="store_true", help="fail instead of using the local template: with --generate, fail when the provider fails; without it, fail because no model was requested")
     parser.add_argument("--force", action="store_true", help="overwrite an existing script.txt/story_brief.json")
     args = parser.parse_args(argv)
@@ -1015,6 +1500,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"Brief:  {result.brief_path}")
     for caveat in result.caveats:
         print(f"  caveat: {caveat}")
+    for advisory in result.review_advisories:
+        print(f"  review note: {advisory}")
     if result.validation_problems:
         print("Validation problems:")
         for problem in result.validation_problems:

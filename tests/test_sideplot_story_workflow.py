@@ -3,13 +3,15 @@
 No network, no credentials, no quota: every test injects a fake generator
 and synthetic evidence files. The rules under test are the safety rules —
 private analytics never reach a model prompt, stale/thin/missing data fails
-safe with labelled caveats, one generation call at most, and outputs the
-existing ``python -m pipeline.sideplot --fiction --script`` build accepts.
+safe with labelled caveats, at most one bounded revision through the same
+injected generator (no paid fallback), and outputs the existing
+``python -m pipeline.sideplot --fiction --script`` build accepts.
 """
 
 import hashlib
 import io
 import json
+import re
 import unittest
 from contextlib import redirect_stdout
 from datetime import date, datetime, timedelta, timezone
@@ -27,11 +29,14 @@ from pipeline.sideplot_story_workflow import (
     create_story,
     estimate_seconds,
     fallback_draft,
+    _is_full_prompt_topic,
+    _narration_sentences,
     load_analytics_cues,
     load_niche_research,
     main,
     parse_model_draft,
     public_research_insights,
+    review_notes,
     safe_editorial_cues,
     validate_draft,
 )
@@ -537,7 +542,12 @@ class FutureOutputImprovementTests(unittest.TestCase):
     def test_fallback_hook_opens_on_a_visualizable_detail(self):
         request = StoryRequest(topic="the lighthouse keeper").normalized()
         draft = fallback_draft(request)
-        self.assertIn("door", draft["hook"].lower())
+        self.assertIn("the lighthouse keeper", draft["hook"].lower())
+        # A showable detail: a number or a concrete object, never just a mood.
+        self.assertTrue(
+            re.search(r"\d|door|photograph|key|call", draft["hook"], re.IGNORECASE),
+            draft["hook"],
+        )
         self.assertEqual(draft["narration"].splitlines()[0], draft["hook"])
         self.assertEqual(validate_draft(draft, request), ())
 
@@ -674,6 +684,449 @@ class NextStepHandoffTests(unittest.TestCase):
         self.assertIn("Brief:  ", printed)
         self.assertIn(f"Next step (not run): {expected}", printed)
         self.assertEqual(brief["next_step"], expected)
+
+
+class FallbackCraftTests(unittest.TestCase):
+    """The local scaffold is a real story, not one repeated template."""
+
+    TOPICS = (
+        "the lighthouse keeper", "a motel room", "the ninth step",
+        "the lost sock", "the archive door", "the old photograph",
+        "the cut phone line", "a quiet street", "the night desk",
+        "the brass key", "the empty chair", "a second footprint",
+    )
+
+    def test_every_template_validates_and_is_repeatable(self):
+        for topic in self.TOPICS:
+            with self.subTest(topic=topic):
+                request = StoryRequest(topic=topic).normalized()
+                draft = fallback_draft(request)
+                self.assertEqual(draft, fallback_draft(request))
+                self.assertEqual(validate_draft(draft, request), ())
+                self.assertEqual(review_notes(draft, request), ())
+                self.assertIn(topic, draft["hook"])
+                seconds = estimate_seconds(draft["narration"])
+                self.assertGreaterEqual(seconds, 19.0)
+                self.assertLessEqual(seconds, 25.0)
+
+    def test_unrelated_topics_do_not_share_one_beat_shape(self):
+        shapes = {
+            fallback_draft(StoryRequest(topic=topic).normalized())["hook"]
+            .replace(topic, "{topic}")
+            for topic in self.TOPICS
+        }
+        self.assertGreater(len(shapes), 1, shapes)
+
+    def test_fallback_lands_a_declarative_earned_ending(self):
+        for topic in self.TOPICS:
+            with self.subTest(topic=topic):
+                draft = fallback_draft(StoryRequest(topic=topic).normalized())
+                self.assertFalse(str(draft["payoff"]).rstrip().endswith("?"))
+                last_line = draft["narration"].splitlines()[-1]
+                self.assertFalse(last_line.rstrip().endswith("?"))
+
+    def test_fallback_dialogue_is_tagged_for_one_narrator(self):
+        draft = fallback_draft(StoryRequest(topic="a motel room").normalized())
+        self.assertIn("She said,", draft["narration"])
+        self.assertEqual(review_notes(draft, StoryRequest(topic="a motel room").normalized()), ())
+
+    def test_topic_is_cleaned_and_carried_into_a_later_beat(self):
+        for topic in (
+            "the lighthouse keeper",
+            "a motel room",
+            "vanishing lighthouse keepers",
+            "old radio tower.",
+            "  a   quiet   street  ",
+        ):
+            with self.subTest(topic=topic):
+                request = StoryRequest(topic=topic).normalized()
+                draft = fallback_draft(request)
+                clean = re.sub(r"\s+", " ", topic).strip().rstrip(".,;:!?")
+                label = re.sub(r"^(?:the|a|an)\s+", "", clean, flags=re.IGNORECASE)
+                lines = draft["narration"].splitlines()
+                self.assertIn(clean, draft["hook"])
+                self.assertIn(clean, lines[0])
+                self.assertTrue(
+                    any(clean in line or label in line for line in lines[1:]),
+                    f"topic absent from later beats: {draft['narration']}",
+                )
+                # Grammar artefacts from raw token substitution must not appear.
+                self.assertNotIn("  ", draft["narration"])
+                self.assertNotIn("the the", draft["narration"].lower())
+                self.assertNotIn("a the", draft["narration"].lower())
+                self.assertNotIn(" .", draft["narration"])
+                self.assertEqual(validate_draft(draft, request), ())
+                self.assertEqual(review_notes(draft, request), ())
+
+
+class CraftReviewTests(unittest.TestCase):
+    """Advisories flag bad habits without hard-failing valid creative choices."""
+
+    def _request(self):
+        return StoryRequest(topic="a motel room").normalized()
+
+    def test_worn_phrase_is_an_advisory_not_a_hard_failure(self):
+        draft = fallback_draft(self._request())
+        draft["title"] = "The story nobody tells about a motel room"
+        self.assertEqual(validate_draft(draft, self._request()), ())
+        notes = review_notes(draft, self._request())
+        self.assertTrue(any("Worn phrase" in note for note in notes), notes)
+
+    def test_question_payoff_is_an_advisory_not_a_hard_failure(self):
+        draft = fallback_draft(self._request())
+        draft["payoff"] = "But who opened it?"
+        self.assertEqual(validate_draft(draft, self._request()), ())
+        notes = review_notes(draft, self._request())
+        self.assertTrue(any("Payoff is a question" in note for note in notes), notes)
+
+    def test_unattributed_dialogue_is_an_advisory(self):
+        draft = fallback_draft(self._request())
+        lines = draft["narration"].splitlines()
+        lines[2] = "'That picture was added last week.'"
+        draft["narration"] = "\n".join(lines)
+        self.assertEqual(validate_draft(draft, self._request()), ())
+        notes = review_notes(draft, self._request())
+        self.assertTrue(any("speaker tags" in note for note in notes), notes)
+
+    def test_scene_cue_in_the_script_is_a_hard_failure(self):
+        for cue in ("[door slams]", "(whispering)", "*beat*"):
+            with self.subTest(cue=cue):
+                draft = fallback_draft(self._request())
+                draft["narration"] = draft["narration"].replace(
+                    "The date stamp reads 1987.", f"{cue} The date stamp reads 1987."
+                )
+                problems = validate_draft(draft, self._request())
+                self.assertTrue(any("stage direction" in p or "asterisk" in p for p in problems), problems)
+
+    def test_repeated_sentence_is_an_advisory_not_a_hard_failure(self):
+        draft = fallback_draft(self._request())
+        lines = draft["narration"].splitlines()
+        lines[3] = lines[4]
+        draft["narration"] = "\n".join(lines)
+        self.assertEqual(validate_draft(draft, self._request()), ())
+        notes = review_notes(draft, self._request())
+        self.assertTrue(any("repeats a sentence" in note for note in notes), notes)
+
+    def test_prompt_teaches_craft_and_names_worn_phrases(self):
+        request = StoryRequest(topic="a motel room", genre="surreal").normalized()
+        prompt = build_prompt(request, NicheSummary(status="not_supplied", path=None), (), "No analytics cue.")
+        for expected in (
+            "STORY CRAFT", "EARNED", "single narrator", "Name a person",
+            "scene cues", "every account of", "you start to understand why",
+        ):
+            self.assertIn(expected, prompt)
+
+    def test_brief_carries_advisories_without_failing(self):
+        with TemporaryDirectory() as folder:
+            result = create_story(
+                StoryRequest(topic="a motel room", output_dir=Path(folder) / "out"),
+                today=TODAY, now=NOW,
+            )
+            brief = json.loads(result.brief_path.read_text(encoding="utf-8"))
+        self.assertEqual(result.status, "ready")
+        self.assertTrue(brief["validation"]["ok"])
+        self.assertEqual(brief["validation"]["advisories"], list(result.review_advisories))
+
+
+class FullPromptTopicTests(unittest.TestCase):
+    """Real, full-sentence topics must fit the budget or be flagged, never silently gutted."""
+
+    HOTEL = "a hotel night clerk and a guest who asks for a room that burned down years ago"
+    BOOKSTORE = "a bookstore owner who finds a return slip for a book published next year"
+
+    def test_full_prompt_fallback_fits_budget_and_does_not_repeat_the_topic(self):
+        for topic in (self.HOTEL, self.BOOKSTORE):
+            with self.subTest(topic=topic):
+                request = StoryRequest(topic=topic).normalized()
+                self.assertTrue(_is_full_prompt_topic(topic))
+                draft = fallback_draft(request)
+                seconds = estimate_seconds(draft["narration"])
+                self.assertGreaterEqual(seconds, 19.0)
+                self.assertLessEqual(seconds, 25.0)
+                self.assertNotIn(topic, draft["narration"])
+                self.assertIn(topic, draft["title"])
+                self.assertTrue(draft["_full_prompt_topic"])
+                problems = validate_draft(draft, request)
+                self.assertTrue(any("full prompt" in p.lower() for p in problems), problems)
+
+    def test_full_prompt_details_are_flagged_not_silently_replaced(self):
+        for topic, details in ((self.HOTEL, ("burned", "guest")),
+                               (self.BOOKSTORE, ("return slip", "next year"))):
+            with self.subTest(topic=topic):
+                request = StoryRequest(topic=topic).normalized()
+                draft = fallback_draft(request)
+                for detail in details:
+                    self.assertNotIn(detail, draft["narration"].lower(), detail)
+                problems = validate_draft(draft, request)
+                self.assertTrue(any("does NOT retell" in p for p in problems), problems)
+
+    def test_create_story_full_prompt_is_invalid_not_ready_and_makes_no_model_call(self):
+        with TemporaryDirectory() as folder:
+            result = create_story(
+                StoryRequest(topic=self.HOTEL, output_dir=Path(folder) / "out"),
+                today=TODAY, now=NOW,
+            )
+            brief = json.loads(result.brief_path.read_text(encoding="utf-8"))
+            script = result.script_path.read_text(encoding="utf-8")
+        self.assertEqual(result.generation_calls, 0)
+        self.assertEqual(result.status, "invalid")
+        self.assertFalse(brief["validation"]["ok"])
+        self.assertTrue(any("full prompt" in p.lower() for p in brief["validation"]["problems"]))
+        self.assertTrue(any("full prompt" in c.lower() for c in brief["caveats"]))
+        self.assertEqual(brief["topic"], self.HOTEL)
+        self.assertIn(self.HOTEL, brief["intent"]["title"])
+        self.assertNotIn(self.HOTEL, script)
+
+    def test_broken_full_prompt_draft_is_flagged_for_dropped_premise_and_buried_payoff(self):
+        draft = {
+            "title": "Room 412",
+            "hook": "The brass room number 412 hangs upside down on the door.",
+            "turn": "The night clerk hands over a key, its tag stamped with a date from seven years ago.",
+            "payoff": "He smiles, whispering, 'Check-out was never an option for her.'",
+            "emotional_core": "dread",
+            "narration": (
+                "The brass room number 412 hangs upside down on the door. "
+                "The night clerk hands over a key, its tag stamped with a date from seven years ago. "
+                "He smiles, whispering, 'Check-out was never an option for her.' "
+                "The lobby lights flicker, casting long shadows that reach toward the elevator."
+            ),
+            "visual_plan": [
+                {"beat": "hook", "direction": "A brass door number.", "kind": "realistic"},
+                {"beat": "turn", "direction": "A key on the counter.", "kind": "realistic"},
+                {"beat": "payoff", "direction": "A smiling clerk.", "kind": "illustrative"},
+            ],
+            "captions_tracks": 1,
+        }
+        problems = validate_draft(draft, StoryRequest(topic=self.HOTEL).normalized())
+        self.assertTrue(any("premise details" in p for p in problems), problems)
+        self.assertTrue(any("final beat" in p for p in problems), problems)
+        # The quoted dialogue is four real sentences, not three: no false gate.
+        self.assertFalse(any("fewer than" in p for p in problems), problems)
+
+    def test_faithful_full_prompt_rewrite_validates(self):
+        draft = {
+            "title": "Room 114",
+            "hook": "The hotel night clerk keeps the key to room 412 behind the desk.",
+            "turn": "A guest asks for it, though the room burned down years ago.",
+            "payoff": "It reads 114, a room that was never built.",
+            "emotional_core": "dread",
+            "narration": (
+                "The hotel night clerk keeps the key to room 412 behind the desk.\n"
+                "A guest asks for it, though the room burned down years ago.\n"
+                "The clerk says she checked in before the fire and never left.\n"
+                "He turns the number upside down. It reads 114, a room that was never built."
+            ),
+            "visual_plan": [
+                {"beat": "hook", "direction": "A key on a hook behind a desk.", "kind": "realistic"},
+                {"beat": "turn", "direction": "A scorched doorway in an old hotel.", "kind": "illustrative"},
+                {"beat": "payoff", "direction": "A brass number turned upside down.", "kind": "realistic"},
+            ],
+            "captions_tracks": 1,
+        }
+        request = StoryRequest(topic=self.HOTEL).normalized()
+        self.assertEqual(validate_draft(draft, request), ())
+        self.assertEqual(review_notes(draft, request), ())
+
+    def test_paraphrased_role_is_not_flagged_when_premise_survives(self):
+        draft = {
+            "title": "The Return Slip",
+            "hook": "A return slip dated next year lies on the counter.",
+            "turn": "He checks the shelves, then the catalog, finding only blank spines.",
+            "payoff": "He realizes he is the author, and the story is returning to him.",
+            "emotional_core": "dread",
+            "narration": (
+                "A return slip dated next year lies on the counter. "
+                "The book it references has not been written yet. "
+                "He checks the shelves, then the catalog, finding only blank spines. "
+                "The ink on the slip begins to smear, forming his own signature. "
+                "He realizes he is the author, and the story is returning to him."
+            ),
+            "visual_plan": [
+                {"beat": "hook", "direction": "A dated slip on a counter.", "kind": "realistic"},
+                {"beat": "turn", "direction": "Blank spines on a shelf.", "kind": "illustrative"},
+                {"beat": "payoff", "direction": "Ink forming a signature.", "kind": "illustrative"},
+            ],
+            "captions_tracks": 1,
+        }
+        self.assertEqual(validate_draft(draft, StoryRequest(topic=self.BOOKSTORE).normalized()), ())
+
+    def test_short_topics_keep_the_original_noun_phrase_behaviour(self):
+        for topic in ("the lighthouse keeper", "a motel room", "the brass key"):
+            with self.subTest(topic=topic):
+                request = StoryRequest(topic=topic).normalized()
+                self.assertFalse(_is_full_prompt_topic(topic))
+                draft = fallback_draft(request)
+                self.assertFalse(draft["_full_prompt_topic"])
+                self.assertIn(topic, draft["narration"])
+                self.assertEqual(validate_draft(draft, request), ())
+        with TemporaryDirectory() as folder:
+            result = create_story(
+                StoryRequest(topic="the lighthouse keeper", output_dir=Path(folder) / "out"),
+                today=TODAY, now=NOW,
+            )
+        self.assertEqual(result.status, "ready")
+        self.assertEqual(result.generation_calls, 0)
+
+
+class QuotedSentenceCountTests(unittest.TestCase):
+    """A closing quote after a full stop must not glue two sentences together."""
+
+    REAL_T1_NARRATION = (
+        "The brass room number 412 hangs upside down on the door. "
+        "The night clerk hands over a key, its tag stamped with a date from seven years ago. "
+        "He smiles, whispering, 'Check-out was never an option for her.' "
+        "The lobby lights flicker, casting long shadows that reach toward the elevator."
+    )
+
+    def test_quoted_dialogue_sentence_is_counted(self):
+        self.assertEqual(len(_narration_sentences(self.REAL_T1_NARRATION)), 4)
+
+    def test_four_sentence_quote_draft_has_no_sentence_count_failure(self):
+        request = StoryRequest(topic="the lighthouse keeper").normalized()
+        draft = fallback_draft(request)
+        draft["hook"] = "The lighthouse keeper never left the light on."
+        draft["narration"] = (
+            "The lighthouse keeper never left the light on.\n"
+            "Twenty-three years of logs, every entry ending mid-sentence.\n"
+            "The relief boat found his kettle still warm, his chair facing the water.\n"
+            "Every logbook ends the same way, and the last page is dated tomorrow in his hand."
+        )
+        problems = validate_draft(draft, request)
+        self.assertFalse(any("fewer than" in p for p in problems), problems)
+
+
+class PromptContractTests(unittest.TestCase):
+    def test_prompt_requires_topic_details_payoff_last_and_no_invented_causes(self):
+        topic = FullPromptTopicTests.HOTEL
+        request = StoryRequest(topic=topic).normalized()
+        prompt = build_prompt(request, NicheSummary(status="not_supplied", path=None), (), "No analytics cue.")
+        for expected in (
+            topic,
+            "REQUIRED fact",
+            "burned down years ago",
+            "published next year",
+            "PAYOFF MUST BE THE FINAL NARRATION LINE",
+            "Do not invent new factual or causal claims",
+        ):
+            self.assertIn(expected, prompt, expected)
+
+
+class BoundedRevisionTests(unittest.TestCase):
+    @staticmethod
+    def _invalid_model_json() -> str:
+        return json.dumps({
+            "title": "Weak", "hook": "A door creaked.", "turn": "It opened.",
+            "payoff": "It opened inwards.", "emotional_core": "dread",
+            "narration": "Short. Another line. A third line. And a fourth line.",
+            "visual_plan": [
+                {"beat": "hook", "direction": "A doorway.", "kind": "realistic"},
+                {"beat": "turn", "direction": "A hallway.", "kind": "realistic"},
+                {"beat": "payoff", "direction": "A figure.", "kind": "illustrative"},
+            ],
+            "captions_tracks": 1,
+        })
+
+    def test_invalid_draft_gets_one_bounded_revision_with_honest_provenance(self):
+        seen: list[str] = []
+
+        def generator(prompt):
+            seen.append(prompt)
+            return self._invalid_model_json() if len(seen) == 1 else MODEL_JSON
+
+        with TemporaryDirectory() as folder:
+            result = create_story(
+                StoryRequest(topic="the lighthouse keeper", output_dir=Path(folder) / "out"),
+                generator=generator, today=TODAY, now=NOW,
+            )
+            brief = json.loads(result.brief_path.read_text(encoding="utf-8"))
+            script = result.script_path.read_text(encoding="utf-8")
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(result.generation_calls, 2)
+        self.assertEqual(result.status, "ready")
+        self.assertEqual(result.draft_source, "model_revised")
+        self.assertIn("one bounded revision", " ".join(result.caveats).lower())
+        self.assertEqual(brief["generation_calls"], 2)
+        self.assertTrue(any("revision" in c.lower() for c in brief["caveats"]))
+        self.assertIn("lighthouse keeper never left", script)
+        self.assertIn("REVISION -", seen[1])
+
+    def test_valid_draft_is_not_revised(self):
+        seen: list[str] = []
+
+        def generator(prompt):
+            seen.append(prompt)
+            return MODEL_JSON
+
+        with TemporaryDirectory() as folder:
+            result = create_story(
+                StoryRequest(topic="the lighthouse keeper", output_dir=Path(folder) / "out"),
+                generator=generator, today=TODAY, now=NOW,
+            )
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(result.generation_calls, 1)
+        self.assertEqual(result.draft_source, "model")
+
+    def test_parse_error_is_not_retried(self):
+        seen: list[str] = []
+
+        def generator(prompt):
+            seen.append(prompt)
+            return "not json at all"
+
+        with TemporaryDirectory() as folder:
+            result = create_story(
+                StoryRequest(topic="the lighthouse keeper", output_dir=Path(folder) / "out"),
+                generator=generator, today=TODAY, now=NOW,
+            )
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(result.generation_calls, 1)
+        self.assertTrue(result.draft_source.startswith("deterministic_fallback_after_model_error"))
+
+    def test_revision_call_failure_keeps_original_invalid_draft_without_leaking(self):
+        seen: list[str] = []
+
+        def generator(prompt):
+            seen.append(prompt)
+            if len(seen) == 1:
+                return self._invalid_model_json()
+            raise RuntimeError("provider exploded with key=SECRET")
+
+        with TemporaryDirectory() as folder:
+            result = create_story(
+                StoryRequest(topic="the lighthouse keeper", output_dir=Path(folder) / "out"),
+                generator=generator, today=TODAY, now=NOW,
+            )
+            brief = json.loads(result.brief_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(result.generation_calls, 2)
+        self.assertEqual(result.status, "invalid")
+        self.assertEqual(result.draft_source, "model")
+        self.assertTrue(any("revision call failed" in c.lower() for c in result.caveats))
+        self.assertNotIn("SECRET", " ".join(result.caveats))
+        self.assertNotIn("SECRET", json.dumps(brief))
+
+    def test_revision_prompt_carries_no_private_analytics_or_research_titles(self):
+        with TemporaryDirectory() as folder:
+            research = _write(Path(folder) / "research.json", _research_report())
+            analytics = _write(Path(folder) / "report.json", _analytics_report())
+            seen: list[str] = []
+
+            def generator(prompt):
+                seen.append(prompt)
+                return self._invalid_model_json() if len(seen) == 1 else MODEL_JSON
+
+            create_story(
+                StoryRequest(topic="the lighthouse keeper", research_path=research,
+                             analytics_path=analytics, output_dir=Path(folder) / "out"),
+                generator=generator, today=TODAY, now=NOW,
+            )
+        self.assertEqual(len(seen), 2)
+        for forbidden in (
+            "PRIVATE TITLE", "PRIVATE-ID", "relativeRetentionPerformance",
+            "1506", "watchRatio", "COPY THIS STORY", "UCprivate",
+            "0.72", "0.65", "0.28", "1.2",
+        ):
+            self.assertNotIn(forbidden, seen[1], forbidden)
 
 
 if __name__ == "__main__":

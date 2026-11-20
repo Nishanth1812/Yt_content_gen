@@ -31,7 +31,13 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
 from core.config import PLOTFLICKS_WORDS_PER_SECOND, PipelineConfig
-from core.constraints import FRUIT_ARCHETYPE_FRUITS, ContentConstraints
+from core.constraints import (
+    FRUIT_ARCHETYPE_FRUITS,
+    PLATFORM_FOLLOW_RE,
+    QUOTED_DIALOGUE_RE,
+    ContentConstraints,
+    banned_element_present,
+)
 from core.gemini_client import generate_gemini_text
 from core.model_config import GEMINI_MODEL
 from pipeline.performance_plan import build_performance_plan
@@ -84,7 +90,9 @@ _EXTRA_BANNED_PHRASES: tuple[str, ...] = (
     "in this video",
     "let me explain",
     "subscribe",
-    "follow me",
+    # Phrase-level on purpose. Bare "follow me" is ordinary noir dialogue
+    # ("Follow me," she said); only the platform ask is a hard failure.
+    "follow me for more",
     "like and share",
     "part 1",
     "link in bio",
@@ -373,16 +381,24 @@ class QualityResult:
 
 @dataclass(frozen=True)
 class StoryCandidate:
-    """A scored contract, ready for the caller's ranking step."""
+    """A scored contract, ready for the caller's ranking step.
+
+    ``trend`` is the trend actually assigned to this candidate's plan slot. It
+    must travel with the contract so downstream gates score the candidate
+    against its own topic instead of the run's primary trend. Defaults to empty
+    for legacy callers that construct a candidate from a contract alone.
+    """
 
     contract: StoryContract
     score: float
     quality: QualityResult
+    trend: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "contract": self.contract.to_dict(),
             "score": self.score,
+            "trend": self.trend,
             "quality": {
                 "passed": self.quality.passed,
                 "errors": list(self.quality.errors),
@@ -426,7 +442,16 @@ def _has_word(text: str, words: Sequence[str]) -> str:
 
 def _contains_banned(text: str, phrases: Sequence[str]) -> str:
     for phrase in phrases:
-        if phrase and _phrase_pattern(phrase).search(text or ""):
+        if not phrase:
+            continue
+        # "the end" is banned only as a standalone outro; the shared matcher
+        # keeps "at the end of the hall" from tripping this hard gate. Every
+        # other phrase keeps the existing whole-word/inflection behaviour.
+        if " ".join(str(phrase).lower().split()) == "the end":
+            if banned_element_present(text, phrase):
+                return phrase
+            continue
+        if _phrase_pattern(phrase).search(text or ""):
             return phrase
     return ""
 
@@ -615,7 +640,7 @@ _COMMENT_RULES = """COMMENT PROMPT
 
 _BANNED_RULES = """BANNED
 - No stage directions, no bracket sound effects, no asterisk emphasis, no emoji.
-- No "in this video", "let me explain", "subscribe", "follow me",
+- No "in this video", "let me explain", "subscribe", "follow me for more",
   "like and share", "part 1", "link in bio".
 - No hashtags in the narration; hashtags belong in the caption only.
 - No "true story" claims, no invented statistics, no real people, no brands.
@@ -627,6 +652,114 @@ _ORIGINALITY_RULES = """ORIGINALITY (HARD REQUIREMENT)
   new supporting character and a new payoff shape.
 - Do not reuse the same joke, twist or closing line with a swapped noun.
 - Prefer one raw, specific, human detail over three polished generic ones."""
+
+#: Worn story phrasing. Advisory only in validation and a modest scoring signal:
+#: a reviewer may keep a familiar line when the rest of the story earns it, and
+#: a lexical list cannot judge that.
+_STORY_CLICHE_PHRASES: tuple[str, ...] = (
+    "every account of",
+    "the story nobody tells",
+    "little did i know",
+    "what happened next",
+    "and that's when i knew",
+    "and that is when i knew",
+    "it all started when",
+    "to make matters worse",
+    "out of nowhere",
+    "as i turned around",
+    "i couldn't believe my eyes",
+    "you start to understand why",
+    "here's the thing",
+    "needless to say",
+    "slowly but surely",
+    "the more i thought about it",
+    "there was something about",
+)
+
+#: Words that make quoted dialogue readable by one narrator. A quote with no
+#: such tag leaves the viewer guessing who is speaking.
+_DIALOGUE_TAG_WORDS: tuple[str, ...] = (
+    "said", "says", "asked", "replied", "answered", "whispered", "murmured",
+    "told", "called", "added", "continued",
+)
+
+#: Shared with the Sideplot craft reviewer so both lanes treat an apostrophe in
+#: "couldn't"/"manager's"/"it's" as a word character, not a quote delimiter.
+_DIALOGUE_QUOTE_RE = QUOTED_DIALOGUE_RE
+_DIALOGUE_TAG_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(word) for word in _DIALOGUE_TAG_WORDS) + r")\b",
+    re.IGNORECASE,
+)
+#: How much of the text next to a quote may attribute a tag to it. Keeps a tag
+#: from a distant beat from satisfying a quote in a different scene.
+_TAG_ADJACENCY_CHARS = 64
+
+
+def _dialogue_tag_stats(narration: str) -> tuple[int, int]:
+    """Return ``(quoted spans, quotes with a nearby tag word)``.
+
+    Purely lexical: a tag word in the text immediately before or after a quote
+    is treated as its tag, and one tag occurrence serves one quote. It says
+    nothing about *who* speaks — only that a single narrator has a visible cue
+    for each spoken line instead of guessing.
+    """
+    text = narration or ""
+    spans = list(_DIALOGUE_QUOTE_RE.finditer(text))
+    if not spans:
+        return 0, 0
+
+    # edges[i] is the unquoted text immediately before quote i; edges[i + 1]
+    # is the unquoted text immediately after it.
+    edges = [text[: spans[0].start()]]
+    edges.extend(
+        text[previous.end() : current.start()]
+        for previous, current in zip(spans, spans[1:])
+    )
+    edges.append(text[spans[-1].end() :])
+
+    tagged = 0
+    used_edges: set[int] = set()
+    for index in range(len(spans)):
+        # "the keeper said, '...'" is the common form, so prefer the leading
+        # edge; fall back to "'...', the keeper said" only when needed.
+        candidates = (
+            (index, edges[index][-_TAG_ADJACENCY_CHARS:]),
+            (index + 1, edges[index + 1][:_TAG_ADJACENCY_CHARS]),
+        )
+        owner = next(
+            (
+                edge
+                for edge, segment in candidates
+                if edge not in used_edges and _DIALOGUE_TAG_RE.search(segment)
+            ),
+            None,
+        )
+        if owner is not None:
+            used_edges.add(owner)
+            tagged += 1
+    return len(spans), tagged
+
+
+_CRAFT_RULES = """STORY CRAFT (apply to THIS concept, never fall back to a template)
+- The opening beat is one concrete, showable anomaly, not a mood or a thesis.
+- Each later beat adds a NEW fact, object or consequence. Never restate the last
+  beat with different words, and never fill time with atmosphere alone.
+- The payoff is EARNED: a reveal, reversal or unsettling implication that makes
+  the opening mean something new. Close the loop on a showable final image.
+  Do not end on a bare question that leaves the mystery unpaid.
+- Emotional weight comes from one specific human stake, not from telling the
+  viewer what to feel.
+- Dialogue is optional: use it only when it carries the story. Keep each spoken
+  line short, tag who says it by name or role, and write it so the SAME single
+  narrator can read it aloud - no second voice, no actor directions.
+- Name a person or thing before using he/she/it/they; never leave a pronoun
+  pointing at two possible subjects.
+- No brackets, parentheses or asterisks in spoken text. Those are scene cues,
+  not words; put them in visual_direction.
+- Restrained, concrete language. Avoid stacked adjectives and purple prose.
+
+Avoid these worn phrases (they read as generic AI writing):
+""" + ", ".join(f"'{phrase}'" for phrase in _STORY_CLICHE_PHRASES) + "."
 
 
 def _beat_table(roles: Sequence[str], target_seconds: float) -> str:
@@ -643,15 +776,21 @@ def _beat_table(roles: Sequence[str], target_seconds: float) -> str:
 
 
 def _originality_instruction(used_concepts: Sequence[str]) -> str:
+    """Only the previously-used concept list.
+
+    The originality and craft *rules* already ship inside
+    :func:`build_story_prompt`. Returning them here as well made the actual
+    generator prompt carry two copies of each block. This function is appended
+    to that prompt and therefore returns only the run-specific part.
+    """
     cleaned = [
         " ".join(str(item).split()) for item in used_concepts if str(item).strip()
     ]
     cleaned = list(dict.fromkeys(cleaned))[-25:]
     if not cleaned:
-        return _ORIGINALITY_RULES
+        return ""
     listed = "\n".join(f"  - {concept}" for concept in cleaned)
     return (
-        f"{_ORIGINALITY_RULES}\n\n"
         "Concepts already produced by this channel (DO NOT reuse, re-skin or\n"
         "continue any of them; build a different world):\n"
         f"{listed}"
@@ -775,6 +914,7 @@ ASSIGNED SLOT (do not trade with another candidate)
         _BANNED_RULES,
         visual_audio,
         _ORIGINALITY_RULES,
+        _CRAFT_RULES,
         closing,
         checklist,
     )
@@ -1033,6 +1173,14 @@ def validate_contract(
     # 10. banned phrases
     banned = _contains_banned(narration, _default_banned(constraints))
     if banned:        errors.append(f"banned phrase in narration: '{banned}'")
+    # "follow me" alone is ordinary noir dialogue; the platform ask is not.
+    # The shared matcher only fires when a real platform name follows, so
+    # "Follow me," she said stays valid while "follow me on Instagram" fails.
+    platform_promo = PLATFORM_FOLLOW_RE.search(narration)
+    if platform_promo:
+        errors.append(
+            f"banned phrase in narration: '{platform_promo.group(0).lower()}'"
+        )
 
     # 11. stage directions and emoji
     for field_name, value in (
@@ -1089,7 +1237,8 @@ def validate_contract(
             "(use none, low or minimal)"
         )
 
-    # Softer checks -> warnings, never errors.
+    # Softer checks -> warnings, never errors. Craft notes belong here: a
+    # lexical tripwire must never reject a valid creative alternative.
     if not contract.visual_beats:
         warnings.append("visual_beats is empty; the edit will improvise coverage")
     if not contract.audio_direction.strip():
@@ -1098,6 +1247,26 @@ def validate_contract(
         warnings.append(
             "no re-hook beat: add a 'turn' beat (or an early escalation) around 5-7s"
         )
+
+    cliche = _contains_banned(narration, _STORY_CLICHE_PHRASES)
+    if cliche:
+        warnings.append(f"worn phrase in narration: '{cliche}'")
+    payoff_text = next(
+        (beat.text.strip() for beat in beats if beat.role == "payoff"), ""
+    )
+    if payoff_text.endswith("?"):
+        warnings.append(
+            "payoff is a question; close the loop with a concrete reveal or reversal"
+        )
+    quoted, tagged = _dialogue_tag_stats(narration)
+    if quoted and tagged < quoted:
+        warnings.append(
+            "dialogue has too few speaker tags; name who speaks and name each "
+            "person before he/she/it/they so one narrator can read it clearly"
+        )
+    normalised_beats = [_normalise(beat.text) for beat in beats if beat.text.strip()]
+    if len(normalised_beats) != len(set(normalised_beats)):
+        warnings.append("a beat repeats another verbatim; every beat must add a new fact")
 
     metrics = {
         "word_count": word_count,
@@ -1136,9 +1305,24 @@ def _has_rehook(beats: Sequence[StoryBeat]) -> bool:
 # Scoring
 # ---------------------------------------------------------------------------
 
+#: Per-dimension ceilings. They add up to 100 so ``score_contract`` is a true
+#: 0-100 score: no dimension is clipped by a cap above the documented scale.
+#: The relative weights keep hook/structure dominant and craft a small, visible
+#: share rather than a bonus that disappears into the clamp.
+SCORE_MAXIMA: Mapping[str, float] = {
+    "hook": 22.0,
+    "structure": 18.0,
+    "specificity": 14.0,
+    "emotional": 14.0,
+    "comment": 9.0,
+    "loop": 9.0,
+    "send": 5.0,
+    "craft": 9.0,
+}
+
 
 def _score_hook(contract: StoryContract) -> float:
-    """Hook quality. (max 25)"""
+    """Hook quality. (ceiling in SCORE_MAXIMA)"""
     hook = contract.hook.strip()
     if not hook:
         return 0.0
@@ -1154,11 +1338,11 @@ def _score_hook(contract: StoryContract) -> float:
         score += 3.0
     if _has_concrete_detail(hook):
         score += 3.0
-    return min(score, 25.0)
+    return min(score, SCORE_MAXIMA["hook"])
 
 
 def _score_structure(contract: StoryContract) -> float:
-    """Beat completeness and coherence. (max 20)"""
+    """Beat completeness and coherence. (ceiling in SCORE_MAXIMA)"""
     beats = tuple(contract.beats)
     roles = [beat.role for beat in beats]
     score = 0.0
@@ -1178,11 +1362,11 @@ def _score_structure(contract: StoryContract) -> float:
         score += 2.0
     if 45 <= contract.total_words() <= 110:
         score += 2.0
-    return min(score, 20.0)
+    return min(score, SCORE_MAXIMA["structure"])
 
 
 def _score_specificity(contract: StoryContract) -> float:
-    """Concrete, inspectable detail. (max 15)"""
+    """Concrete, inspectable detail. (ceiling in SCORE_MAXIMA)"""
     narration = contract.narration
     score = 0.0
     if re.search(r"\d", narration):
@@ -1193,11 +1377,11 @@ def _score_specificity(contract: StoryContract) -> float:
     score += min(float(len(matched)), 4.0)
     if contract.beats and all(beat.visual_direction.strip() for beat in contract.beats):
         score += 2.0
-    return min(score, 15.0)
+    return min(score, SCORE_MAXIMA["specificity"])
 
 
 def _score_emotional(contract: StoryContract) -> float:
-    """Emotional movement and audience address. (max 15)"""
+    """Emotional movement and audience address. (ceiling in SCORE_MAXIMA)"""
     narration = contract.narration
     lowered = narration.lower()
     score = 0.0
@@ -1210,16 +1394,16 @@ def _score_emotional(contract: StoryContract) -> float:
     payoff = next(
         (beat.text for beat in contract.beats if beat.role == "payoff"), ""
     )
-    if payoff and (
-        payoff.rstrip().endswith(("!", "?"))
-        or any(term in payoff.lower() for term in _STRONG_HOOK_TERMS)
-    ):
+    # A bare question at the payoff is an unpaid mystery, not an emotional
+    # high point. Any declarative reveal earns the +3: a restrained full stop
+    # is not worth less than a theatrical exclamation mark.
+    if payoff and not payoff.rstrip().endswith("?"):
         score += 3.0
-    return min(score, 15.0)
+    return min(score, SCORE_MAXIMA["emotional"])
 
 
 def _score_comment(contract: StoryContract) -> float:
-    """Low-stakes comment prompt quality. (max 10)"""
+    """Low-stakes comment prompt quality. (ceiling in SCORE_MAXIMA)"""
     comment = contract.comment_prompt.strip()
     if not comment:
         return 0.0
@@ -1232,11 +1416,11 @@ def _score_comment(contract: StoryContract) -> float:
         r"\b(or|would you|which|who|did you|team)\b", comment.lower()
     ):
         score += 2.0
-    return min(score, 10.0)
+    return min(score, SCORE_MAXIMA["comment"])
 
 
 def _score_loop(contract: StoryContract) -> float:
-    """Loop and rewatch mechanics. (max 10)"""
+    """Loop and rewatch mechanics. (ceiling in SCORE_MAXIMA)"""
     score = 0.0
     if contract.loop_trigger.strip():
         score += 4.0
@@ -1248,18 +1432,41 @@ def _score_loop(contract: StoryContract) -> float:
     last_words = set(re.findall(r"\b[a-z]{4,}\b", last_text))
     if hook_words and last_words and hook_words & last_words:
         score += 3.0
-    return min(score, 10.0)
+    return min(score, SCORE_MAXIMA["loop"])
 
 
 def _score_send(contract: StoryContract) -> float:
-    """Send-worthiness. (max 5)"""
+    """Send-worthiness. (ceiling in SCORE_MAXIMA)"""
     trigger = contract.send_trigger.strip()
     if not trigger:
         return 0.0
     score = 3.0
     if len(trigger.split()) >= 4:
         score += 2.0
-    return min(score, 5.0)
+    return min(score, SCORE_MAXIMA["send"])
+
+
+def _score_craft(contract: StoryContract) -> float:
+    """Story craft: earned ending, fresh wording, readable dialogue. (ceiling in SCORE_MAXIMA)"""
+    beats = tuple(contract.beats)
+    payoff = next((beat.text.strip() for beat in beats if beat.role == "payoff"), "")
+    narration = contract.narration or ""
+    earlier = " ".join(beat.text for beat in beats if beat.role != "payoff")
+    score = 0.0
+    # An earned payoff is declarative and introduces at least one concrete word
+    # the earlier beats did not use. A bare question scores nothing here.
+    if payoff and not payoff.endswith("?"):
+        score += 2.0
+        payoff_words = set(re.findall(r"\b[a-z]{3,}\b", payoff.lower()))
+        earlier_words = set(re.findall(r"\b[a-z]{3,}\b", earlier.lower()))
+        if payoff_words - earlier_words:
+            score += 2.0
+    if not _contains_banned(narration, _STORY_CLICHE_PHRASES):
+        score += 3.0
+    quoted, tagged = _dialogue_tag_stats(narration)
+    if not quoted or tagged >= quoted:
+        score += 3.0
+    return min(score, SCORE_MAXIMA["craft"])
 
 
 def score_contract(contract: StoryContract) -> float:
@@ -1276,6 +1483,7 @@ def score_contract(contract: StoryContract) -> float:
         + _score_comment(contract)
         + _score_loop(contract)
         + _score_send(contract)
+        + _score_craft(contract)
     )
     return round(min(100.0, max(0.0, total)), 2)
 
@@ -1365,7 +1573,12 @@ BEFORE YOU REPLY, CHECK THIS LIST. If a line fails, fix it and send it again.
    object that a camera could point at.
 6. The comment_prompt is a question a viewer can answer in three words, and
    it is not an ask to like, follow, share, subscribe or tag.
-7. The reply is ONE JSON object and nothing else.
+7. The payoff CLOSES the loop with a concrete reveal or reversal, not a bare
+    question. Every beat after the hook adds a new fact.
+8. Any quoted dialogue names its speaker and reads aloud in ONE narrator's
+   voice. No brackets, parentheses or asterisks in spoken text.
+9. Each person or thing is named before he/she/it/they refers to it.
+10. The reply is ONE JSON object and nothing else.
 """
 
 
@@ -1425,6 +1638,7 @@ def generate_candidates(
                             constraints,
                             str(getattr(archetype, "name", "") or ""),
                         ),
+                        trend=str(plans[0].get("trend", "")) if plans else "",
                     )
                 ]
 
@@ -1492,6 +1706,7 @@ def generate_candidates(
                     constraints,
                     str(getattr(archetype, "name", "") or ""),
                 ),
+                trend=str(plan.get("trend", "") or ""),
             )
         )
         _remember_concept(contract.concept)
@@ -1634,6 +1849,8 @@ def contract_to_story_output(
     contract: StoryContract,
     archetype: Any,
     constraints: Any = None,
+    trend_topic: str | None = None,
+    contract_score: float | None = None,
 ) -> StoryOutput:
     """Convert a research-engine contract into the pipeline's ``StoryOutput``.
 
@@ -1641,6 +1858,11 @@ def contract_to_story_output(
     on-screen hook, visual directions and a send trigger. The rest of the
     pipeline (content gates, performance plan, audio, shot planning) still
     speaks ``StoryOutput``, so this is the single bridge between them.
+
+    ``trend_topic`` is the candidate's assigned trend; when supplied it wins
+    over a legacy ``constraints.trend_topic``. ``contract_score`` is the
+    research-engine craft score, attached here so it survives the bridge into
+    selection. Both default to absent so legacy callers keep their behaviour.
 
     Nothing is re-timed here: the subtitle script is proportional to the
     estimated spoken duration and is re-timed again, to the measured narration,
@@ -1716,6 +1938,15 @@ def contract_to_story_output(
         narration,
     )
 
+    # An explicit candidate trend wins; the legacy constraint-level topic is a
+    # fallback only for callers that do not supply one. No topic is invented
+    # when neither is present.
+    effective_trend = (
+        _clean(trend_topic)
+        if trend_topic is not None
+        else _clean(getattr(constraints, "trend_topic", ""))
+    )
+
     story = StoryOutput(
         voice_script=narration,
         subtitle_script=_timed_caption_script(narration, duration),
@@ -1733,9 +1964,7 @@ def contract_to_story_output(
         concrete_detail=concrete_detail,
         concept=_clean(contract.concept),
         audience_promise=_clean(contract.audience_promise),
-        # The trend lock is enforced separately, so an optional constraint-level
-        # topic is the only trend this story claims.
-        trend_topic=_clean(getattr(constraints, "trend_topic", "")),
+        trend_topic=effective_trend,
         visual_beats=visual_beats,
         audio_direction=_clean(contract.audio_direction),
         self_critique=(
@@ -1748,6 +1977,8 @@ def contract_to_story_output(
     # ``on_screen_hook`` is not a StoryOutput field, so it travels as an
     # attached attribute; the caption and QA stages read it with getattr.
     setattr(story, "on_screen_hook", _clean(contract.on_screen_hook) or story.hook_line)
+    if contract_score is not None:
+        setattr(story, "contract_score", float(contract_score))
     return story
 
 

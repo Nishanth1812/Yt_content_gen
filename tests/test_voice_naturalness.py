@@ -15,7 +15,8 @@ def test_add_prosody_preserves_good_text_and_adds_beats():
 
 
 def test_per_scene_and_single_take_paths(monkeypatch, tmp_path):
-    package = {"content_id": "story", "scenes": [{"id": "one", "emotion": "fearful", "narration": "First line."}, {"id": "two", "narration": "Second line."}]}
+    package = {"content_id": "story", "voice": {"provider": "openrouter"}, "scenes": [{"id": "one", "emotion": "fearful", "narration": "First line."}, {"id": "two", "narration": "Second line."}]}
+    monkeypatch.delenv("SIDEPLOT_TTS_PROVIDER", raising=False)
     calls = []
     monkeypatch.setattr(sideplot, "_tts_segment", lambda text, dest, pkg, **kwargs: (calls.append((text, kwargs)) or (tmp_path / "segment.wav", 2.0, True)))
     segments, hits = sideplot._generate_narration(package, tmp_path, force=False)

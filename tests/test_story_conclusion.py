@@ -39,6 +39,19 @@ class StoryConclusionTests(unittest.TestCase):
         self.assertFalse(any("payoff lands" in error for error in result.errors))
         self.assertIsNone(result.metrics["payoff_seconds"])
 
+    def test_three_quotes_each_tagged_said_stay_valid(self):
+        base = _contract()
+        beats = list(base.beats)
+        beats[-1] = replace(
+            beats[-1],
+            text="The keeper said, 'One,' the clerk said, 'Two,' and I said, 'Three.'",
+        )
+        contract = replace(base, beats=tuple(beats), narration=" ".join(b.text for b in beats))
+        result = story_engine.validate_contract(contract)
+        self.assertTrue(result.passed, result.errors)
+        self.assertFalse(any("speaker tags" in warning for warning in result.warnings))
+        self.assertGreaterEqual(story_engine.score_contract(contract), 60.0)
+
     def test_candidates_run_concurrently_and_return_in_plan_order(self):
         calls = []
         def request(prompt, provider):

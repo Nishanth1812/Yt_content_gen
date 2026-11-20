@@ -862,6 +862,105 @@ class SideplotNarrationTests(unittest.TestCase):
         self.assertNotIn("[", request["text"], "an operator's non-v3 model gets plain prose")
 
 
+class BriefNarrationTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory(prefix="brief_elevenlabs_")
+        self.root = Path(self._temp.name)
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    def test_brief_defaults_to_elevenlabs(self):
+        with patch.dict(os.environ, {"SIDEPLOT_TTS_PROVIDER": ""}, clear=False):
+            self.assertEqual(brief_runner._narration_provider(), "elevenlabs")
+        self.assertEqual(brief_runner._narration_model("elevenlabs"), DEFAULT_MODEL)
+        self.assertEqual(brief_runner._narration_model("openrouter"), brief_runner.FISH_MODEL)
+
+    def test_brief_preflight_checks_the_selected_provider_key(self):
+        with patch.dict(
+            os.environ,
+            {"ELEVENLABS_API_KEY": "", "PEXELS_API_KEY": "p", "NVIDIA_API_KEY": "n"},
+            clear=False,
+        ), patch("pipeline.brief_runner.shutil.which", return_value="/ffmpeg"):
+            with self.assertRaisesRegex(RuntimeError, "ELEVENLABS_API_KEY"):
+                brief_runner._preflight("elevenlabs")
+            brief_runner._preflight("openrouter")
+
+    def test_processor_makes_exactly_one_elevenlabs_request(self):
+        processor = AudioProcessor(_processor_config(self.root))
+        processor._music_mood = "tense"
+        calls: list[tuple[str, Path]] = []
+
+        def synthesize(text, output):
+            produced = Path(output)
+            produced.parent.mkdir(parents=True, exist_ok=True)
+            produced.write_bytes(b"fake-mp3")
+            calls.append((text, produced))
+            return TTSResult(
+                path=produced,
+                duration_seconds=3.0,
+                provider="elevenlabs",
+                model=DEFAULT_MODEL,
+            )
+
+        fake_provider = SimpleNamespace(synthesize=synthesize)
+        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "test-key"}, clear=False):
+            with patch(
+                "pipeline.audio.processor.ElevenLabsTTSProvider",
+                return_value=fake_provider,
+            ) as provider_class, patch.object(
+                AudioProcessor,
+                "_canonical_narration",
+                lambda self, source, out_dir, suffix: str(source),
+            ), patch.object(
+                AudioProcessor,
+                "_narration_duration",
+                lambda self, path, fallback: 3.0,
+            ):
+                narration, duration = processor._generate_tts(
+                    "Line one. Line two.",
+                    "story",
+                    10.0,
+                    None,
+                    self.root / "out",
+                    tts_provider="elevenlabs",
+                )
+
+        self.assertEqual(len(calls), 1, "no per-segment retry for ElevenLabs")
+        self.assertEqual(calls[0][0], "Line one. Line two.")
+        self.assertEqual(narration, str(calls[0][1]))
+        self.assertEqual(duration, 3.0)
+        self.assertEqual(provider_class.call_count, 1)
+        self.assertEqual(processor._tts_metadata["tts_provider"], "elevenlabs")
+        self.assertEqual(processor._tts_metadata["tts_model"], DEFAULT_MODEL)
+        self.assertFalse(processor._tts_metadata["fallback_used"])
+        self.assertEqual(processor._tts_calls, 1)
+        self.assertEqual(processor._tts_mode, "single")
+
+    def test_elevenlabs_failure_raises_instead_of_falling_back(self):
+        processor = AudioProcessor(_processor_config(self.root))
+        processor._music_mood = "tense"
+        failing = SimpleNamespace(
+            synthesize=lambda text, output: (_ for _ in ()).throw(
+                RuntimeError("ElevenLabs narration failed: HTTP 401")
+            )
+        )
+        with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "test-key"}, clear=False):
+            with patch(
+                "pipeline.audio.processor.ElevenLabsTTSProvider", return_value=failing
+            ), patch("pipeline.audio.processor.generate_enhanced_audio") as edge_tts:
+                with self.assertRaisesRegex(RuntimeError, "ElevenLabs narration failed"):
+                    processor._generate_tts(
+                        "Line.",
+                        "story",
+                        10.0,
+                        None,
+                        self.root / "out",
+                        tts_provider="elevenlabs",
+                    )
+        edge_tts.assert_not_called()
+
+
 class SideplotPreflightTests(unittest.TestCase):
     def setUp(self):
         self._temp = tempfile.TemporaryDirectory(prefix="sideplot_preflight_")

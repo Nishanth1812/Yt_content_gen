@@ -7,10 +7,33 @@ a structured description and an unchanged payload shape.
 
 import re
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from pipeline.social_metadata import build_social_metadata
+
+class BriefMetadataTxtTests(unittest.TestCase):
+    """The brief path and the upload path must share one metadata heading style."""
+
+    def test_brief_package_uses_house_headings_and_keeps_source_credits(self):
+        from pipeline.brief_runner import _package_metadata
+
+        brief = _brief(topic="the lighthouse keeper",
+                       script="The light went out at 3am and never came back.")
+        sources = [{"title": "Public research", "url": "https://example.org/source"}]
+        with TemporaryDirectory() as folder:
+            final = Path(folder)
+            _package_metadata(brief, sources, final)
+            text = (final / "metadata.txt").read_text(encoding="utf-8")
+
+        for heading in ("YOUTUBE SHORTS", "TITLE", "DESCRIPTION", "TAGS",
+                        "INSTAGRAM REELS", "CAPTION", "HASHTAGS", "ALT TEXT",
+                        "SOURCE / RIGHTS CREDIT"):
+            self.assertIn(heading, text)
+        self.assertIn("Public research", text)
+
 
 STOPWORDS = {
     "and", "with", "that", "what", "your", "about", "this", "from", "they",

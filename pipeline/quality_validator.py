@@ -8,7 +8,11 @@ except ImportError:
     from moviepy.editor import VideoFileClip
 
 from pipeline.story_generator import StoryOutput
-from core.constraints import ContentConstraints, fruit_coherence_issue
+from core.constraints import (
+    ContentConstraints,
+    banned_element_present,
+    fruit_coherence_issue,
+)
 from pipeline.trend_alignment import trend_alignment_passes
 
 
@@ -38,9 +42,8 @@ def validate_story_content(
     """Run cheap deterministic content gates before media rendering."""
     script = (getattr(story_output, "voice_script", "") or "").strip()
     words = len(re.findall(r"\b[\w'-]+\b", script))
-    lowered = script.lower()
     for banned in constraints.banned_elements:
-        if banned.lower() in lowered:
+        if banned_element_present(script, banned):
             return ValidationResult(False, f"Script contains banned element: '{banned}'")
 
     if words < constraints.min_word_count:
@@ -184,11 +187,13 @@ def validate_output(
     closure_phrases = ["happily", "the end", "finally safe", "it was over", "resolved"]
     script_lower = story_output.voice_script.lower()
     for phrase in closure_phrases:
-        if phrase in script_lower:
+        # The shared matcher treats "the end" as banned only when it is a
+        # standalone outro, so "at the end of the hall" stays valid here too.
+        if banned_element_present(script_lower, phrase):
             return ValidationResult(passed=False, reason=f"Script contains closure: '{phrase}'")
     
     for banned in constraints.banned_elements:
-        if banned.lower() in script_lower:
+        if banned_element_present(script_lower, banned):
             return ValidationResult(passed=False, reason=f"Script contains banned element: '{banned}'")
     
     if story_output.subtitle_script:

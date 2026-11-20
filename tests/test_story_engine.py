@@ -625,5 +625,138 @@ class ContractConversionTests(unittest.TestCase):
             story_engine.contract_to_story_output(None, ARCHETYPE, self.constraints)
 
 
+class StoryCraftTests(unittest.TestCase):
+    """Craft guidance and warnings must not turn creative choices into hard failures."""
+
+    def test_prompt_carries_story_craft_rules(self) -> None:
+        prompt = build_story_prompt(ARCHETYPE)
+        for expected in (
+            "STORY CRAFT", "payoff CLOSES", "narrator can read it aloud",
+            "named before", "every account of", "purple prose",
+        ):
+            self.assertIn(expected, prompt)
+
+    def test_question_payoff_is_a_warning_not_a_hard_failure(self) -> None:
+        beats = list(_beats())
+        beats[4] = replace(beats[4], text="But who keeps approving my shifts?")
+        result = validate_contract(_rendered(tuple(beats)))
+        self.assertTrue(result.passed, result.errors)
+        self.assertTrue(any("payoff is a question" in warning for warning in result.warnings))
+
+    def test_worn_phrase_is_a_warning_not_a_hard_failure(self) -> None:
+        beats = list(_beats())
+        beats[0] = replace(
+            beats[0], text="Every account of the banana begins with an open door."
+        )
+        result = validate_contract(_rendered(tuple(beats)))
+        self.assertTrue(result.passed, result.errors)
+        self.assertTrue(any("worn phrase" in warning for warning in result.warnings))
+
+    def test_unattributed_dialogue_is_a_warning(self) -> None:
+        beats = list(_beats())
+        beats[-1] = replace(beats[-1], text="The 'approved' shifts keep coming.")
+        result = validate_contract(_rendered(tuple(beats)))
+        self.assertTrue(result.passed, result.errors)
+        self.assertTrue(any("speaker tags" in warning for warning in result.warnings))
+
+    def test_tagged_dialogue_does_not_warn(self) -> None:
+        beats = list(_beats())
+        beats[-1] = replace(beats[-1], text="The keeper said, 'Approved,' again.")
+        result = validate_contract(_rendered(tuple(beats)))
+        self.assertFalse(any("speaker tags" in warning for warning in result.warnings))
+
+    def test_earned_ending_scores_above_a_dangling_question(self) -> None:
+        beats = list(_beats())
+        beats[4] = replace(beats[4], text="But who keeps approving my shifts?")
+        dangling = _rendered(tuple(beats))
+        self.assertGreater(score_contract(_contract()), score_contract(dangling))
+
+
+class ReviewFindingRegressionTests(unittest.TestCase):
+    """The independent-review findings, pinned against regression."""
+
+    def setUp(self) -> None:
+        story_engine._STORY_CACHE.clear()
+        story_engine._SEEN_CONCEPTS.clear()
+
+    @staticmethod
+    def _three_said_quotes() -> StoryContract:
+        beats = list(_beats())
+        beats[-1] = replace(
+            beats[-1],
+            text="The keeper said, 'One,' the clerk said, 'Two,' and I said, 'Three.'",
+        )
+        return _rendered(tuple(beats))
+
+    def test_score_dimensions_fill_the_zero_to_one_hundred_scale(self) -> None:
+        self.assertEqual(sum(story_engine.SCORE_MAXIMA.values()), 100.0)
+        self.assertLessEqual(score_contract(_contract()), 100.0)
+
+    def test_distinct_tag_words_do_not_hide_repeated_said(self) -> None:
+        contract = self._three_said_quotes()
+        # Three quotes, one tag word repeated three times: the old code counted
+        # distinct words (one) and both warned and docked the craft score.
+        self.assertEqual(story_engine._dialogue_tag_stats(contract.narration), (3, 3))
+        result = validate_contract(contract)
+        self.assertTrue(result.passed, result.errors)
+        self.assertFalse(any("speaker tags" in warning for warning in result.warnings))
+
+        untagged = replace(
+            contract, narration=contract.narration.replace(" said", "")
+        )
+        self.assertEqual(story_engine._dialogue_tag_stats(untagged.narration), (3, 0))
+        self.assertGreater(
+            story_engine._score_craft(contract), story_engine._score_craft(untagged)
+        )
+
+    def test_a_distant_tag_does_not_attribute_a_quote(self) -> None:
+        narration = (
+            "The keeper said, 'Approved.' "
+            + " ".join(f"beat {index}" for index in range(30))
+            + " 'Again.'"
+        )
+        self.assertEqual(story_engine._dialogue_tag_stats(narration), (2, 1))
+
+    def test_restrained_declarative_payoff_is_not_penalized(self) -> None:
+        beats = list(_beats())
+        restrained = replace(
+            beats[4], text="I had quit that job six years before I started."
+        )
+        loud = replace(
+            beats[4], text="I had quit that job six years before I started!"
+        )
+        quiet_contract = _rendered(tuple(beats[:4] + [restrained] + beats[5:]))
+        loud_contract = _rendered(tuple(beats[:4] + [loud] + beats[5:]))
+        self.assertEqual(score_contract(quiet_contract), score_contract(loud_contract))
+
+    def test_actual_generator_prompt_has_one_copy_of_each_rule_block(self) -> None:
+        with mock.patch.object(
+            story_engine, "generate_gemini_text", return_value=json.dumps(_contract().to_dict())
+        ) as fake:
+            generate_candidates(ARCHETYPE, count=1, used_concepts=["a prior concept"])
+        prompt = fake.call_args.args[1]
+        self.assertEqual(prompt.count("STORY CRAFT ("), 1)
+        self.assertEqual(prompt.count("ORIGINALITY (HARD REQUIREMENT)"), 1)
+        self.assertIn("a prior concept", prompt)
+        self.assertIn("DO NOT reuse", prompt)
+
+    def test_noir_follow_me_dialogue_is_not_a_banned_promo(self) -> None:
+        beats = list(_beats())
+        beats[-1] = replace(
+            beats[-1], text="Follow me, he whispered, and the lights went out."
+        )
+        result = validate_contract(_rendered(tuple(beats)))
+        self.assertTrue(result.passed, result.errors)
+
+    def test_platform_follow_me_promo_is_still_banned(self) -> None:
+        beats = list(_beats())
+        beats[-1] = replace(
+            beats[-1], text="Follow me for more before the shift ends."
+        )
+        result = validate_contract(_rendered(tuple(beats)))
+        self.assertFalse(result.passed)
+        self.assertTrue(any("banned phrase" in error for error in result.errors))
+
+
 if __name__ == "__main__":
     unittest.main()

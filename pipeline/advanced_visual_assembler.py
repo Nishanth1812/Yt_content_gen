@@ -1851,7 +1851,7 @@ def assemble_advanced_video(
     """
     from moviepy.editor import (
         VideoFileClip, AudioFileClip, CompositeVideoClip,
-        concatenate_videoclips
+        concatenate_videoclips, vfx
     )
     from core.config import PipelineConfig
     from pipeline.encoding import choose_encoder, detect_encoder_names
@@ -2028,13 +2028,23 @@ def assemble_advanced_video(
         base_clip = concatenate_videoclips(processed_clips, method="compose", padding=transition_padding)
         if base_clip.duration > duration:
             base_clip = base_clip.subclip(0, duration)
+        elif base_clip.duration < duration:
+            base_clip = base_clip.fx(
+                vfx.freeze,
+                t=max(0.0, base_clip.duration - 1.0 / target_fps),
+                freeze_duration=duration - base_clip.duration,
+            )
     
     print_progress("Applying VIRAL effects (hook zoom + drift)", 4)
     
     # Determine zoom drift direction for variety
     zoom_in_direction = random.choice([True, False])
     clip_duration = duration
-    hook_overlay = create_hook_text_overlay(story_output, archetype_name, (target_width, target_height))
+    hook_overlay = (
+        None
+        if getattr(story_output, "precise_caption_timing", False)
+        else create_hook_text_overlay(story_output, archetype_name, (target_width, target_height))
+    )
     interrupt_times = []
     interrupt_base_times = pacing_preset.get("pattern_interrupt_base_times",
                                               VIRAL_CONFIG["pattern_interrupt_base_times"])
@@ -2147,6 +2157,12 @@ def assemble_advanced_video(
         return result
     
     base_clip = base_clip.fl(add_viral_effects)
+    final_hold = 1.0
+    base_clip = base_clip.fx(
+        vfx.freeze,
+        t=max(0.0, duration - 1.0 / target_fps),
+        freeze_duration=final_hold,
+    )
     
     # Ensure clip properties
     base_clip.duration = float(duration)
@@ -2160,7 +2176,7 @@ def assemble_advanced_video(
     
     # Composite with explicit size
     final = CompositeVideoClip([base_clip] + subtitle_clips, size=(target_width, target_height))
-    final.duration = float(duration)
+    final.duration = float(duration + final_hold)
     final.fps = float(target_fps)
     
     # Add audio

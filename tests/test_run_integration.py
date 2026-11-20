@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from core.archetypes import ARCHETYPES
 from core.constraints import CONSTRAINTS
@@ -224,6 +225,92 @@ class UsedConceptStoreTests(unittest.TestCase):
                 [item.casefold() for item in run_pipeline.load_used_concepts(paths)],
                 ["the banana tribunal", "the pineapple audit"],
             )
+
+
+class CraftScoreSelectionTests(unittest.TestCase):
+    """The craft score breaks ties without replacing the established ranking."""
+
+    @staticmethod
+    def _audit(score, alignment=1.0):
+        return SimpleNamespace(score=score, metrics={"trend_alignment": alignment})
+
+    def test_craft_score_breaks_a_viral_and_trend_tie(self):
+        weaker = SimpleNamespace(contract_score=40.0)
+        stronger = SimpleNamespace(contract_score=80.0)
+        best, audit, ordered = run_pipeline._reselect_with_craft_tiebreak(
+            [
+                (weaker, self._audit(72.0)),
+                (stronger, self._audit(72.0)),
+            ]
+        )
+        self.assertIs(best, stronger)
+        self.assertIs(ordered[0][0], stronger)
+
+    def test_viral_score_still_outranks_a_higher_craft_score(self):
+        winner = SimpleNamespace(contract_score=10.0)
+        craftier = SimpleNamespace(contract_score=95.0)
+        best, _, _ = run_pipeline._reselect_with_craft_tiebreak(
+            [
+                (winner, self._audit(80.0)),
+                (craftier, self._audit(70.0)),
+            ]
+        )
+        self.assertIs(best, winner)
+
+    def test_trend_alignment_stays_the_primary_key(self):
+        aligned = SimpleNamespace(contract_score=10.0)
+        off_topic = SimpleNamespace(contract_score=99.0)
+        best, _, _ = run_pipeline._reselect_with_craft_tiebreak(
+            [
+                (aligned, self._audit(60.0, alignment=1.0)),
+                (off_topic, self._audit(95.0, alignment=0.0)),
+            ]
+        )
+        self.assertIs(best, aligned)
+
+    def test_lanes_without_a_craft_score_keep_their_existing_order(self):
+        first = SimpleNamespace(hook_line="first")
+        second = SimpleNamespace(hook_line="second")
+        best, _, ordered = run_pipeline._reselect_with_craft_tiebreak(
+            [
+                (first, self._audit(75.0)),
+                (second, self._audit(70.0)),
+            ]
+        )
+        self.assertIs(best, first)
+        self.assertFalse(any(hasattr(story, "contract_score") for story, _ in ordered))
+
+        # Exactly tied viral scores keep the caller's order (stable fallback).
+        best, _, _ = run_pipeline._reselect_with_craft_tiebreak(
+            [
+                (first, self._audit(70.0)),
+                (second, self._audit(70.0)),
+            ]
+        )
+        self.assertIs(best, first)
+
+    def test_engine_candidates_carry_the_contract_score_into_selection(self):
+        from pipeline import story_engine
+
+        contract = _contract()
+        candidate = story_engine.StoryCandidate(
+            contract=contract,
+            score=68.5,
+            quality=story_engine.validate_contract(contract, CONSTRAINTS),
+        )
+        passed = SimpleNamespace(passed=True, reason="")
+        with mock.patch.object(
+            story_engine, "generate_candidates", return_value=[candidate]
+        ), mock.patch.object(
+            run_pipeline, "validate_story_content", return_value=passed
+        ):
+            stories, rejected = run_pipeline.generate_story_engine_candidates(
+                FRUIT_ARCHETYPE, CONSTRAINTS, ["office signage"], 1, "gemini"
+            )
+
+        self.assertEqual(len(stories), 1)
+        self.assertEqual(rejected, [])
+        self.assertEqual(getattr(stories[0], "contract_score", None), 68.5)
 
 
 if __name__ == "__main__":
