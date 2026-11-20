@@ -39,10 +39,13 @@ from pipeline.sideplot_package import load_package
 
 
 #: The whole-script ElevenLabs take is the only paid narration request, so one
-#: narrator identity serves every scene. A story's tone is carried by a single
-#: documented voice setting (stability) chosen from its dominant scene emotion,
-#: plus the script's own punctuation. No provider emotion tag is ever sent:
-#: eleven_flash_v2_5 reads bracketed markup aloud.
+#: narrator identity serves every scene. New packages use the user-selected Lily
+#: voice on eleven_v3, whose supported inline directives carry the story's tone;
+#: the voice settings then stay fixed. Legacy/non-v3 models get no bracketed
+#: markup at all (Flash would read it aloud) and keep the older story-based
+#: stability leaning *and* the pre-change service defaults, so their paid cache
+#: entries resolve identically. The profile split itself lives in the TTS
+#: module, keyed on the resolved model, not in this per-story leaning table.
 _DELIVERY_STABILITY = {
     "calm": 0.45,
     "neutral": 0.45,
@@ -249,6 +252,99 @@ def _add_prosody(text: str) -> str:
     return " ".join(parts)
 
 
+#: ElevenLabs v3 directives for the user-selected rising-tension take, anchored
+#: to the story's own beat purposes so delivery follows the script's arc. These
+#: are inline v3 markup and are never sent to any other model or provider.
+_V3_BEAT_TAGS: dict[str, tuple[str, ...]] = {
+    "hook": ("dramatic", "tense"),
+    "setup": (),
+    "escalation": ("emphasis",),
+    "turn": ("emphasis",),
+    "reveal": ("dramatic pause",),
+    "reframe": (),
+    "payoff": ("dramatic pause",),
+}
+
+
+def _v3_delivery_tags(package: dict[str, Any]) -> list[str]:
+    """Directives this story *would* use, in beat order, with overrides honoured.
+
+    This describes the beat map only. Run reports use :func:`_submitted_directives`
+    instead, because the text actually sent can be untagged (a substituted
+    script, disabled tags or a non-v3 model) even when this map is populated.
+    """
+    explicit = (package.get("voice") or {}).get("tags")
+    if isinstance(explicit, str):
+        explicit = [explicit]
+    if explicit is not None:
+        if not isinstance(explicit, (list, tuple)):
+            return []
+        return [str(tag).strip() for tag in explicit if str(tag).strip()]
+    tags: list[str] = []
+    for scene in package.get("scenes", []):
+        for tag in _V3_BEAT_TAGS.get(str(scene.get("purpose", "")).casefold(), ()):
+            if tag not in tags:
+                tags.append(tag)
+    return tags
+
+
+def _submitted_directives(package: dict[str, Any], narrator: Any) -> list[str]:
+    """The exact v3 directives in the text this package sends to ElevenLabs.
+
+    Provenance must describe what was actually submitted, not a set inferred
+    from beat purposes: the submitted script is rebuilt the same way
+    :func:`_generate_narration` builds it, and non-v3 models are reported with
+    no directives at all. This keeps per-beat controls honest.
+    """
+    from pipeline.audio.elevenlabs_tts import supports_emotion_tags
+
+    if not supports_emotion_tags(narrator.model):
+        return []
+    script = " ".join(str(scene.get("narration", "")) for scene in package.get("scenes", []))
+    return re.findall(r"\[[^\[\]]+\]", _elevenlabs_spoken_text(package, script, narrator))
+
+
+def _elevenlabs_spoken_text(package: dict[str, Any], script: str, config: Any) -> str:
+    """The exact text sent to ElevenLabs, carrying v3 directives only when supported.
+
+    Captions, ``script.txt`` and word-timing stay on the clean scene narration.
+    Only this request string is tagged; the provider hashes this same string
+    into both the cache key and the cache metadata, so a tagged take can never
+    be confused with an untagged one or with the caption script.
+    """
+    from pipeline.audio.elevenlabs_tts import (
+        format_emotion_tags,
+        supports_emotion_tags,
+        with_emotion_tags,
+    )
+
+    plain = _add_prosody(script)
+    if not supports_emotion_tags(config.model):
+        return plain
+
+    explicit = (package.get("voice") or {}).get("tags")
+    if explicit is not None:
+        # An explicit package/operator list is a flat prefix, mirroring the A/B
+        # sample's submitted text. An empty list (or any non-list) disables tags.
+        if isinstance(explicit, str):
+            explicit = [explicit]
+        return with_emotion_tags(plain, config.model, explicit)
+
+    scenes = package.get("scenes", [])
+    if " ".join(str(scene.get("narration", "")) for scene in scenes) != script:
+        # No reliable beat map for a substituted script: keep the clean prose.
+        return plain
+    used: set[str] = set()
+    parts: list[str] = []
+    for scene in scenes:
+        candidates = _V3_BEAT_TAGS.get(str(scene.get("purpose", "")).casefold(), ())
+        fresh = [tag for tag in candidates if tag not in used]
+        used.update(fresh)
+        narration = _add_prosody(str(scene.get("narration", "")))
+        parts.append(f"{format_emotion_tags(fresh)} {narration}" if fresh else narration)
+    return " ".join(parts) if parts else plain
+
+
 def _reference_audio(package: dict[str, Any], configured: str) -> str:
     voice_cfg = package.get("voice", {})
     if voice_cfg.get("resolved_reference_audio"):
@@ -290,7 +386,9 @@ def _narration_model(package: dict[str, Any], provider: str) -> str:
     if provider == "elevenlabs":
         from pipeline.audio.elevenlabs_tts import ElevenLabsTTSConfig
 
-        return ElevenLabsTTSConfig.from_env().model
+        # The report must name the model the Sideplot route really requests,
+        # not the generic provider default used by brief/other callers.
+        return ElevenLabsTTSConfig.for_sideplot_narration().model
     if provider == "openrouter":
         from pipeline.audio.openrouter_tts import OpenRouterTTSConfig
 
@@ -306,7 +404,7 @@ def _delivery_stability(package: dict[str, Any]) -> float:
     re-roll the whole performance. It stays within one narrator identity and is
     a documented ElevenLabs voice setting, not a claim about measured emotion.
     """
-    from pipeline.audio.elevenlabs_tts import SIDEPLOT_NARRATOR_STABILITY
+    from pipeline.audio.elevenlabs_tts import LEGACY_NARRATOR_STABILITY
 
     counts: Counter[str] = Counter()
     for scene in package.get("scenes", []):
@@ -322,7 +420,9 @@ def _delivery_stability(package: dict[str, Any]) -> float:
     for word in [*ranked, *style_words]:
         if word in _DELIVERY_STABILITY:
             return _DELIVERY_STABILITY[word]
-    return SIDEPLOT_NARRATOR_STABILITY
+    # Neutral fallback for a legacy/non-v3 narrator; v3 packages never reach
+    # this path (their stability comes from the fixed Lily profile).
+    return LEGACY_NARRATOR_STABILITY
 
 
 def _configured_number(value: Any, cast: Any) -> float | int | None:
@@ -335,9 +435,26 @@ def _configured_number(value: Any, cast: Any) -> float | int | None:
         return None
 
 
+def _configured_bool(value: Any) -> bool | None:
+    """Parse an explicit package boolean, or None when it is absent/invalid."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return None
+
+
 def _elevenlabs_config(package: dict[str, Any]) -> Any:
     """The one narrator config used for synthesis and for the run report."""
-    from pipeline.audio.elevenlabs_tts import ElevenLabsTTSConfig
+    from pipeline.audio.elevenlabs_tts import (
+        ElevenLabsTTSConfig,
+        supports_emotion_tags,
+    )
 
     voice = package.get("voice") or {}
     overrides = {
@@ -345,11 +462,21 @@ def _elevenlabs_config(package: dict[str, Any]) -> Any:
         for field in ("voice_id", "model", "output_format")
         if isinstance(voice.get(field), str) and str(voice[field]).strip()
     }
+    # v3 carries story tone in supported inline directives, so the user-selected
+    # Lily settings stay fixed. Legacy/non-v3 models keep the older story-based
+    # stability leaning, which is their only supported expressive control; the
+    # remaining defaults are selected by the resolved model inside the TTS
+    # config so their cache keys stay identical to the pre-change request.
+    resolved_model = ElevenLabsTTSConfig.for_sideplot_narration(**overrides).model
+    story_stability = (
+        None if supports_emotion_tags(resolved_model) else _delivery_stability(package)
+    )
     return ElevenLabsTTSConfig.for_sideplot_narration(
         **overrides,
         stability=_configured_number(voice.get("stability"), float),
-        story_stability=_delivery_stability(package),
+        story_stability=story_stability,
         similarity_boost=_configured_number(voice.get("similarity_boost"), float),
+        use_speaker_boost=_configured_bool(voice.get("use_speaker_boost")),
         seed=_configured_number(voice.get("seed"), int),
     )
 
@@ -378,14 +505,17 @@ def _elevenlabs_segment(text: str, destination: Path, package: dict[str, Any]) -
     """One ElevenLabs request, cached in the provider's shared narration cache.
 
     ``force`` deliberately does not reach this path: a re-render must reuse the
-    paid narration instead of buying it again. No Fish delivery tags are sent
-    (Flash would read them aloud); only punctuation-based prosody is applied.
+    paid narration instead of buying it again. v3 gets bracketed delivery
+    directives at story beats; every other model gets plain prose only, so
+    Flash and non-ElevenLabs providers can never read markup aloud.
     """
     from pipeline.audio.elevenlabs_tts import ElevenLabsTTSProvider, elevenlabs_key
 
     config = _elevenlabs_config(package)
     provider = ElevenLabsTTSProvider(api_key=elevenlabs_key(), config=config)
-    result = provider.synthesize(_add_prosody(text), destination / "narration")
+    result = provider.synthesize(
+        _elevenlabs_spoken_text(package, text, config), destination / "narration"
+    )
     return result.path, result.duration_seconds, provider.cache_hit
 
 
@@ -1563,6 +1693,9 @@ def run_sideplot(
                 "model": narrator.model,
                 "voice_settings": narrator.voice_settings(),
                 "seed": narrator.seed,
+                # Provenance: only the directives actually present in the text
+                # that was submitted (and paid for), not a beat-map inference.
+                "delivery_tags": _submitted_directives(package, narrator),
             }
         scenes, duration = _timeline(package, narration)
         if abs(duration - float(package["target_duration"])) > 3:

@@ -23,9 +23,9 @@ from typing import Any, Mapping, Sequence
 from core.config import SIDELPLOT_PROFILE, PipelineConfig, SideplotProfile
 from pipeline.artifacts import atomic_write_json, atomic_write_text, slugify
 from pipeline.audio.elevenlabs_tts import (
-    DEFAULT_MODEL as ELEVENLABS_DEFAULT_MODEL,
     DEFAULT_OUTPUT_FORMAT as ELEVENLABS_DEFAULT_OUTPUT_FORMAT,
-    DEFAULT_VOICE_ID as ELEVENLABS_DEFAULT_VOICE_ID,
+    SIDEPLOT_NARRATOR_MODEL,
+    SIDEPLOT_NARRATOR_VOICE_ID,
 )
 from pipeline.sideplot_assets import (
     ResolvedAsset,
@@ -733,10 +733,16 @@ def _build_package(
         "platforms": list(applied["overrides"].get("platforms", ["instagram_reels", "youtube_shorts"])),
         "target_duration": plan.target_duration,
         "format": {"resolution": f"{profile.width}x{profile.height}", "fps": profile.fps, "look": applied["overrides"].get("look", "noir" if is_fiction else "cinematic")},
+        # Scope: only NEW packages bake the user-selected Lily/v3 identity in.
+        # Delivery settings and the legacy fallback live in the TTS config,
+        # keyed on the resolved model, so older packages that already carry
+        # George/Flash keep their exact request and paid cache entries. Leaving
+        # the identity here (rather than in a global default) is what preserves
+        # operator env overrides on packages without an explicit voice block.
         "voice": {
             "provider": "elevenlabs",
-            "voice_id": ELEVENLABS_DEFAULT_VOICE_ID,
-            "model": ELEVENLABS_DEFAULT_MODEL,
+            "voice_id": SIDEPLOT_NARRATOR_VOICE_ID,
+            "model": SIDEPLOT_NARRATOR_MODEL,
             "output_format": ELEVENLABS_DEFAULT_OUTPUT_FORMAT,
             "style": applied["overrides"].get("voice_style", "calm documentary narration"),
         },
@@ -759,7 +765,16 @@ def _build_package(
         "metadata": metadata,
     }
     if isinstance(voice_override, Mapping):
-        package["voice"].update({key: value for key, value in voice_override.items() if isinstance(value, str)})
+        # String overrides keep their old behaviour. Typed v3 overrides
+        # (``tags`` as a list, ``use_speaker_boost`` as a bool) must survive the
+        # build too, otherwise an operator could not override the new profile.
+        for key, value in voice_override.items():
+            if isinstance(value, str):
+                package["voice"][key] = value
+            elif key == "tags" and isinstance(value, (list, tuple)):
+                package["voice"][key] = [str(tag) for tag in value]
+            elif key == "use_speaker_boost" and isinstance(value, bool):
+                package["voice"][key] = value
     hook_text = applied["overrides"].get("hook_text") or plan.hook_overlay
     if hook_text:
         package["hook"] = {"narration": scene_specs[0]["narration"], "overlay_text": str(hook_text)}

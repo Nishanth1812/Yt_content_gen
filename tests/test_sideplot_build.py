@@ -8,6 +8,12 @@ from unittest.mock import patch
 
 from PIL import Image
 
+from pipeline.audio.elevenlabs_tts import (
+    DEFAULT_MODEL as GENERIC_MODEL,
+    DEFAULT_VOICE_ID as GENERIC_VOICE_ID,
+    SIDEPLOT_NARRATOR_MODEL,
+    SIDEPLOT_NARRATOR_VOICE_ID,
+)
 from pipeline.sideplot_assets import AssetCandidate
 from pipeline.sideplot_build import build_from_script
 from pipeline.sideplot_feedback import unavailable
@@ -167,6 +173,45 @@ class ScriptBuildTests(unittest.TestCase):
             spoken = " ".join(scene["narration"] for scene in package["scenes"])
             self.assertIn("You can literally tune in and hear it.", spoken)
             self.assertEqual(package["scenes"][0]["narration"], SCRIPT.split("\n")[0].strip())
+
+    def test_new_packages_get_the_selected_lily_v3_narrator(self):
+        with tempfile.TemporaryDirectory() as raw:
+            result, _ = self._build(Path(raw))
+            package = json.loads(result.package_path.read_text(encoding="utf-8"))
+            voice = package["voice"]
+            self.assertEqual(voice["provider"], "elevenlabs")
+            self.assertEqual(voice["voice_id"], SIDEPLOT_NARRATOR_VOICE_ID)
+            self.assertEqual(voice["model"], SIDEPLOT_NARRATOR_MODEL)
+            # Directives are derived at render time from the story beats; the
+            # stored narration stays clean for captions and script.txt.
+            self.assertNotIn("tags", voice)
+            spoken = " ".join(scene["narration"] for scene in package["scenes"])
+            self.assertNotIn("[", spoken)
+            # Delivery settings are NOT baked here: the TTS layer selects the
+            # Lily profile from the resolved v3 model, so legacy packages with
+            # George/Flash keep their own settings and cache keys.
+            for key in ("stability", "similarity_boost", "use_speaker_boost", "seed"):
+                self.assertNotIn(key, voice)
+
+    def test_explicit_voice_override_in_overrides_json_is_honoured(self):
+        with tempfile.TemporaryDirectory() as raw:
+            result, _ = self._build(
+                Path(raw),
+                overrides={
+                    "voice": {
+                        "voice_id": GENERIC_VOICE_ID,
+                        "model": GENERIC_MODEL,
+                        "tags": ["emphasis"],
+                        "use_speaker_boost": False,
+                    }
+                },
+            )
+            package = json.loads(result.package_path.read_text(encoding="utf-8"))
+            voice = package["voice"]
+            self.assertEqual(voice["voice_id"], GENERIC_VOICE_ID)
+            self.assertEqual(voice["model"], GENERIC_MODEL)
+            self.assertEqual(voice["tags"], ["emphasis"])
+            self.assertIs(voice["use_speaker_boost"], False)
 
     def test_sound_design_stays_under_the_narration(self):
         with tempfile.TemporaryDirectory() as raw:

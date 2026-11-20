@@ -6,7 +6,17 @@ from unittest.mock import patch
 from pydub import AudioSegment, generators
 from pydub.effects import compress_dynamic_range
 
-from pipeline.sideplot_runner import _compress_narration, _mix_audio, _split_narration
+from pipeline.audio.elevenlabs_tts import (
+    SIDEPLOT_NARRATOR_MODEL,
+    SIDEPLOT_NARRATOR_VOICE_ID,
+    ElevenLabsTTSConfig,
+)
+from pipeline.sideplot_runner import (
+    _compress_narration,
+    _elevenlabs_spoken_text,
+    _mix_audio,
+    _split_narration,
+)
 
 
 class SideplotAudioTests(unittest.TestCase):
@@ -52,6 +62,41 @@ class SideplotAudioTests(unittest.TestCase):
                     reference = compress_dynamic_range(signal, **option)
                     accelerated = _compress_narration(signal, **option)
                     self.assertEqual(reference._data, accelerated._data)
+
+    def test_v3_directives_are_added_only_to_the_spoken_request(self):
+        package = {
+            "voice": {},
+            "scenes": [
+                {"id": "s1", "narration": "The dock was empty.", "purpose": "hook"},
+                {"id": "s2", "narration": "Then it wasn't.", "purpose": "payoff"},
+            ],
+        }
+        script = " ".join(scene["narration"] for scene in package["scenes"])
+        v3 = ElevenLabsTTSConfig(
+            voice_id=SIDEPLOT_NARRATOR_VOICE_ID, model=SIDEPLOT_NARRATOR_MODEL
+        )
+        flash = ElevenLabsTTSConfig(model="eleven_flash_v2_5")
+
+        spoken = _elevenlabs_spoken_text(package, script, v3)
+        plain = _elevenlabs_spoken_text(package, script, flash)
+
+        self.assertIn("[dramatic]", spoken)
+        self.assertIn("[dramatic pause]", spoken)
+        self.assertNotIn("[", plain, "non-v3 models must never see markup")
+        # Timing, slicing and captions keep the clean script, not the tags.
+        self.assertNotIn("[", script)
+        self.assertTrue(all("[" not in scene["narration"] for scene in package["scenes"]))
+
+    def test_explicit_tags_never_leak_to_flash(self):
+        """Even a package carrying v3 tags is stripped for a non-v3 model."""
+        package = {
+            "voice": {"tags": ["dramatic", "emphasis"]},
+            "scenes": [{"id": "s1", "narration": "One.", "purpose": "hook"}],
+        }
+        flash = ElevenLabsTTSConfig(model="eleven_flash_v2_5")
+        v3 = ElevenLabsTTSConfig(model=SIDEPLOT_NARRATOR_MODEL)
+        self.assertNotIn("[", _elevenlabs_spoken_text(package, "One.", flash))
+        self.assertIn("[dramatic]", _elevenlabs_spoken_text(package, "One.", v3))
 
     def test_silence_event_mutes_source_bed_but_keeps_narration(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -15,6 +15,26 @@ request seed: the seed is a provider hint that can bias a new take toward a
 stable delivery, but ElevenLabs does not promise identical audio for two
 separate requests, even with the same seed.
 
+Inline delivery directives (``[dramatic]``, ``[tense]``, ``[emphasis]``,
+``[dramatic pause]``) are an ElevenLabs v3 feature. The Sideplot runner adds
+them only when the resolved model actually supports them; the tagged text is
+then the text that is hashed into the cache key and written to the cache
+metadata. Generic callers pass their own text and are never given directives,
+and non-v3 models never receive bracketed markup that could be read aloud.
+
+The new narrator profile is scoped by the resolved model: only a v3 model can
+carry story tone in those inline directives, so only it gets the fixed Lily
+voice settings. Every other model (including the legacy Flash default) keeps
+the exact pre-change delivery values, so older George/Flash packages and their
+already-paid cache entries resolve byte-for-byte identically. Precedence is
+explicit package value > explicit operator ``ELEVENLABS_TTS_*`` env value >
+story leaning (legacy/non-v3 only) > profile default. New Sideplot packages
+bake the Lily identity into their ``voice`` block, so a generic operator env
+voice/model override never silently redirects them; that matches the pre-change
+behaviour, where packages always carried their own explicit identity. Operators
+who want a different narrator set the package's ``voice`` block (or the scoped
+env vars on a package that has none).
+
 The key is read from ``ELEVENLABS_API_KEY`` (``.env`` is loaded through
 ``python-dotenv``); this module never reads, prints or embeds the key.
 """
@@ -24,6 +44,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import uuid
 from dataclasses import dataclass
@@ -44,18 +65,35 @@ DEFAULT_MODEL = "eleven_flash_v2_5"
 DEFAULT_OUTPUT_FORMAT = "mp3_44100_128"
 DEFAULT_TIMEOUT_SECONDS = 120.0
 
-#: One recognisable narrator for every Sideplot video. These are the documented
-#: ElevenLabs synthesis controls this model actually honours — the pre-made
-#: voice and model above, plus voice settings and a request seed. Keeping them
-#: in one place means an unset field cannot silently change the request shape.
+#: One recognisable narrator for every NEW Sideplot package: the user-selected
+#: 2026-11-20 A/B sample (Lily, eleven_v3, rising-tension directives). The
+#: generic defaults above are deliberately untouched so brief videos, older
+#: packages that already carry an explicit voice, and any other TTS caller keep
+#: their exact request shape and cache entries.
 #: The seed is a provider hint, not a determinism guarantee: a brand-new paid
 #: request may still differ, so identical bytes are guaranteed by the cache
-#: below, not by the seed. Slightly lower stability gives a more expressive
-#: delivery; a high similarity boost holds it to the same voice identity. They
-#: are delivery controls only: they do not prove or measure any emotion.
-SIDEPLOT_NARRATOR_STABILITY = 0.45
-SIDEPLOT_NARRATOR_SIMILARITY_BOOST = 0.75
-SIDEPLOT_NARRATOR_SEED = 20261120
+#: below, not by the seed. These are delivery controls only: they do not prove
+#: or measure any emotion. Model-supported inline directives carry story tone.
+SIDEPLOT_NARRATOR_VOICE_ID = "pFZP5JQG7iQjIQuC4Bku"  # Lily - Velvety Actress
+SIDEPLOT_NARRATOR_MODEL = "eleven_v3"
+SIDEPLOT_NARRATOR_STABILITY = 0.42
+SIDEPLOT_NARRATOR_SIMILARITY_BOOST = 0.78
+SIDEPLOT_NARRATOR_USE_SPEAKER_BOOST = True
+SIDEPLOT_NARRATOR_SEED = 20261121
+
+#: The pre-change narrator delivery, kept verbatim so an older George/Flash
+#: package (or any explicitly chosen non-v3 model) resolves to the exact same
+#: request and cache key. Only a v3 model gets the Lily profile above; its
+#: inline directives carry story tone, whereas Flash has no such control and
+#: must keep the old leaning. ``use_speaker_boost`` did not exist in the legacy
+#: request, so its default is ``None`` (the field is omitted entirely).
+LEGACY_NARRATOR_STABILITY = 0.45
+LEGACY_NARRATOR_SIMILARITY_BOOST = 0.75
+LEGACY_NARRATOR_SEED = 20261120
+
+#: The only model that understands ElevenLabs inline emotion directives. Every
+#: other model (including the generic Flash default) gets plain prose.
+V3_MODEL = "eleven_v3"
 
 CACHE_ENV_VAR = "ELEVENLABS_TTS_CACHE_DIR"
 #: Long enough for one whole-script request, short enough to fail a wedged run.
@@ -127,6 +165,49 @@ def _optional_int(name: str) -> int | None:
         return None
 
 
+def _env_override(name: str) -> str:
+    """An explicitly set env value, or '' when the operator did not set it.
+
+    ``from_env`` folds an unset voice/model into the generic provider defaults,
+    which cannot be told apart from an explicit choice. The Sideplot route reads
+    the raw value so an operator override still wins without changing those
+    generic defaults.
+    """
+    _load_env()
+    return str(os.getenv(name, "") or "").strip()
+
+
+def supports_emotion_tags(model: str | None) -> bool:
+    """Whether the resolved model understands bracketed v3 delivery tags."""
+    return str(model or "").strip().casefold() == V3_MODEL
+
+
+def format_emotion_tags(tags: Any) -> str:
+    """Render tags as de-duplicated bracketed directives, e.g. [dramatic] [tense].
+
+    Non-sequences and empty entries are dropped, so malformed package data can
+    never put a stray bracket into the spoken text.
+    """
+    if isinstance(tags, (str, bytes)) or not isinstance(tags, (list, tuple)):
+        return ""
+    rendered: list[str] = []
+    seen: set[str] = set()
+    for tag in tags:
+        clean = str(tag).strip().strip("[]").strip().casefold()
+        if clean and clean not in seen:
+            seen.add(clean)
+            rendered.append(f"[{clean}]")
+    return " ".join(rendered)
+
+
+def with_emotion_tags(text: str, model: str | None, tags: Any) -> str:
+    """Prefix text with v3 directives only when the model supports them."""
+    prefix = format_emotion_tags(tags)
+    if not prefix or not supports_emotion_tags(model):
+        return text
+    return f"{prefix} {text}"
+
+
 @dataclass(frozen=True)
 class ElevenLabsTTSConfig:
     """Every synthesis setting that changes the returned audio."""
@@ -193,19 +274,42 @@ class ElevenLabsTTSConfig:
         stability: float | None = None,
         story_stability: float | None = None,
         similarity_boost: float | None = None,
+        use_speaker_boost: bool | None = None,
         seed: int | None = None,
     ) -> "ElevenLabsTTSConfig":
-        """The single Sideplot narrator, with operator and package overrides.
+        """The Sideplot narrator, with package, operator and profile precedence.
 
-        ``stability``/``similarity_boost``/``seed`` are explicit package values;
-        ``story_stability`` is the runner's delivery leaning for this story. The
-        precedence is package value > operator env > story leaning > the stable
-        narrator default, so an operator's explicit env choice is never undone
-        by an inferred setting. None of these are provider emotion tags: Flash
-        reads bracketed markup aloud, so story delivery comes from the supported
-        voice settings and the script's own punctuation, never from a tag.
+        ``stability``/``similarity_boost``/``use_speaker_boost``/``seed`` are
+        explicit package values; ``story_stability`` is the runner's legacy
+        delivery leaning, passed only for non-v3 models (v3 carries story tone
+        in supported inline directives). Precedence is package value > explicit
+        operator env value > story leaning > profile default. The profile is
+        chosen by the resolved model: Lily/v3 for v3, the pre-change values for
+        every other model so a legacy George/Flash package keeps its paid cache
+        entry. An explicit operator choice is never undone by an inferred one.
+
+        ``from_env`` folds an unset voice/model into the generic defaults, so
+        the raw env values are read here to tell "operator chose a voice/model"
+        apart from "no choice made" without altering any generic caller. A
+        voice-only env override keeps the v3 Sideplot model (and its profile);
+        set ``ELEVENLABS_TTS_MODEL`` as well to opt into the legacy delivery.
         """
         env = cls.from_env()
+        env_voice = _env_override("ELEVENLABS_TTS_VOICE_ID")
+        env_model = _env_override("ELEVENLABS_TTS_MODEL")
+        env_format = _env_override("ELEVENLABS_TTS_OUTPUT_FORMAT")
+        resolved_model = model or env_model or SIDEPLOT_NARRATOR_MODEL
+        lily = supports_emotion_tags(resolved_model)
+        default_stability = (
+            SIDEPLOT_NARRATOR_STABILITY if lily else LEGACY_NARRATOR_STABILITY
+        )
+        default_similarity = (
+            SIDEPLOT_NARRATOR_SIMILARITY_BOOST
+            if lily
+            else LEGACY_NARRATOR_SIMILARITY_BOOST
+        )
+        default_boost = SIDEPLOT_NARRATOR_USE_SPEAKER_BOOST if lily else None
+        default_seed = SIDEPLOT_NARRATOR_SEED if lily else LEGACY_NARRATOR_SEED
         resolved_stability = (
             stability
             if stability is not None
@@ -215,14 +319,14 @@ class ElevenLabsTTSConfig:
                 else (
                     story_stability
                     if story_stability is not None
-                    else SIDEPLOT_NARRATOR_STABILITY
+                    else default_stability
                 )
             )
         )
         return cls(
-            voice_id=voice_id or env.voice_id,
-            model=model or env.model,
-            output_format=output_format or env.output_format,
+            voice_id=voice_id or env_voice or SIDEPLOT_NARRATOR_VOICE_ID,
+            model=resolved_model,
+            output_format=output_format or env_format or env.output_format,
             stability=resolved_stability,
             similarity_boost=(
                 similarity_boost
@@ -230,16 +334,24 @@ class ElevenLabsTTSConfig:
                 else (
                     env.similarity_boost
                     if env.similarity_boost is not None
-                    else SIDEPLOT_NARRATOR_SIMILARITY_BOOST
+                    else default_similarity
                 )
             ),
-            use_speaker_boost=env.use_speaker_boost,
+            use_speaker_boost=(
+                use_speaker_boost
+                if use_speaker_boost is not None
+                else (
+                    env.use_speaker_boost
+                    if env.use_speaker_boost is not None
+                    else default_boost
+                )
+            ),
             language_code=env.language_code,
             apply_text_normalization=env.apply_text_normalization,
             seed=(
                 seed
                 if seed is not None
-                else (env.seed if env.seed is not None else SIDEPLOT_NARRATOR_SEED)
+                else (env.seed if env.seed is not None else default_seed)
             ),
             timeout_seconds=env.timeout_seconds,
         )
@@ -374,7 +486,11 @@ class ElevenLabsTTSProvider:
                 {
                     "cache_version": CACHE_VERSION,
                     "provider": "elevenlabs",
+                    # Provenance records exactly what was submitted, including
+                    # any v3 directives, so a tagged take can never be mistaken
+                    # for the clean caption script or an untagged request.
                     "text": text,
+                    "directives": re.findall(r"\[[^\[\]]+\]", text),
                     "characters": len(text),
                     "duration_seconds": duration,
                     **self.config.synthesis_settings(),
