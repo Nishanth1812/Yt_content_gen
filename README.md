@@ -1,213 +1,270 @@
 # YT Content Generator
 
-This repository generates, validates, renders, and packages vertical Shorts.
-The default output workspace is `H:\Personal\Yt videos\Content`; override it
-with the `CONTENT_ROOT` environment variable.
+A production toolkit for generating, validating, rendering and packaging vertical
+short-form video. It contains three independently runnable content lines and a
+shared, measured-audio production core:
 
-## The production engine (2026-10 overhaul)
+| Line | Entry point | Output |
+|---|---|---|
+| **PlotFlicks** (default, surreal mini-stories) | `python run_pipeline.py` | 9:16 Shorts in `Content/Final Videos/<run_id>/` |
+| **ClipNova** (gaming highlights) | `python run_pipeline.py --mode clipnova` | 9:16 gaming shorts with AI commentary |
+| **Sideplot** (script → Reel) | `python -m pipeline.sideplot --script ...` | Reviewed 1080×1920 Reel/Short |
 
-The pipeline is built around **one measured clock**: the narration audio is
-synthesised once, force-aligned to word level, and every downstream decision
-(caption timing, shot cuts, SFX hits, music ducking) is derived from that
-alignment. Nothing in the production path is estimated from word counts.
+All lines are **generate-only by default**: nothing is uploaded unless an
+explicit opt-in path is invoked (for example Sideplot's `--publish` copies files
+to a local upload folder; the backend scheduler is a separate, opt-in module).
 
-```text
-story engine ─► one-voice narration ─► forced alignment ─┬─► caption cards (ASS/libass)
-                                                        ├─► shot plan (measured cuts)
-                                                        ├─► SFX + music ducking
-                                                        └─► production QA (26 gates)
+The default workspace is `H:\Personal\Yt videos\Content`; override it with the
+`CONTENT_ROOT` environment variable.
+
+---
+
+## Prerequisites and setup
+
+- **Python 3.11+** (`.python-version` pins `3.11`; CI/tested environment is 3.11).
+- **FFmpeg / ffprobe** on `PATH`. They are used throughout audio generation,
+  probing, mixing, rendering and independent verification. They are not on the
+  default `PATH` in this repo's development environment; the project conventions
+  (`AGENTS.md`) document the WinGet FFmpeg `bin` directory used by the scripts.
+- **API keys in `.env`** (see `.env.example`). No key values belong in the repo
+  or in generated media. Which keys are required depends on the line and options:
+  `OPENROUTER_API_KEY` (narration/models), `ELEVENLABS_API_KEY` (Sideplot default
+  voice), `NVIDIA_API_KEY` (measured Sideplot caption word timing),
+  `PEXELS_API_KEY` (stock visuals), `YOUTUBE_API_KEY` / Twitch credentials
+  (ClipNova auto-fetch). Missing optional keys degrade to documented fallbacks.
+
+Install from `pyproject.toml` (setuptools backend, package discovery limited to
+`core*`, `pipeline*`, `backend*`):
+
+```powershell
+# With uv (uv.lock is committed):
+uv sync
+
+# Or into the repo's conventional virtual environment:
+python -m venv .venv-impl
+.\.venv-impl\Scripts\python.exe -m pip install -e .
 ```
 
-### What changed, and why
+The repo consistently invokes the implementation interpreter as
+`.venv-impl\Scripts\python.exe`. One refresh is needed after pulling renderer
+changes:
 
-| Problem | Fix |
-|---|---|
-| The voice changed every few seconds. Each narration segment was a separate TTS call, so the synthetic voice re-rolled. | One call for the whole narration **plus** a persistent voice anchor passed as `input_references` on every call. Measured with a speaker-verification model: three calls of identical text went from **0.710** speaker similarity to **0.965** (the same-file ceiling is 0.963). |
-| The audio and video were out of sync. Captions were estimated from word and character counts. | `pipeline/audio/aligner.py` runs faster-whisper with word timestamps. Captions come from measured words, and the shots cut on measured word boundaries. |
-| The UI was a single 62px caption at a magic `0.67` frame ratio, with no awareness of the platform UI. | `pipeline/design_system.py` is a real token system: Montserrat ExtraBold captions in a karaoke sweep, safe areas for both YouTube Shorts and Instagram Reels, and a 2-line hook card in Anton. |
-| The story was generic. | `pipeline/story_engine.py` builds a retention-engineered contract with a hook-type taxonomy, a send trigger, a low-stakes comment prompt, and hard gates. |
-| The build passed even when the output was broken. | `pipeline/qa/production_qa.py` runs 26 gates against the delivered file — loudness, true peak, A/V delta, caption coverage, black frames, frozen frames, static shots, hook timing — and a failing gate exits non-zero. |
+```powershell
+.\.venv-impl\Scripts\python.exe -m pip install "moviepy>=1.0.3,<2.0"
+# or: uv pip install --python .venv-impl\Scripts\python.exe --upgrade "moviepy>=1.0.3,<2.0"
+```
+
+---
+
+## Project structure
+
+This is a flat package layout (there is **no** `src/` directory):
+
+```text
+Yt_content_gen/
+├── core/                     # Shared configuration, constraints, archetypes, keys
+│   ├── config.py             # PipelineConfig, quality presets, env overrides
+│   ├── api_keys.py
+│   ├── archetypes.py
+│   ├── constraints.py
+│   ├── gemini_client.py
+│   └── model_config.py
+├── pipeline/                 # Generation, audio, render, QA and all content lines
+│   ├── audio/                # Alignment, voice locking, mixdown
+│   ├── render/               # FFmpeg renderer, shot plan
+│   ├── qa/                   # Production QA gates
+│   ├── clipnova/             # Gaming-clip line
+│   ├── sideplot*.py          # Sideplot build, planner, media, package, upload, ...
+│   ├── story_engine.py       # Retention-engineered story contract
+│   ├── design_system.py      # Typography tokens, safe areas, ASS captions
+│   ├── surreal_visuals.py    # Procedural beat-aware visual bed
+│   └── ...                   # Assets, metadata, trends, encoding, content QA, etc.
+├── backend/                  # Library modules for scheduling / analytics / upload
+│   ├── scheduler.py
+│   ├── sideplot_youtube_schedule.py
+│   ├── youtube_analytics.py
+│   ├── youtube_uploader.py
+│   └── queue_manager.py
+├── tests/                    # unittest suite (unit + integration + CLI tests)
+├── docs/                     # Durable briefs, audits, plans and research
+│   ├── SIDEPLOT_STYLE.md     # Sideplot creative brief (authoritative)
+│   ├── sideplot-workflow.md  # Sideplot production/CLI/output reference
+│   ├── brief-video-workflow.md
+│   ├── plotflicks-quality-operating-model.md
+│   ├── youtube-analytics.md
+│   └── research/ , superpowers/
+├── scripts/                  # Standalone maintenance/verification utilities
+│   ├── cleanup_output_temp.py
+│   ├── fetch_fonts.py
+│   ├── make_voice_anchor.py
+│   └── verify_full_run.py
+├── examples/                 # Sample scripts, packages and URL lists
+│   ├── clips.txt
+│   ├── sideplot_001.json
+│   ├── video_brief.json
+│   └── scripts/              # e.g. uvb76.txt, fruit_*.txt + overrides
+├── assets/                   # fonts, music, visuals, audio, voice
+├── output/                   # Generated intermediates (e.g. output/temp)
+├── run_pipeline.py           # PlotFlicks / ClipNova / brief CLI
+├── benchmark_pipeline.py     # Read-only run-manifest summary
+├── PIPELINE.md               # Execution model and tuning notes
+├── pyproject.toml
+├── uv.lock
+└── AGENTS.md                 # Operator conventions for this workspace
+```
+
+`backend/` remains a library package used by pipeline, scheduling and analytics
+flows. There is **no** Flask web entrypoint in this repo (no `backend/app.py`).
+
+---
+
+## Production architecture: one measured clock
+
+The renderer is built around a single measured timeline. Narration is
+synthesised, force-aligned to word level, and every downstream decision
+(caption timing, shot cuts, SFX hits, music ducking, QA) is derived from that
+alignment rather than estimated from word counts.
+
+```text
+story contract ─► narration ─► forced word alignment ─┬─► caption cards (ASS/libass)
+                                                      ├─► measured shot plan / cuts
+                                                      ├─► SFX + music ducking
+                                                      └─► production QA gates
+```
+
+- `pipeline/audio/aligner.py` — faster-whisper word-level forced alignment.
+- `pipeline/audio/voice_lock.py` — persistent voice anchor + speaker-drift
+  detection. The overhaul record in the docs measured three identical-text
+  calls improving from 0.710 to 0.965 speaker similarity (same-file ceiling
+  0.963).
+- `pipeline/audio/mixdown.py` — two-pass `loudnorm`, sidechain ducking, master mix.
+- `pipeline/design_system.py` — Montserrat karaoke captions, Anton hook cards,
+  YouTube Shorts / Instagram Reels safe areas.
+- `pipeline/render/shot_plan.py`, `pipeline/render/ffmpeg_renderer.py` — measured
+  shot plan and FFmpeg-native vertical renderer.
+- `pipeline/qa/production_qa.py` — objective delivery gates over the finished
+  master: loudness, true peak, A/V delta, caption coverage/overlap, black and
+  frozen frames, static shots, hook timing, banned phrases. Missing inputs are
+  reported as **not measured**, never as a pass.
 
 ### Loudness and delivery
 
-The delivered master is **-14 LUFS integrated, -1.0 dBTP, 48 kHz stereo**,
-produced by a two-pass `loudnorm` (one pass silently falls back to dynamic
-mode and upsamples to 192 kHz). The music bed is ducked under the voice with
-`sidechaincompress`, and the mix uses `amix=...:normalize=0` — the default
-`normalize=1` makes a three-input mix about 9.5 dB quiet.
+The delivered PlotFlicks master targets **−14 LUFS integrated, −1.0 dBTP,
+48 kHz stereo**, produced with a two-pass `loudnorm` (with a dynamic-mode
+fallback). The music bed is ducked under the voice with `sidechaincompress`, and
+the mix uses `amix=...:normalize=0` (the default would make a three-input mix
+about 9.5 dB quiet). Sideplot uses its own documented target
+(`loudnorm=I=-16:TP=-2.0` then `alimiter`) and treats true peaks above −1.0 dBTP
+as a QA failure.
 
-### Useful commands
+Research and measured results live in `docs/research/` and
+`docs/superpowers/plans/`.
 
-```powershell
-python run_pipeline.py                    # full run, QA enforced
-python run_pipeline.py --qa-warn          # same, but a failing gate only warns
-python run_pipeline.py --legacy-render    # the old MoviePy renderer, for comparison
+---
 
-.\.venv-impl\Scripts\python.exe scripts\fetch_fonts.py       # Montserrat + Anton
-.\.venv-impl\Scripts\python.exe scripts\make_voice_anchor.py # the pinned voice
-.\.venv-impl\Scripts\python.exe scripts\verify_full_run.py <run_dir>
-```
+## Running the lines
 
-`scripts/verify_full_run.py` re-measures a finished video independently of the
-pipeline's own QA report and writes a contact sheet, so the delivered file can
-be checked rather than trusted.
-
-### Layout of the new modules
-
-```text
-pipeline/audio/aligner.py      forced word-level alignment
-pipeline/audio/voice_lock.py   speaker-embedding drift detection, voice anchor
-pipeline/audio/mixdown.py      two-pass loudnorm, ducking, master mix
-pipeline/design_system.py      typography tokens, safe areas, ASS caption engine
-pipeline/render/shot_plan.py   measured shot plan
-pipeline/render/ffmpeg_renderer.py  ffmpeg-native vertical renderer
-pipeline/story_engine.py       retention-engineered story contract
-pipeline/qa/production_qa.py   26 delivery gates
-```
-
-Research behind the numbers is in `docs/research/`, and the plan and the
-measured results are in `docs/superpowers/plans/2026-10-19-pipeline-overhaul.md`.
-
-## Surreal Mini-Story lane (default)
-
-The default Shorts flow now creates an original animated micro-story rather than
-copying the familiar animal or food short-video formats. Each candidate is built
-around a small fictional world, one understandable impossible rule, a recurring
-abstract protagonist, and a visual payoff designed for rewatching. The renderer
-creates a beat-aware procedural visual bed, then uses the existing measured
-narration, captions, music, loudness, thumbnail, and QA stages.
-
-```powershell
-python run_pipeline.py
-```
-
-The lane deliberately does not make live trends mandatory: cultural signals may
-inform a prompt, but the story remains fictional and original. To use the older
-trend-driven stock-footage categories instead:
-
-```powershell
-python run_pipeline.py --content-lane legacy --archetype "Unsettling Mystery"
-```
-
-`--content-lane surreal` and `--content-lane legacy` are explicit choices. Viral
-reach is not guaranteed by a score; review the generated hook, pacing, caption
-safe area, audio QA, and the first thumbnail frame before publishing.
-
-## Sideplot: script to Reel
-
-Give it a finished script and it produces a reviewed 1080x1920 video:
-
-```powershell
-python -m pipeline.sideplot --script examples/scripts/uvb76.txt --topic "UVB-76 / The Buzzer"
-```
-
-It parses the script into shots, finds and ranks real material (Wikimedia
-Commons, Internet Archive, Pexels), narrates it with Fish Audio, times every
-cut to the measured narration, burns in captions, mixes a restrained bed and
-effects, renders, and validates the result. Add `--dry-run` to inspect the
-plan, the chosen assets and their licences before spending anything on
-narration or rendering.
-
-```text
-python -m pipeline.sideplot --script script.txt --dry-run   # plan + report only
-python -m pipeline.sideplot --script script.txt              # full render
-python -m pipeline.sideplot --package examples/sideplot_001.json   # hand-authored package
-```
-
-Plain narration is all that is required; `[0:00-0:03]` blocks with `VOICE:`,
-`VISUAL:`, `SFX:`, `TEXT:`, `MOVE:` and `TRANSITION:` are optional refinements.
-A `sideplot.overrides.json` beside the script can replace any shot's footage,
-the music, the voice, or the caption settings without touching the code.
-
-Each build writes the plan, the resolved package, the media, a research report
-with every asset's source and licence, and then the finished video with
-`qa_report.json`, `cut_review.jpg` and platform metadata. Nothing is uploaded.
-The full workflow, output layout, override format and limits are documented in
-[docs/sideplot-workflow.md](docs/sideplot-workflow.md).
-
-## Run
-
-After pulling the current pipeline fixes, refresh the renderer dependency once:
-
-```powershell
-uv pip install --python .venv-impl\Scripts\python.exe --upgrade `
-  "moviepy>=1.0.3,<2.0"
-```
-
-The existing Gemini call sites use OpenRouter first with
-`dots-studio/dots-3-note-preview:free`. If OpenRouter is missing or fails, the pipeline
-automatically tries `z-ai/glm-5.2:free` through OpenRouter, then uses
-`nvidia/nemotron-3.5-lightning:free` through OpenRouter, then uses
-`GEMINI_API_KEY` with direct Google Gemini
-(`GEMINI_FALLBACK_MODEL`, default `gemini-3.6-flash`). Groq defaults to
-`openai/gpt-oss-120b` with `openai/gpt-oss-20b` as the fallback. Override them
-with `OPENROUTER_MODEL`, `GEMINI_FALLBACK_MODEL`, `GROQ_MODEL`, or
-`GROQ_FALLBACK_MODEL` only when needed. Add your key to `.env`:
-
-```text
-OPENROUTER_API_KEY=your_openrouter_key_here
-OPENROUTER_MODEL=dots-studio/dots-3-note-preview:free
-OPENROUTER_FALLBACK_MODEL=z-ai/glm-5.2:free
-OPENROUTER_FALLBACK_MODEL_2=nvidia/nemotron-3.5-lightning:free
-```
-
-### PlotFlicks narration and emotional delivery
-
-PlotFlicks defaults to the OpenRouter audio endpoint with Fish Audio S2.1 Pro
-Free. Add the key above and configure the voice layer in `.env`:
-
-```text
-PLOTFLICKS_TTS_PROVIDER=openrouter
-OPENROUTER_TTS_MODEL=fish-audio/s2.1-pro-free:free
-OPENROUTER_TTS_RESPONSE_FORMAT=mp3
-# Optional: a short reference clip and its transcript for supported providers
-OPENROUTER_TTS_REFERENCE_AUDIO=
-OPENROUTER_TTS_REFERENCE_TEXT=
-```
-
-The production order is segmented Fish narration, measured timing, beat-driven
-visuals/captions, and render QA. When OpenRouter is unavailable, the fallback
-is Edge-TTS; Chatterbox remains available only when explicitly selected. A run stores the selected story contract
-and `performance_plan.json` under `Scripts/<run_id>/`; the audio timeline,
-provider, model, cache status, and fallback status are recorded in the manifest
-and QA report. Missing reference audio is optional and does not block the
-standard voice path.
-
-The Step 2 trend scan is used as a candidate idea bank: each story candidate
-receives a different ranked trend when available, and the selected candidate's
-trend drives validation, visual search, and run artifacts. The full assignment
-set is recorded in `selected_script.json` and `candidates.json`.
-
-The viral score is a prioritization hypothesis, not a promise of reach. Review
-the hook, retention risks, comments prompt, and QA report across multiple runs;
-do not relax safety or timing gates to chase one metric.
-
-If Fish requests fail, first check `OPENROUTER_API_KEY`, model availability, and
-rate limits. If compressed audio cannot be measured, install/repair FFmpeg so
-pydub can probe it; WAV output remains the simplest diagnostic format. The
-pipeline preserves a legacy one-track resume path, while new segmented audio
-artifacts are reused only when their timing summary is present.
-
-The startup check prints only whether each provider is configured and how
-many keys were detected; it never prints key values. `OPENROUTER_API_KEY_2`
-and `GEMINI_API_KEY_2` remain supported for future backups.
+### PlotFlicks — surreal mini-stories (default)
 
 ```powershell
 python run_pipeline.py
 python run_pipeline.py --candidates 3 --archetype "Unsettling Mystery"
 python run_pipeline.py --resume 20260817_120000_123456
+python run_pipeline.py --content-lane legacy --archetype "Unsettling Mystery"
 ```
 
-The default mode is generate-only. Upload queueing is opt-in through
-`PipelineConfig.enable_queue`. Content validation is strict by default, so an
-unsafe, incomplete, or weakly structured script stops before audio and video
-rendering. `--resume RUN_ID` reuses valid trend, script, asset, audio-cache,
-and rendered-video artifacts from that run; missing or invalid artifacts are
-recomputed safely.
+The default `--content-lane surreal` builds an original animated micro-story
+(one impossible rule, a recurring abstract protagonist, a visual payoff) and
+reuses the measured narration, caption, music, loudness, thumbnail and QA
+stages. `--content-lane legacy` keeps the older trend-driven stock-footage
+categories. Other flags: `--qa-warn` (record QA failures as warnings),
+`--legacy-render` (old MoviePy renderer, for comparison), and
+`--brief <file>` (build one branded video from a JSON brief; see
+`examples/video_brief.json`).
+
+Each candidate makes one AI call (a batched multi-candidate reply was
+truncated by the provider). Content contracts are validated before any TTS,
+downloads or rendering. The selected story becomes a performance plan with
+delivery, emotion and intensity per beat; segmented Fish narration is measured,
+and the audio timeline is the authority for captions and edit beats. If
+OpenRouter is unavailable the fallback is Edge-TTS; Chatterbox is available only
+when explicitly selected. Viral score is a prioritisation hypothesis, not a
+promise of reach — review the hook, pacing, caption safe area, audio QA and
+first thumbnail frame before publishing.
+
+### ClipNova — gaming highlights
+
+```powershell
+python run_pipeline.py --mode clipnova
+python run_pipeline.py --mode clipnova --urls .\examples\clips.txt
+python run_pipeline.py --mode clipnova --resume <run_id>
+```
+
+ClipNova auto-discovers trending gaming videos (needs `YOUTUBE_API_KEY`; add
+`TWITCH_CLIENT_ID` / `TWITCH_CLIENT_SECRET` for Twitch clips), or accepts a
+plain URL list (`examples/clips.txt`). It downloads and checksum-dedupes clips,
+detects energetic highlights, writes a short AI commentary script (OpenRouter →
+Gemini chain, with templates when no key is configured), synthesizes it with
+edge-tts, ducks game audio to ~25%, renders 9:16 with a blurred background, and
+packages metadata and thumbnails. Outputs land in `Content/ClipNova/` and
+`Content/Final Videos/<run_id>/`. Tuning knobs (`clipnova_max_clips`,
+`clipnova_max_source_minutes`, `clipnova_region`, commentary settings) live in
+`core/config.py`.
+
+### Sideplot — finished script to reviewable Reel
+
+```powershell
+python -m pipeline.sideplot --script examples/scripts/uvb76.txt --topic "UVB-76 / The Buzzer"
+python -m pipeline.sideplot --script script.txt --dry-run
+python -m pipeline.sideplot --package examples/sideplot_001.json
+python -m pipeline.sideplot --script script.txt --publish
+```
+
+Sideplot parses the script into shots, ranks real material from Wikimedia
+Commons, Internet Archive and Pexels, narrates, times cuts to measured narration,
+burns in captions, mixes a restrained bed and effects, renders, and validates the
+result. Plain narration is the expected input; optional `[0:00-0:03]` blocks with
+`VOICE:`, `VISUAL:`, `SFX:`, `TEXT:`, `MOVE:` and `TRANSITION:` refine the plan.
+Narration defaults to calm documentary delivery via ElevenLabs
+(`ELEVENLABS_API_KEY`); Fish Audio through OpenRouter can be selected with
+`voice.provider: "openrouter"` or `SIDEPLOT_TTS_PROVIDER`. By default caption word
+timing comes from NVIDIA Parakeet transcribing `narration.wav` (requires
+`NVIDIA_API_KEY`); a package can supply `captions.word_timing_file`, or
+`--caption-timing narration` uses measured scene spans. An optional
+`sideplot.overrides.json` beside the script can replace footage, music, voice or
+caption settings. A run writes a full review folder; `--publish` copies only
+`master.mp4`, `cover.jpg` and copy-ready `metadata.txt` into the next
+`Content/Sideplot/Videos/Video_N` upload folder. Nothing is uploaded.
+
+The complete flag list, output layout, override format and limits are in
+[docs/sideplot-workflow.md](docs/sideplot-workflow.md). The durable creative
+brief for every Sideplot script, edit, cover and metadata item is
+[docs/SIDEPLOT_STYLE.md](docs/SIDEPLOT_STYLE.md).
+
+### Sideplot planning modules
+
+```powershell
+python -m pipeline.sideplot_story_workflow --topic "the lighthouse keeper" --genre mystery
+python -m pipeline.sideplot_niche_research --query "submarine sirens" --query "cold war signals"
+```
+
+- `sideplot_story_workflow` writes a reviewable `script.txt` plus a
+  `story_brief.json` into the Sideplot work area. It is a planning step only —
+  no rendering, synthesis, upload or scheduling. Without `--generate` it uses a
+  deterministic, clearly labelled local template; `--generate` makes a bounded
+  call through the existing free-provider interface. Research and private
+  analytics contribute only aggregate, sanitised cues.
+- `sideplot_niche_research` is a read-only, quota-bounded YouTube Data API v3
+  report over explicitly supplied queries. It writes a public-data JSON report
+  to a user-private local path (default `~/SideplotAnalytics/`), never inside
+  the repository, and contains no keys, tokens or private channel analytics.
+
+---
 
 ## Artifact layout
 
-Each run gets a unique ID and writes to the three requested workspace areas:
+Each PlotFlicks / ClipNova run gets a unique ID and writes to three workspace
+areas (the manifest is persisted after every stage for resumability):
 
 ```text
 Content/
@@ -228,114 +285,71 @@ Content/
     *_thumbnail.jpg
 ```
 
-The manifest records stage status, durations, cache hits, errors, and output
-paths. Audio and prompt work are cached using content-addressed keys, and
-visual downloads run while metadata and audio preparation are in progress.
+Sideplot uses its own root (`SIDEPLOT_ROOT`, default
+`H:\Personal\Yt videos\Content\Sideplot`) with separate review and upload trees;
+see `docs/sideplot-workflow.md` for the exact structure.
 
-## ClipNova viral gaming clips
+---
 
-ClipNova turns gaming clips into viral vertical shorts: it downloads clips,
-auto-detects the most energetic moments, generates an AI commentary
-voiceover, and renders a 9:16 vertical clip with a blurred background. It
-**generates clips only** — it never uploads anything.
+## Configuration
 
-### AI commentary voiceover
+Configuration is centralised in `core/config.py` (`PipelineConfig`, quality
+presets, content roots). Operational overrides are read from the environment and
+belong in `.env`; see `.env.example` for the supported names. Frequently used
+groups:
 
-For each highlight, ClipNova writes a short spoken commentary script with
-the OpenRouter → Gemini chain (falling back to templates when no key is
-configured) and synthesizes it with edge-tts. High-energy moments get hype
-reaction commentary ("OH MY GOD, that clutch!"), calmer moments get an
-informative breakdown. The voiceover is mixed over the game audio with the
-game audio ducked to ~25% so commentary stays clear.
+- **Providers:** `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `GROQ_MODEL`,
+  `PLOTFLICKS_TTS_PROVIDER`, `OPENROUTER_TTS_MODEL`, `PLOTFLICKS_TTS_VOICE`,
+  `ELEVENLABS_API_KEY`, `NVIDIA_API_KEY`, `PEXELS_API_KEY`.
+- **Workspaces:** `CONTENT_ROOT`, `SIDEPLOT_ROOT`, `SIDEPLOT_SFX_DIR`.
+- **Sideplot tuning:** `SIDEPLOT_WORDS_PER_SECOND`, `SIDEPLOT_MAX_SHOT_SECONDS`,
+  `SIDEPLOT_MAX_SCENES`, `SIDEPLOT_CAPTION_MAX_WORDS`, `SIDEPLOT_VIDEO_CRF`,
+  `SIDEPLOT_SEARCH_PROVIDERS`, `SIDEPLOT_STRICT_QA`.
+- **ClipNova:** `YOUTUBE_API_KEY`, `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`,
+  plus the `clipnova_*` settings in `core/config.py`.
 
-Tune it in `core/config.py`:
-
-- `clipnova_enable_commentary` — turn the voiceover on/off (default `True`)
-- `clipnova_commentary_voice` — edge-tts voice (default `en-US-ChristopherNeural`)
-- `clipnova_commentary_volume` — voiceover loudness (default `1.0`)
-- `clipnova_game_audio_volume` — game audio ducking level (default `0.25`)
-
-### Auto-fetch (zero input)
-
-Just run it — ClipNova auto-discovers trending gaming videos from the last
-24 hours using your `YOUTUBE_API_KEY`, downloads the top ones, and processes
-them:
-
-```powershell
-python run_pipeline.py --mode clipnova
-```
-
-To also pull Twitch clips, add `TWITCH_CLIENT_ID` and `TWITCH_CLIENT_SECRET`
-to `.env` (create an app at dev.twitch.tv). Videos longer than 30 minutes
-and live streams are skipped automatically.
-
-### Manual URL list
-
-Create a plain text file with one clip URL per line (local file paths are
-also accepted), then run:
-
-```powershell
-python run_pipeline.py --mode clipnova --urls .\examples\clips.txt
-```
-
-Each run is stage-managed and prints `[1/7]` through `[7/7]` — fetch, ingest,
-highlights, commentary, render, package, qa. Rendered outputs land under
-`Content/Final Videos/<run_id>/`; per-clip analysis files land under
-`Content/Scripts/<run_id>/`:
-
-```text
-Content/
-  ClipNova/
-    Incoming/          # downloaded clips
-    Working/           # staged, checksum-deduped clips
-    used_clips.json    # clips already rendered — never re-discovered
-  Final Videos/<run_id>/
-    *.mp4
-    *_metadata.txt
-    *_thumbnail.jpg    # plus red/orange A/B variants
-    qa_report.json
-    post_metadata.json
-    manifest.json
-  Scripts/<run_id>/
-    ingestion_report.json
-    *_highlights.json
-    *_commentary.json
-    *_voiceover.mp3
-    *_report.json
-```
-
-`metadata.txt` and `post_metadata.json` carry the generated title, description,
-and tags for upload automation; `qa_report.json` records the ffprobe check of
-the rendered clip. A frame is extracted as a thumbnail along with red/orange
-accent variants. `used_clips.json` records every successfully rendered clip so
-auto-fetch never re-discovers it on a later run.
-
-Resume a prior run and reuse its completed stages:
-
-```powershell
-python run_pipeline.py --mode clipnova --resume <run_id>
-```
-
-Tuning knobs live in `core/config.py`: `clipnova_max_clips`, `clipnova_max_source_minutes`,
-and `clipnova_region`. The ingestion report lists accepted, reused, and rejected clips.
-
-For the Edge-TTS fallback, you can choose a voice without editing code. The
-selected voice/rate/pitch are included in the audio cache key:
-
-```text
-PLOTFLICKS_TTS_VOICE=en-US-ChristopherNeural
-PLOTFLICKS_TTS_RATE=0%
-PLOTFLICKS_TTS_PITCH=0Hz
-```
-
-## Development verification
-
-```powershell
-python -m unittest discover -s tests -v
-python -m py_compile run_pipeline.py
-```
-
-The tested development environment is Python 3.11. Keep API keys in `.env`;
-never commit them or generated media. CPU-only rendering is enabled by
-default; `h264_nvenc` is never selected unless hardware encoding is explicitly
+The startup check reports only whether each provider is configured and how many
+keys were detected — never key values. Keep `render_workers=1` for CPU-bound
+local rendering; GPU encoding (`h264_nvenc`) is never selected unless explicitly
 enabled and its runtime probe succeeds.
+
+---
+
+## Testing and verification
+
+```powershell
+# Unit / integration suite
+python -m unittest discover -s tests -v
+
+# Syntax smoke check for the main CLI
+python -m py_compile run_pipeline.py
+
+# Read-only summary of existing runs (no API calls, no media changes)
+python benchmark_pipeline.py
+python benchmark_pipeline.py --content-root "H:\Personal\Yt videos\Content"
+
+# Independently re-measure a finished short and build a contact sheet
+.\.venv-impl\Scripts\python.exe scripts\verify_full_run.py <run_dir>
+
+# Maintenance: report / remove stale intermediate audio in output/temp
+.\.venv-impl\Scripts\python.exe scripts\cleanup_output_temp.py
+.\.venv-impl\Scripts\python.exe scripts\cleanup_output_temp.py --delete
+```
+
+`verify_full_run.py` re-probes the delivered file and re-measures loudness
+independently of the pipeline's own QA report, so the result can be checked
+rather than trusted. `benchmark_pipeline.py` reports stage medians, cache hits,
+valid/invalid manifests and total video bytes.
+
+---
+
+## Further reading
+
+- [PIPELINE.md](PIPELINE.md) — execution model, quality gates and tuning loop.
+- [docs/sideplot-workflow.md](docs/sideplot-workflow.md) — Sideplot CLI, outputs, overrides and limits.
+- [docs/SIDEPLOT_STYLE.md](docs/SIDEPLOT_STYLE.md) — Sideplot channel/creative brief.
+- [docs/plotflicks-quality-operating-model.md](docs/plotflicks-quality-operating-model.md),
+  [docs/brief-video-workflow.md](docs/brief-video-workflow.md),
+  [docs/youtube-analytics.md](docs/youtube-analytics.md) — focused operating notes.
+- `docs/research/` and `docs/superpowers/plans/` — research and the measured
+  2026-10 pipeline-overhaul record.
