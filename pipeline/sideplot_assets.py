@@ -217,9 +217,9 @@ class PexelsProvider:
         self.session = session
 
     @classmethod
-    def from_env(cls) -> "PexelsProvider | None":
+    def from_env(cls, *, session: Any | None = None) -> "PexelsProvider | None":
         key = os.getenv("PEXELS_API_KEY", "").strip()
-        return cls(key) if key else None
+        return cls(key, session=session) if key else None
 
     def _get(self, url: str, params: dict[str, Any]) -> dict[str, Any]:
         import requests
@@ -371,6 +371,8 @@ class InternetArchiveProvider:
             ("fl[]", "title"),
             ("fl[]", "licenseurl"),
             ("fl[]", "creator"),
+            ("fl[]", "mediatype"),
+            ("fl[]", "num_files"),
             ("rows", str(limit)),
             ("page", "1"),
             ("output", "json"),
@@ -381,6 +383,14 @@ class InternetArchiveProvider:
         documents = ((response.json() or {}).get("response") or {}).get("docs") or []
         candidates: list[AssetCandidate] = []
         for document in documents:
+            if len(candidates) >= limit:
+                break
+            # Advanced Search may return an explicit, conflicting media type;
+            # avoid a metadata request for records that cannot satisfy this query.
+            if document.get("mediatype") and mediatype not in document["mediatype"]:
+                continue
+            if document.get("num_files") is not None and int(document["num_files"]) <= 0:
+                continue
             candidate = self._candidate(document, media_type, query)
             if candidate:
                 candidates.append(candidate)
@@ -468,7 +478,7 @@ def build_providers(
         "wikimedia": WikimediaProvider(session=session),
         "internet_archive": InternetArchiveProvider(session=session),
     }
-    pexels = PexelsProvider.from_env()
+    pexels = PexelsProvider.from_env(session=session)
     if pexels is not None:
         available["pexels"] = pexels
     ordered: list[AssetProvider] = []
@@ -732,6 +742,38 @@ def _opens_black(path: Path, media_type: str) -> bool:
 
 
 def acquire(
+    scene: ScenePlan,
+    providers: Sequence[AssetProvider],
+    *,
+    destination: Path,
+    cache_dir: Path,
+    asset_id: str,
+    profile: SideplotProfile | None = None,
+    seen_titles: set[str] | None = None,
+    used_hashes: set[str] | None = None,
+    used_identities: set[str] | None = None,
+    rejected_identities: set[str] | None = None,
+    force: bool = False,
+) -> ResolvedAsset:
+    """Acquire one scene's assets using a shared, short-lived HTTP session."""
+    import requests
+
+    with requests.Session() as session:
+        previous = [(provider, getattr(provider, "session", None)) for provider in providers if hasattr(provider, "session")]
+        try:
+            for provider, _ in previous:
+                provider.session = session
+            return _acquire(
+                scene, providers, destination=destination, cache_dir=cache_dir, asset_id=asset_id,
+                profile=profile, seen_titles=seen_titles, used_hashes=used_hashes,
+                used_identities=used_identities, rejected_identities=rejected_identities, force=force,
+            )
+        finally:
+            for provider, old_session in previous:
+                provider.session = old_session
+
+
+def _acquire(
     scene: ScenePlan,
     providers: Sequence[AssetProvider],
     *,

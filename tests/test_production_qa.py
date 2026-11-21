@@ -20,9 +20,11 @@ import numpy as np
 
 from pipeline.qa.production_qa import (
     GATE_NAMES,
+    NOT_MEASURED,
     GateResult,
     QaContext,
     QaReport,
+    probe_media,
     run_production_qa,
 )
 
@@ -74,6 +76,65 @@ def make_video(path: Path, seconds: float, size: str = "1080x1920", fps: int = 3
     return path
 
 
+def make_black_tail_video(
+    path: Path, seconds: float = 6.0, tail: float = 2.0, size: str = "216x384", fps: int = 30
+) -> Path:
+    """A moving clip followed by ``tail`` seconds of dead black, plus an audio bed."""
+    lead = seconds - tail
+    subprocess.run(
+        [
+            ffmpeg(), "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"testsrc2=s={size}:r={fps}:d={lead}",
+            "-f", "lavfi", "-i", f"color=c=black:s={size}:r={fps}:d={tail}",
+            "-f", "lavfi", "-i", f"sine=frequency=220:duration={seconds}",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map", "[v]", "-map", "2:a:0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-shortest",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return path
+
+
+def make_tailed_video(
+    path: Path,
+    tail: float,
+    *,
+    audio_seconds: float | None = None,
+    tail_color: str = "black",
+    seconds: float = 6.0,
+    size: str = "216x384",
+    fps: int = 30,
+) -> Path:
+    """A moving clip followed by ``tail`` s of ``tail_color``.
+
+    ``audio_seconds`` longer than ``seconds`` deliberately makes the container
+    duration longer than the video-stream duration: blackdetect reports times on
+    the video stream, so a tail gate must use the stream duration, not the
+    container's.
+    """
+    lead = seconds - tail
+    audio = audio_seconds if audio_seconds is not None else seconds
+    command = [
+        ffmpeg(), "-y", "-v", "error",
+        "-f", "lavfi", "-i", f"testsrc2=s={size}:r={fps}:d={lead}",
+        "-f", "lavfi", "-i", f"color=c={tail_color}:s={size}:r={fps}:d={tail}",
+        "-f", "lavfi", "-i", f"sine=frequency=220:duration={audio}",
+        "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+        "-map", "[v]", "-map", "2:a:0",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+        "-c:a", "aac", "-ar", "48000", "-ac", "2",
+    ]
+    if audio <= seconds:
+        command.append("-shortest")
+    command.append(str(path))
+    subprocess.run(command, check=True, capture_output=True)
+    return path
+
+
 def shot(start: float, end: float, motion: str = "push_in") -> dict:
     return {
         "asset_path": "asset.mp4",
@@ -99,6 +160,7 @@ class QaHarness(unittest.TestCase):
         cls.audio = make_tone(cls.tmp / "voice.wav", 20.0)
         cls.short_video = make_video(cls.tmp / "short.mp4", 5.0)
         cls.small_video = make_video(cls.tmp / "small.mp4", 20.0, size="720x1280")
+        cls.black_tail_video = make_black_tail_video(cls.tmp / "blacktail.mp4")
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -223,6 +285,59 @@ class TestVideoGates(QaHarness):
         self.assertFalse(self.gate(report, "video.shot_coverage").passed)
 
 
+class TestFinalBlackGate(QaHarness):
+    def test_black_tail_fails_the_final_sample_gate(self):
+        context = self.base_context(
+            video_path=str(self.black_tail_video),
+            audio_path="",
+            target_duration=6.0,
+        )
+        report = run_production_qa(context)
+        gate = self.gate(report, "video.final_black")
+        self.assertFalse(gate.passed)
+        self.assertIn("dead black", gate.measured)
+        self.assertFalse(report.passed)
+
+    def test_clean_video_passes_the_final_sample_gate(self):
+        report = run_production_qa(self.base_context())
+        self.assertTrue(self.gate(report, "video.final_black").passed)
+
+    def test_black_tail_is_found_when_audio_outlasts_the_video_stream(self):
+        # Container = 7s, video stream = 6s. A gate that compares black_end to
+        # the container duration misses a tail that ends at the last video frame.
+        mismatch = make_tailed_video(
+            self.tmp / "mismatch.mp4", 2.0, audio_seconds=7.0
+        )
+        context = self.base_context(
+            video_path=str(mismatch), audio_path="", target_duration=6.0
+        )
+        report = run_production_qa(context)
+        gate = self.gate(report, "video.final_black")
+        self.assertFalse(gate.passed)
+        self.assertIn("dead black", gate.measured)
+
+    def test_short_black_tail_fails_the_final_sample_gate(self):
+        # 0.3s is below the general black_frames d=0.4 floor but is still a dead
+        # final sample, so the tail gate has its own shorter search window.
+        short_tail = make_tailed_video(self.tmp / "shorttail.mp4", 0.3)
+        context = self.base_context(
+            video_path=str(short_tail), audio_path="", target_duration=6.0
+        )
+        report = run_production_qa(context)
+        self.assertFalse(self.gate(report, "video.final_black").passed)
+
+    def test_dark_nonblack_ending_is_not_a_dead_final_sample(self):
+        dark = make_tailed_video(
+            self.tmp / "darkend.mp4", 2.0, tail_color="0x14141c"
+        )
+        context = self.base_context(
+            video_path=str(dark), audio_path="", target_duration=6.0
+        )
+        report = run_production_qa(context)
+        self.assertTrue(self.gate(report, "video.final_black").passed)
+        self.assertTrue(self.gate(report, "video.black_frames").passed)
+
+
 class TestAudioGates(QaHarness):
     def test_loudness_out_of_range_fails(self):
         context = self.base_context(
@@ -337,7 +452,11 @@ class TestGracefulDegradation(QaHarness):
         report = run_production_qa(context)
         gate = self.gate(report, "audio.alignment")
         self.assertEqual(gate.severity, "warning")
-        self.assertTrue(gate.passed)
+        # An unmeasured input is advisory, never a claimed pass.
+        self.assertFalse(gate.passed)
+        self.assertEqual(gate.status, "not_measured")
+        self.assertNotIn("audio.alignment", [g.name for g in report.failures()])
+        self.assertTrue(report.passed)
 
     def test_missing_measurements_do_not_raise(self):
         context = self.base_context(loudness=None, drift=None, alignment=None)
@@ -349,6 +468,161 @@ class TestGracefulDegradation(QaHarness):
         for gate in report.gates:
             self.assertTrue(gate.measured, f"{gate.name} has no measured value")
             self.assertTrue(gate.expected, f"{gate.name} has no expectation")
+
+
+class TestOutcomeRepresentation(QaHarness):
+    """A gate outcome is a pass, a measured fail, or not measured — never a
+    fabricated pass. Advisory gates stay advisory so legacy reports are not
+    silently blocked by the scheduler's ``production_qa.passed`` requirement.
+    """
+
+    FLAGGED_GATES = (
+        "audio.voice_drift",
+        "audio.alignment",
+        "sync.hook_timing",
+        "captions.safe_area",
+    )
+
+    def _absent_inputs_context(self) -> QaContext:
+        return self.base_context(
+            drift=None,
+            alignment=None,
+            hook_audio_end=0.0,
+            caption_style=None,
+        )
+
+    def test_absent_inputs_are_not_claimed_as_passes(self):
+        report = run_production_qa(self._absent_inputs_context())
+        reported = {gate.name: gate for gate in report.gates}
+        for name in self.FLAGGED_GATES:
+            gate = reported[name]
+            self.assertEqual(gate.measured, NOT_MEASURED, name)
+            self.assertFalse(gate.passed, name)
+            self.assertEqual(gate.status, "not_measured", name)
+            self.assertEqual(gate.severity, "warning", name)
+
+        not_measured = {gate.name for gate in report.not_measured()}
+        for name in self.FLAGGED_GATES:
+            self.assertIn(name, not_measured)
+        failures = {gate.name for gate in report.failures()}
+        for name in self.FLAGGED_GATES:
+            self.assertNotIn(name, failures)
+
+        # Legacy reports stay schedulable: unmeasured advisory gates do not
+        # turn the report-level pass into a failure.
+        self.assertTrue(report.passed)
+        self.assertEqual(failures, set())
+
+    def test_measured_failure_is_distinct_from_not_measured(self):
+        # Error-severity gates: a real low measurement fails the build and is
+        # reported as a measured fail, not as an unavailable input.
+        report = run_production_qa(
+            self.base_context(
+                drift={
+                    "score": 0.42,
+                    "min_similarity": 0.42,
+                    "threshold": 0.8,
+                    "method": "speaker-embedding",
+                },
+                alignment={"script_ratio": 0.5, "words": []},
+                hook_audio_end=2.5,
+                target_duration=6.0,
+            )
+        )
+        for name in ("audio.voice_drift", "audio.alignment", "sync.hook_timing"):
+            gate = self.gate(report, name)
+            self.assertEqual(gate.status, "fail", name)
+            self.assertFalse(gate.passed, name)
+            self.assertNotEqual(gate.measured, NOT_MEASURED, name)
+            self.assertIn(name, [g.name for g in report.failures()])
+        self.assertFalse(report.passed)
+
+    def test_measured_warning_failure_stays_advisory(self):
+        style = {
+            "block_centre_y": 1300.0,
+            "block_height": 400.0,
+            "max_height": 1200.0,
+            "left_x": 40.0,
+            "right_x": 800.0,
+        }
+        report = run_production_qa(self.base_context(caption_style=style))
+        gate = self.gate(report, "captions.safe_area")
+        self.assertEqual(gate.status, "fail")
+        self.assertNotEqual(gate.measured, NOT_MEASURED)
+        self.assertEqual(gate.severity, "warning")
+        self.assertIn("captions.safe_area", [g.name for g in report.warnings()])
+        self.assertNotIn("captions.safe_area", [g.name for g in report.failures()])
+        self.assertTrue(report.passed)
+
+    def test_measured_passes_are_distinct_states(self):
+        style = {
+            "block_centre_y": 1000.0,
+            "block_height": 200.0,
+            "max_height": 1200.0,
+            "left_x": 40.0,
+            "right_x": 800.0,
+        }
+        report = run_production_qa(self.base_context(caption_style=style))
+        for name in self.FLAGGED_GATES:
+            gate = self.gate(report, name)
+            self.assertEqual(gate.status, "pass", name)
+            self.assertTrue(gate.passed, name)
+            self.assertNotEqual(gate.measured, NOT_MEASURED, name)
+
+    def test_summary_and_accessors_keep_the_states_separate(self):
+        absent = run_production_qa(self._absent_inputs_context())
+        summary = absent.summary()
+        self.assertEqual(summary["gates"], len(absent.gates))
+        self.assertEqual(
+            summary["passed"] + summary["failed"] + summary["not_measured"],
+            summary["gates"],
+        )
+        self.assertGreaterEqual(summary["not_measured"], len(self.FLAGGED_GATES))
+        self.assertEqual(summary["failed"], len(absent.failures()))
+        self.assertEqual(summary["warnings"], len(absent.warnings()))
+        self.assertEqual(
+            {gate.name for gate in absent.warnings()},
+            {gate.name for gate in absent.not_measured()},
+        )
+
+        payload = absent.to_dict()
+        self.assertEqual(payload["summary"], summary)
+        self.assertEqual(payload["passed"], absent.passed)
+        self.assertEqual(len(payload["gates"]), len(absent.gates))
+
+
+class TestOldCallerCompatibility(QaHarness):
+    """Existing consumers keep their fields, accessors and call signatures."""
+
+    def test_gate_dict_keeps_legacy_fields_and_adds_status(self):
+        report = run_production_qa(self.base_context())
+        legacy_keys = {"name", "passed", "measured", "expected", "detail", "severity"}
+        payload = report.to_dict()
+        self.assertIn("passed", payload)
+        self.assertIn("gates", payload)
+        for gate in payload["gates"]:
+            self.assertTrue(legacy_keys.issubset(gate), gate)
+            self.assertIn("status", gate, gate)
+
+        payload = json.loads(report.to_json())
+        self.assertEqual(len(payload["gates"]), len(report.gates))
+
+    def test_gate_result_positional_construction_still_works(self):
+        gate = GateResult("demo", True, "1.0", ">= 0.9")
+        self.assertEqual(gate.status, "pass")
+        self.assertEqual(gate.severity, "error")
+        self.assertEqual(
+            GateResult("demo", False, NOT_MEASURED, ">= 0.9").status, "not_measured"
+        )
+
+    def test_probe_argument_still_works_with_measured_inputs(self):
+        probe = probe_media(self.video)
+        report = run_production_qa(self.base_context(), probe=probe)
+        self.assertTrue(self.gate(report, "video.resolution").passed)
+        self.assertTrue(self.gate(report, "audio.alignment").passed)
+        self.assertTrue(self.gate(report, "audio.voice_drift").passed)
+        self.assertTrue(self.gate(report, "sync.hook_timing").passed)
+        self.assertTrue(report.passed)
 
 
 if __name__ == "__main__":

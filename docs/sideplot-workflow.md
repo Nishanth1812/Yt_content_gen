@@ -109,44 +109,54 @@ procedural bed is generated and marked as such. The two effects Sideplot needs
 for them, or taken from `SIDEPLOT_SFX_DIR` when you have recorded ones. Meme
 sound effects and jump scares are not used.
 
-Narration uses Fish Audio through OpenRouter with a calm documentary style.
+Narration is calm documentary delivery from ElevenLabs by default
+(`ELEVENLABS_API_KEY`). A package can ask for the Fish Audio route through
+OpenRouter with `voice.provider: "openrouter"` (`OPENROUTER_API_KEY`), and
+`SIDEPLOT_TTS_PROVIDER` overrides the choice for a whole run.
 
 ## Captions
 
 Captions are burned in, grouped into short phrases and held inside the Reel safe
-area. Word timing comes from the measured narration itself, so captions land on
-the speech without a second transcription pass. Set `ELEVENLABS_API_KEY` and
-`--caption-timing scribe` to align against Scribe instead. Emphasis is
-selective: only the words the planner marked are bolded.
+area. New builds take their word timing from the finished narration: NVIDIA
+Parakeet transcribes `narration.wav`, caches the transcript by audio hash, and
+captions are grouped from its measured word spans, so they land on real words
+instead of an estimate. That pass needs `NVIDIA_API_KEY`, and the run refuses to
+start without it. A package that sets `captions.word_timing_file` supplies its own
+transcript and needs no key. `--caption-timing narration` opts out to timing
+shared out across the measured scene spans, and `captions.enabled: false` skips
+captions entirely. Emphasis is selective: only the words the planner marked are
+bolded.
 
 ## Output
 
 Everything lives under one Sideplot root, `H:\Personal\Yt videos\Content\Sideplot`
-by default (override with `SIDEPLOT_ROOT`). Every finished video gets its own
-folder; the plan, the media and the caches are kept apart so a re-render is
-cheap and the review folder stays clean.
+by default (override with `SIDEPLOT_ROOT`). A render writes a review folder with
+the full record; publishing (`--publish`) copies only what you upload into the
+next free `Video_N` folder. The two are kept apart so the review folder stays
+complete and the upload folder stays minimal.
 
 ```text
 Sideplot/
-  Videos/<content_id>/<run_id>/     the deliverable
-    master.mp4          the finished video
-    preview.mp4         half-size review copy
-    instagram_reel.mp4  byte copy of the master
-    youtube_short.mp4   byte copy of the master
-    thumbnail.jpg       the cover to upload
-    cover.jpg           identical copy of the cover
-    cut_review.jpg      contact sheet, one frame per shot
-    script.txt          the spoken script
-    edl.json            the resolved timeline
-    captions.srt
-    metadata.json       platform copy and the cover's provenance
-    asset_manifest.json provenance for every asset
-    research_report.json
-    qa_report.json      the quality report
-    build_report.json   stage timings, cache hits, warnings
-    manifest.json
-    audio/narration.wav
-    audio/final_mix.wav
+  Videos/
+    <content_id>/<run_id>/        the review folder (full record)
+      master.mp4          the finished video
+      cover.jpg           the cover to upload
+      cut_review.jpg      contact sheet, one frame per shot
+      script.txt          the spoken script
+      edl.json            the resolved timeline
+      captions.srt
+      metadata.json       platform copy and the cover's provenance
+      asset_manifest.json provenance for every asset
+      research_report.json
+      qa_report.json      the quality report (incl. production QA)
+      build_report.json   stage timings, cache hits, warnings
+      manifest.json
+    Video_1/              the upload folder (--publish), exactly three files
+      master.mp4          the finished video
+      cover.jpg           the cover image
+      metadata.txt        copy-ready YouTube Shorts + Instagram Reels fields
+    Video_2/
+    ...
   Work/<content_id>/<plan_fingerprint>/
     package.json        the resolved production package
     plan.json           the scene plan
@@ -162,6 +172,18 @@ own folder and repeat runs accumulate beside each other. `<plan_fingerprint>`
 changes whenever the plan or the overrides change, so an edit starts a new
 build while reusing the shared cache.
 
+`--publish` (or `--publish` with `--package`) copies `master.mp4`, `cover.jpg`
+and a copy-ready `metadata.txt` into `Videos/Video_N`, using the next number
+above every existing `Video_N` folder. The number is reserved atomically, so two
+concurrent runs never claim the same folder; an existing `Video_N` is never
+overwritten or deleted. `metadata.txt` holds the YouTube title, description and
+tags and the Instagram caption, hashtags and alt text, with no channel handle,
+the fiction disclosure preserved, every research source kept as a
+source/rights credit, and every third-party asset credit recorded in
+`asset_manifest.json` (author, source URL, license, provenance) repeated inside
+both platform descriptions. Unknown licenses are flagged for review, never
+invented. Pass `--videos-root` to publish somewhere else.
+
 `qa_report.json` is the acceptance record:
 
 ```json
@@ -169,7 +191,7 @@ build while reusing the shared cache.
   "summary": {
     "duration": 52.1, "resolution": "1080x1920", "fps": 30.0,
     "scenes": 21, "assets": 23, "caption_coverage_percent": 100.0,
-    "caption_timing": "narration", "peak_audio_dbtp": -1.86,
+    "caption_timing": "scribe", "peak_audio_dbtp": -1.86,
     "integrated_lufs": -15.91, "black_intervals": [], "status": "PASS"
   }
 }
@@ -180,6 +202,14 @@ frame rate, duration, codecs and loudness are right, no shot is empty or
 duplicated, and every asset exists. `cut_review.jpg` and the honest
 recommendation list are what a person reviews before publishing; the pipeline
 cannot judge whether the footage is the truth of the claim.
+
+The shared production-QA gate (`pipeline/qa/production_qa.py`) also runs over the
+delivered master and is recorded under `production_qa` in `qa_report.json`. Its
+objective failures (caption overlap/duration, frozen/black frames, pacing,
+loudness peak, banned phrases) are surfaced as warnings by default; set
+`SIDEPLOT_STRICT_QA=1` to make them fail the build. Editorial gates that need
+inputs Sideplot does not produce (word alignment, speaker drift) are reported as
+"not measured", never as a pass.
 
 ## Overrides
 
@@ -195,6 +225,8 @@ edit starts a new build and reuses the cached media and narration.
   "voice": {"model": "fish-audio/s2.1-pro-free:free", "style": "calm documentary"},
   "voice_style": "calm documentary narration",
   "caption_max_words": 4,
+  "caption_timing": "scribe",
+  "cover_text": "4625 kHz",
   "music": "./music/dark_ambient.mp3",
   "scenes": {
     "4": {
@@ -224,8 +256,10 @@ Sideplot will show; without it the opening shot is the hook.
 | `--thumbnail-title` | title set on the generated cover |
 | `--force-refresh` | ignore cached narration and downloaded media |
 | `--no-generated-cards` | fail instead of generating a card |
-| `--caption-timing scribe` | align captions with ElevenLabs Scribe |
+| `--caption-timing scribe\|narration` | word timing source (default `scribe`, measured) |
 | `--output-root` | write the whole build somewhere else (for tests or a client folder) |
+| `--publish` | copy `master.mp4`, `cover.jpg` and a copy-ready `metadata.txt` into the next `Videos/Video_N` folder |
+| `--videos-root` | where `--publish` writes (default `SIDEPLOT_ROOT/Videos`) |
 
 ## Cover image
 
@@ -237,8 +271,15 @@ it never claims to be evidence.
 The model, endpoint and key come from configuration: `SIDELPLOT_THUMBNAIL_MODEL`
 (default `inclusionai/ming-image-0.1-design`) and `OPENROUTER_API_KEY`. Image
 generation is a paid call, so it fails loudly with the provider's message rather
-than silently skipping the cover. Without `--thumbnail`, the run still produces
-a `cover.jpg` from a clean frame of the finished video.
+than silently skipping the cover.
+
+Without `--thumbnail`, every run still writes a `cover.jpg`, and it never comes
+from the captioned master: the frame is lifted from the pre-caption picture the
+master was encoded from, at the same timestamp on the same 30 fps timeline, so no
+caption or hook text is baked into the thumbnail. The story's own line is set on
+it — `cover.text` when the package or the `cover_text` override supplies one,
+otherwise the hook overlay, then the YouTube title, then the topic. The render
+records the source, frame time and text in `build_report.json` under `cover`.
 
 ## Configuration
 
@@ -247,8 +288,9 @@ encoding and sound levels, and reads a few operational overrides from the
 environment: `SIDEPLOT_WORDS_PER_SECOND`, `SIDEPLOT_MAX_SHOT_SECONDS`,
 `SIDEPLOT_MAX_SCENES`, `SIDEPLOT_CAPTION_MAX_WORDS`, `SIDEPLOT_VIDEO_CRF`,
 `SIDEPLOT_SEARCH_PROVIDERS`, `SIDEPLOT_SFX_DIR`, `SIDEPLOT_THUMBNAIL_MODEL`,
-`SIDEPLOT_ROOT`. Keys stay in `.env`: `OPENROUTER_API_KEY` for narration,
-`PEXELS_API_KEY` for stock, `ELEVENLABS_API_KEY` only when using Scribe timing.
+`SIDEPLOT_ROOT`. Keys stay in `.env`: `OPENROUTER_API_KEY` for narration and
+stock, `ELEVENLABS_API_KEY` for the ElevenLabs voice, `NVIDIA_API_KEY` for
+measured caption word timing.
 
 The delivered peak is held by a limiter after loudness normalisation
 (`loudnorm=I=-16:TP=-2.0` then `alimiter`), because single-pass normalisation
@@ -267,3 +309,14 @@ warning; above −1.0 dBTP fails QA.
   before publishing.
 - `blackdetect` also fires on genuinely dark imagery, such as a spectrogram on
   a black background. It is a review flag, not a failure.
+
+### Scheduling a reviewed upload
+
+`backend.sideplot_youtube_schedule` performs local checks by default; `--execute`
+requests a YouTube upload. Pass the work directory's `qa_report.json` with
+`--work-report` and an offset-aware future `--publish-at`. Scheduling requires
+`master.mp4` beside that report, a matching recorded master hash, and a passing
+production QA result. Older reports without a recorded hash cannot be scheduled
+through this path; render and review again to create current evidence. The
+`Video_N` upload master must be byte-identical to the reviewed master. If an
+upload outcome is uncertain, inspect YouTube Studio before clearing its state.

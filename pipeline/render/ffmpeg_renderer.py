@@ -27,6 +27,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from ..audio.mixdown import resolve_ffmpeg_binary, resolve_ffprobe_binary
 from .shot_plan import Shot, ShotPlan
 
 __all__ = [
@@ -50,12 +51,6 @@ MAX_XFADE_INPUTS = 24
 
 #: Upscale factor applied before ``zoompan`` (zoompan jitters on small frames).
 ZOOM_UPSCALE = 2
-
-_WINGET_BIN = Path(
-    r"C:\Users\Devab\AppData\Local\Microsoft\WinGet\Packages"
-    r"\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe"
-    r"\ffmpeg-7.1.1-full_build\bin"
-)
 
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"})
 _IMAGE_CODECS = frozenset({"png", "mjpeg", "bmp", "webp", "tiff"})
@@ -160,52 +155,22 @@ class _Segment:
 # --------------------------------------------------------------------------- #
 
 
-def _candidate_binaries(name: str) -> list[str]:
-    candidates: list[str] = []
-    found = shutil.which(name)
-    if found:
-        candidates.append(found)
-    preferred = _WINGET_BIN / f"{name}.exe"
-    if preferred.is_file():
-        candidates.append(str(preferred))
-    # The WinGet package directory carries the build version in its name, so
-    # fall back to a glob in case the machine has a newer 7.x build installed.
-    local_appdata = os.environ.get("LOCALAPPDATA", "")
-    if local_appdata:
-        packages = Path(local_appdata) / "Microsoft" / "WinGet" / "Packages"
-        if packages.is_dir():
-            for match in sorted(packages.glob(f"Gyan.FFmpeg*/**/bin/{name}.exe")):
-                candidates.append(str(match))
-    return candidates
-
-
 @lru_cache(maxsize=1)
 def ffmpeg_bin() -> str:
     """Absolute path to ``ffmpeg``; raise :class:`RenderError` when missing."""
-    return _resolve_binary("FFMPEG_BINARY", "ffmpeg")
+    try:
+        return resolve_ffmpeg_binary()
+    except RuntimeError as exc:
+        raise RenderError(str(exc)) from exc
 
 
 @lru_cache(maxsize=1)
 def ffprobe_bin() -> str:
     """Absolute path to ``ffprobe``; raise :class:`RenderError` when missing."""
-    return _resolve_binary("FFPROBE_BINARY", "ffprobe")
-
-
-def _resolve_binary(env_var: str, name: str) -> str:
-    override = os.environ.get(env_var, "").strip()
-    if override:
-        candidate = Path(override)
-        if candidate.is_file():
-            return str(candidate)
-        raise RenderError(
-            f"{env_var} points at {override!r} but that file does not exist"
-        )
-    for candidate in _candidate_binaries(name):
-        return candidate
-    raise RenderError(
-        f"could not find {name}: set {env_var}, put it on PATH, "
-        f"or install the Gyan FFmpeg build at {_WINGET_BIN}"
-    )
+    try:
+        return resolve_ffprobe_binary()
+    except RuntimeError as exc:
+        raise RenderError(str(exc)) from exc
 
 
 # --------------------------------------------------------------------------- #

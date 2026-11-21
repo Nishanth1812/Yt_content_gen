@@ -34,6 +34,12 @@ from pipeline.audio.aligner import (
     align_from_timeline,
     align_narration,
 )
+from pipeline.audio.elevenlabs_tts import (
+    ElevenLabsTTSConfig,
+    ElevenLabsTTSProvider,
+    elevenlabs_key,
+    resolve_cache_dir,
+)
 from pipeline.audio.openrouter_tts import (
     OpenRouterTTSConfig,
     OpenRouterTTSProvider,
@@ -358,6 +364,7 @@ class AudioProcessor:
         performance_plan: Optional[PerformancePlan] = None,
         required_tts_model: str | None = None,
         tts_config: OpenRouterTTSConfig | None = None,
+        tts_provider: str | None = None,
     ) -> Tuple[Optional[str], float, Dict[str, Any]]:
         """
         Process full audio pipeline.
@@ -368,6 +375,8 @@ class AudioProcessor:
             duration: Target video duration in seconds
             audio_prompt_path: Optional reference audio for voice cloning
             music_mood: Mood for background music selection
+            tts_provider: Explicit narration provider for this run
+                (``openrouter``, ``elevenlabs``, ...); defaults to config
 
         Returns:
             (final_audio_path, actual_duration, stages_completed_dict)
@@ -394,25 +403,37 @@ class AudioProcessor:
         self._reset_state(music_mood)
         text = str(text or "")
 
+        provider_name = self._provider_name(tts_provider)
+        elevenlabs_config = (
+            self._elevenlabs_config() if provider_name == "elevenlabs" else None
+        )
         if required_tts_model:
-            if str(getattr(self.config, "tts_provider", "openrouter")).lower() != "openrouter":
-                raise RuntimeError("This run requires OpenRouter Fish Audio TTS")
-            if not openrouter_keys().has_keys:
+            expected_model = self._provider_model(
+                provider_name, tts_config, elevenlabs_config
+            )
+            if expected_model != required_tts_model:
+                raise ValueError(
+                    f"Expected TTS model {required_tts_model} for {provider_name}, "
+                    f"got {expected_model or 'no model'}"
+                )
+            if provider_name == "openrouter" and not openrouter_keys().has_keys:
                 raise RuntimeError("OPENROUTER_API_KEY is required for Fish Audio narration")
-            tts_config = tts_config or OpenRouterTTSConfig.from_env()
-            if tts_config.model != required_tts_model:
-                raise ValueError(f"Expected TTS model {required_tts_model}, got {tts_config.model}")
+            if provider_name == "elevenlabs" and not elevenlabs_key():
+                raise RuntimeError("ELEVENLABS_API_KEY is required for ElevenLabs narration")
 
         target_dir = Path(output_dir or Path(self.config.assets_dir) / "temp")
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        anchor = self._resolve_anchor(audio_prompt_path, tts_config)
+        anchor = self._resolve_anchor(audio_prompt_path, tts_config, provider_name)
         if anchor is None:
             # First run on a fresh checkout: mint the anchor once, with the
             # same provider/model, and pin it for every call in this run.
-            anchor = self._mint_voice_anchor(tts_config, required_tts_model)
+            anchor = self._mint_voice_anchor(
+                tts_config, required_tts_model, provider_name
+            )
         self._voice_anchor = anchor
-        tts_config = _config_with_anchor(tts_config, anchor)
+        if provider_name == "openrouter":
+            tts_config = _config_with_anchor(tts_config, anchor)
         stages["voice_anchor"] = anchor.audio_path if anchor else None
 
         target_lufs = _resolve_target_loudness(self.config)
@@ -437,6 +458,8 @@ class AudioProcessor:
             model_override=required_tts_model,
             performance_plan=performance_plan,
             tts_config=tts_config,
+            tts_provider_override=provider_name,
+            elevenlabs_config=elevenlabs_config,
             voice_anchor_path=anchor.audio_path if anchor else None,
             target_loudness=target_lufs,
             alignment_model=alignment_model,
@@ -449,7 +472,12 @@ class AudioProcessor:
         cache_path = cache_root / "audio" / f"{cache_key}.wav"
         if getattr(self.config, "cache_enabled", True) and cache_path.exists():
             return self._reuse_cached_audio(
-                cache_path, target_dir, duration, stages, required_tts_model
+                cache_path,
+                target_dir,
+                duration,
+                stages,
+                required_tts_model,
+                provider_name,
             )
 
         # Step 1: TTS Generation (one voice)
@@ -464,6 +492,8 @@ class AudioProcessor:
                 performance_plan=performance_plan,
                 required_tts_model=required_tts_model,
                 tts_config=tts_config,
+                tts_provider=provider_name,
+                elevenlabs_config=elevenlabs_config,
             )
             stages["tts"] = audio_path is not None
             stages.update(self._tts_metadata)
@@ -554,8 +584,17 @@ class AudioProcessor:
         self,
         audio_prompt_path: Optional[str],
         tts_config: OpenRouterTTSConfig | None,
+        provider_name: str = "openrouter",
     ) -> VoiceAnchor | None:
-        """Resolve the run's voice anchor once, and only from real files."""
+        """Resolve the run's voice anchor once, and only from real files.
+
+        ElevenLabs synthesises one continuous take from a fixed pre-made voice
+        and cannot consume a reference clip, so it never borrows the
+        OpenRouter/Fish anchor: comparing the two voices would fail drift QA
+        for no reason, and the anchor must not be minted for it either.
+        """
+        if provider_name == "elevenlabs":
+            return None
         for candidate in (
             getattr(tts_config, "reference_audio", "") if tts_config else "",
             audio_prompt_path or "",
@@ -567,20 +606,22 @@ class AudioProcessor:
                 if Path(candidate).expanduser().is_file():
                     return resolve_voice_anchor(
                         config_path=candidate,
-                        provider="openrouter",
+                        provider=provider_name,
                         model=(tts_config.model if tts_config else ""),
                         reference_text=(tts_config.reference_text if tts_config else ""),
                     )
             except OSError:
                 continue
         return resolve_voice_anchor(
-            provider="openrouter",
+            provider=provider_name,
             model=(tts_config.model if tts_config else ""),
             reference_text=(tts_config.reference_text if tts_config else ""),
         )
 
-    def _provider_name(self) -> str:
+    def _provider_name(self, override: str | None = None) -> str:
         """The configured TTS provider, using the same defaults as synthesis."""
+        if override:
+            return str(override).strip().lower()
         configured = getattr(self.config, "tts_provider", None)
         if configured is None:
             return (
@@ -588,19 +629,36 @@ class AudioProcessor:
             )
         return str(configured or "openrouter").strip().lower()
 
-    def _should_mint_anchor(self, required_tts_model: str | None) -> bool:
+    def _elevenlabs_config(self) -> ElevenLabsTTSConfig:
+        return ElevenLabsTTSConfig.from_env()
+
+    def _provider_model(
+        self,
+        provider_name: str,
+        tts_config: OpenRouterTTSConfig | None,
+        elevenlabs_config: ElevenLabsTTSConfig | None = None,
+    ) -> str:
+        """The model the selected provider will actually request."""
+        if provider_name == "openrouter":
+            return (tts_config or OpenRouterTTSConfig.from_env()).model
+        if provider_name == "elevenlabs":
+            return (elevenlabs_config or self._elevenlabs_config()).model
+        return ""
+
+    def _should_mint_anchor(
+        self, required_tts_model: str | None, provider_name: str | None = None
+    ) -> bool:
         """True when a missing anchor may be minted for this run.
 
         Minting spends a real synthesis call and writes media, so it is
         limited to the OpenRouter/Fish provider with a usable key, and is
-        never attempted when ``required_tts_model`` is unset and the provider
-        is something else.
+        never attempted for any other provider (ElevenLabs included).
         """
+        provider_name = provider_name or self._provider_name()
         if self._anchor_mint_attempted:
             return False
-        provider_name = self._provider_name()
-        # required_tts_model pins the run to OpenRouter/Fish; any other
-        # provider cannot mint an anchor for it.
+        # required_tts_model pins the run to one provider; any other provider
+        # cannot mint an anchor for it.
         if required_tts_model and provider_name != "openrouter":
             return False
         if provider_name != "openrouter":
@@ -620,6 +678,7 @@ class AudioProcessor:
         self,
         tts_config: OpenRouterTTSConfig | None,
         required_tts_model: str | None,
+        provider_name: str | None = None,
     ) -> VoiceAnchor | None:
         """Synthesise ``<assets>/audio/voice_anchor.wav`` once, then pin it.
 
@@ -630,7 +689,7 @@ class AudioProcessor:
         (~0.96 same-voice similarity with a reference vs ~0.71 without).
         Every failure is logged and the run simply continues without an anchor.
         """
-        if not self._should_mint_anchor(required_tts_model):
+        if not self._should_mint_anchor(required_tts_model, provider_name):
             return None
         self._anchor_mint_attempted = True
         try:
@@ -681,6 +740,7 @@ class AudioProcessor:
         duration: float,
         stages: Dict[str, Any],
         required_tts_model: str | None,
+        provider_name: str = "",
     ) -> Tuple[str, float, Dict[str, Any]]:
         destination = target_dir / cache_path.name
         if destination.resolve() != cache_path.resolve():
@@ -702,7 +762,7 @@ class AudioProcessor:
                 "sfx": bool(getattr(self, "enable_sfx", True)),
                 "music": bool(getattr(self, "enable_music", True)),
                 "cache_hit": True,
-                "tts_provider": "openrouter" if required_tts_model else "",
+                "tts_provider": provider_name if required_tts_model else "",
                 "tts_model": required_tts_model or "",
             }
         )
@@ -791,13 +851,17 @@ class AudioProcessor:
         performance_plan: Optional[PerformancePlan] = None,
         required_tts_model: str | None = None,
         tts_config: OpenRouterTTSConfig | None = None,
+        tts_provider: str | None = None,
+        elevenlabs_config: ElevenLabsTTSConfig | None = None,
     ) -> Tuple[Optional[str], float]:
         """Synthesize the narration with one pinned voice.
 
         The default is a single API call for the whole script, which is the
         only reliable way to get one consistent timbre (the provider re-rolls
         the voice on every request). Per-segment synthesis with the same
-        anchor is kept only as a fallback when that call fails.
+        anchor is kept only as a fallback when that call fails — except for
+        ElevenLabs, which always makes exactly one whole-script request and
+        raises on failure instead of spending more credits elsewhere.
         """
         use_chatterbox = getattr(self.config, "use_chatterbox", False)
         out_dir = output_dir
@@ -811,6 +875,8 @@ class AudioProcessor:
             model_override=required_tts_model,
             performance_plan=performance_plan,
             tts_config=tts_config,
+            tts_provider_override=tts_provider,
+            elevenlabs_config=elevenlabs_config,
             voice_anchor_path=self._voice_anchor.audio_path if self._voice_anchor else None,
             target_loudness=_resolve_target_loudness(self.config),
             alignment_model=self._alignment_model(),
@@ -822,15 +888,14 @@ class AudioProcessor:
             ),
         )[:16]
 
-        configured_provider = getattr(self.config, "tts_provider", None)
-        if configured_provider is None:
-            # Preserve legacy configs that only provided use_chatterbox while
-            # keeping the current PipelineConfig default on Fish Audio.
-            provider_name = "chatterbox" if use_chatterbox else "edge-tts"
-        else:
-            provider_name = str(configured_provider or "openrouter").strip().lower()
-        if required_tts_model and provider_name != "openrouter":
-            raise RuntimeError("This run requires OpenRouter Fish Audio TTS")
+        provider_name = self._provider_name(tts_provider)
+        if provider_name == "elevenlabs":
+            return self._synthesize_elevenlabs(
+                text,
+                out_dir,
+                suffix,
+                elevenlabs_config or self._elevenlabs_config(),
+            )
         attempted_openrouter = False
         if provider_name == "openrouter" and openrouter_keys().has_keys:
             attempted_openrouter = True
@@ -931,6 +996,40 @@ class AudioProcessor:
                 except Exception as chatterbox_error:
                     print(f"      Chatterbox fallback also failed: {chatterbox_error}")
             return None, 0.0
+
+    def _synthesize_elevenlabs(
+        self,
+        text: str,
+        output_dir: Path,
+        suffix: str,
+        config: ElevenLabsTTSConfig,
+    ) -> Tuple[Optional[str], float]:
+        """One paid request for the whole script; a failure is raised, not retried.
+
+        The provider's shared cache makes a re-render (even ``--force``) reuse
+        the same narration instead of paying for it twice.
+        """
+        spoken = str(text or "").strip()
+        if not spoken:
+            raise RuntimeError("Narration script is empty")
+        cache_dir = resolve_cache_dir()
+        provider = ElevenLabsTTSProvider(
+            api_key=elevenlabs_key(),
+            config=config,
+            cache_dir=cache_dir,
+        )
+        result = provider.synthesize(spoken, output_dir / f"elevenlabs_{suffix}")
+        self._require_audio(result.path, "ElevenLabs narration")
+        self._tts_calls += 1
+        self._tts_mode = "single"
+        self._tts_metadata = {
+            "tts_provider": "elevenlabs",
+            "tts_model": result.model or config.model,
+            "fallback_used": False,
+        }
+        self._spoken_script = spoken
+        narration = self._canonical_narration(result.path, output_dir, suffix)
+        return narration, self._narration_duration(narration, 0.0)
 
     def _synthesize_openrouter(
         self,
@@ -1417,6 +1516,7 @@ def process_audio(
     performance_plan: Optional[PerformancePlan] = None,
     required_tts_model: str | None = None,
     tts_config: OpenRouterTTSConfig | None = None,
+    tts_provider: str | None = None,
 ) -> Tuple[Optional[str], float, Dict[str, Any]]:
     """
     Process full audio pipeline in a single call.
@@ -1428,6 +1528,7 @@ def process_audio(
         config: PipelineConfig class (uses defaults if None)
         audio_prompt_path: Optional reference audio for voice cloning
         music_mood: Mood for background music selection
+        tts_provider: Explicit narration provider for this run
 
     Returns:
         (final_audio_path, actual_duration, stages_completed_dict)
@@ -1443,6 +1544,7 @@ def process_audio(
         performance_plan=performance_plan,
         required_tts_model=required_tts_model,
         tts_config=tts_config,
+        tts_provider=tts_provider,
     )
 
 
@@ -1456,6 +1558,8 @@ def audio_cache_key(
     model_override: str | None = None,
     performance_plan: PerformancePlan | None = None,
     tts_config: OpenRouterTTSConfig | None = None,
+    tts_provider_override: str | None = None,
+    elevenlabs_config: ElevenLabsTTSConfig | None = None,
     voice_anchor_path: str | None = None,
     target_loudness: float | None = None,
     alignment_model: str | None = None,
@@ -1504,12 +1608,17 @@ def audio_cache_key(
         archetype_name,
         music_mood,
         getattr(config, "use_chatterbox", False),
-        getattr(config, "tts_provider", os.getenv("PLOTFLICKS_TTS_PROVIDER", "openrouter")),
+        tts_provider_override
+        or getattr(
+            config, "tts_provider", os.getenv("PLOTFLICKS_TTS_PROVIDER", "openrouter")
+        ),
         model_override or os.getenv("OPENROUTER_TTS_MODEL", "fish-audio/s2.1-pro-free:free"),
         tts_config.voice if tts_config else os.getenv("OPENROUTER_TTS_VOICE", ""),
+        tts_config.style_instruction if tts_config else "",
         tts_config.response_format if tts_config else os.getenv("OPENROUTER_TTS_RESPONSE_FORMAT", "mp3"),
         tts_config.reference_text if tts_config else "",
         tts_config.reference_audio if tts_config else "",
+        elevenlabs_config.cache_signature() if elevenlabs_config else "",
         getattr(config, "tts_style_version", "natural-sync-v2"),
         os.getenv("PLOTFLICKS_TTS_VOICE", ""),
         os.getenv("PLOTFLICKS_TTS_RATE", ""),

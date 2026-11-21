@@ -20,6 +20,35 @@ _FALLBACK_CUES = {
 }
 
 
+def _tts_prosody(text: str) -> str:
+    """Conservative TTS-only pacing cues; never changes the words themselves.
+
+    A run-on clause split and an em-dash pause after a short punchy beat give
+    Fish Audio natural breath points to follow. The original segment text (kept
+    on ``NarrationSegment.text``) is still what captions and alignment use.
+    """
+    sentences = [s for s in re.split(r"(?<=[.!?…])\s+", text.strip()) if s]
+    if not sentences:
+        return text
+    expanded: list[str] = []
+    for sentence in sentences:
+        match = re.search(r",\s+(and|but)\s+", sentence) if len(sentence.split()) > 12 else None
+        if match is None:
+            expanded.append(sentence)
+            continue
+        rest = sentence[match.end():]
+        expanded.append(f"{sentence[:match.start()].rstrip()}.")
+        expanded.append(rest[:1].upper() + rest[1:])
+    parts = [expanded[0]]
+    for previous, sentence in zip(expanded, expanded[1:]):
+        if parts[-1] == previous and len(previous.split()) <= 5:
+            parts[-1] = previous.rstrip(".!?…") + " \u2014"
+            parts.append(sentence[:1].lower() + sentence[1:])
+        else:
+            parts.append(sentence)
+    return " ".join(parts)
+
+
 @dataclass(frozen=True)
 class NarrationSegment:
     """One spoken production beat with a controlled delivery direction."""
@@ -35,8 +64,14 @@ class NarrationSegment:
     beat_role: str = "setup"
 
     def cue_text(self) -> str:
-        """Return Fish Audio S2-compatible text without leaking raw cue syntax."""
-        text = self.text.strip()
+        """Return Fish Audio S2-compatible text without leaking raw cue syntax.
+
+        The text gets a light micro-pacing pass so the synthesiser has natural
+        breath/pause cues to follow; the original ``text`` is kept for captions
+        and alignment. The cue tag is added after pacing so the tag itself is
+        never rewritten.
+        """
+        text = _tts_prosody(self.text.strip())
         cue = re.sub(r"[\[\]\r\n]", " ", self.emotion).strip()
         cue = re.sub(r"\s+", " ", cue)
         if not cue or cue.lower() == "neutral":

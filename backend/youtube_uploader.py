@@ -1,4 +1,6 @@
 import json
+import os
+import tempfile
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
@@ -13,6 +15,46 @@ try:
     _GOOGLE_AVAILABLE = True
 except ImportError:
     _GOOGLE_AVAILABLE = False
+
+
+def _write_credentials_file(token_path: Path, creds) -> None:
+    """Serialize credentials with ``to_json()`` and persist them atomically.
+
+    ``Credentials.to_json_file`` was removed from google-auth; calling it fails
+    with AttributeError. This mirrors the Sideplot scheduler's secure persistence
+    without importing that module (no awkward uploader -> scheduler coupling).
+
+    The JSON is written to a same-directory ``mkstemp`` file, flushed/fsynced,
+    then promoted with ``os.replace`` so a reader sees a complete token only.
+    On failure the temp file is removed. ``chmod 0o600`` is best-effort and
+    POSIX-only: Windows cannot set a DACL via chmod, and ``os.replace`` inherits
+    the parent directory's ACL, so token privacy on Windows relies on the
+    containing directory (e.g. ``~``) being private to the user. A custom DACL
+    on an old token is not copied; doing so needs pywin32, which is not an
+    installed dependency. Token contents are never printed or logged.
+    """
+    payload = creds.to_json()
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(token_path.parent), prefix=token_path.name + ".", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass  # best-effort; POSIX mode bits unavailable on some filesystems
+        os.replace(tmp_name, token_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def get_youtube_credentials(token_path: Optional[str] = None) -> Optional[Credentials]:
@@ -62,7 +104,7 @@ def get_youtube_credentials(token_path: Optional[str] = None) -> Optional[Creden
             ['https://www.googleapis.com/auth/youtube.upload']
         )
         
-        print(f"\n🔑 YouTube Authentication Required")
+        print(f"\n[YouTube] Authentication Required")
         print(f"   Opening browser at localhost for OAuth2 consent...")
         print(f"   Token will be saved to: {token_path}")
         print(f"   Please complete the authentication in your browser.")
@@ -74,11 +116,10 @@ def get_youtube_credentials(token_path: Optional[str] = None) -> Optional[Creden
             success_message="Authentication successful! You can close this browser window."
         )
         
-        # Save credentials
-        token_path.parent.mkdir(parents=True, exist_ok=True)
-        creds.to_json_file(str(token_path))
-        
-        print(f"   ✓ Credentials saved to {token_path}")
+        # Save credentials (to_json_file was removed from google-auth)
+        _write_credentials_file(token_path, creds)
+
+        print(f"   [OK] Credentials saved to {token_path}")
         return creds
         
     except Exception as e:

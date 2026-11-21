@@ -33,6 +33,8 @@ __all__ = [
     "DEFAULT_TRUE_PEAK_DB",
     "DEFAULT_LRA",
     "SAMPLE_RATE",
+    "resolve_ffmpeg_binary",
+    "resolve_ffprobe_binary",
     "LoudnessMeasurement",
     "MixResult",
     "measure_loudness",
@@ -51,15 +53,13 @@ SILENT_LUFS = -70.0
 #: At or below this the source has no usable programme material.
 SILENT_SKIP_THRESHOLD = -60.0
 
-#: Voice bus: rumble filter, de-esser, gentle RMS compressor.
-#: NOTE: acompressor ``threshold`` is a LINEAR amplitude (0.063 ~ -24 dBFS)
-#: and ``makeup`` is a LINEAR multiplier (1.6 ~ +4 dB). Writing
-#: ``threshold=-18dB`` would not parse.
+#: Voice bus: rumble filter and a gentle, slow compressor so the Fish TTS
+#: keeps its natural resonance instead of the "processed podcast" sheen that
+#: a de-esser + fast compressor added. makeup is LINEAR (1.4 ~ +2.9 dB).
 VOICE_CHAIN = (
     "highpass=f=85:poles=2,"
-    "deesser=i=0.35:m=0.5:f=0.5,"
-    "acompressor=threshold=0.063:ratio=3:attack=8:release=180:"
-    "makeup=1.6:knee=2.8:detection=rms"
+    "acompressor=threshold=0.063:ratio=2.5:attack=10:release=150:"
+    "makeup=1.4:knee=3:detection=rms"
 )
 
 #: Force every bus to one sample rate / layout so sidechaincompress and
@@ -75,11 +75,7 @@ FINAL_LIMITER = "alimiter=limit=0.891:attack=5:release=50:level=disabled"
 #: soxr tail keeps a dynamic-mode loudnorm (192 kHz) at 48 kHz.
 OUTPUT_RESAMPLE = f"aresample={SAMPLE_RATE}:resampler=soxr"
 
-_KNOWN_FFMPEG = (
-    r"C:\Users\Devab\AppData\Local\Microsoft\WinGet\Packages"
-    r"\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe"
-    r"\ffmpeg-7.1.1-full_build\bin\ffmpeg.exe"
-)
+_WINGET_PACKAGES = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages"
 
 _JSON_OBJECT_RE = re.compile(r"\{[^{}]*\}")
 
@@ -112,37 +108,52 @@ class MixResult:
 # ---------------------------------------------------------------------------
 
 
-def _resolve_binary(env_var: str, name: str) -> str:
-    """Resolve ``ffmpeg``/``ffprobe``: env var, PATH, then known install."""
-    override = os.environ.get(env_var, "").strip()
-    if override:
-        if Path(override).is_file():
-            return override
-        raise RuntimeError(f"{env_var} is set to {override!r} but that file does not exist")
+def resolve_binary(name: str, env_vars: tuple[str, ...]) -> str:
+    """Resolve an FFmpeg tool from an override, PATH, or an existing WinGet install."""
+    for env_var in env_vars:
+        override = os.environ.get(env_var, "").strip()
+        if override:
+            if Path(override).is_file():
+                return override
+            raise RuntimeError(f"{env_var} is set to {override!r} but that file does not exist")
 
     on_path = shutil.which(name)
     if on_path:
         return on_path
 
-    known = Path(_KNOWN_FFMPEG)
-    candidate = known.with_name(f"{name}.exe")
-    if candidate.is_file():
-        return str(candidate)
+    if _WINGET_PACKAGES.is_dir():
+        for candidate in sorted(_WINGET_PACKAGES.glob(f"Gyan.FFmpeg*/**/bin/{name}.exe")):
+            if candidate.is_file():
+                return str(candidate)
 
     raise RuntimeError(
-        f"Could not find {name}: set {env_var}, add it to PATH, or install "
-        f"ffmpeg at {known.parent}"
+        f"Could not find {name}: put it on PATH or set FFMPEG_BIN"
     )
+
+
+def resolve_ffmpeg_binary() -> str:
+    """Resolve ffmpeg from FFMPEG_BIN/FFMPEG_PATH, PATH, or WinGet."""
+    return resolve_binary("ffmpeg", ("FFMPEG_BIN", "FFMPEG_PATH", "FFMPEG_BINARY"))
+
+
+def resolve_ffprobe_binary() -> str:
+    """Resolve ffprobe from FFPROBE_BIN/FFPROBE_PATH, PATH, or WinGet."""
+    return resolve_binary("ffprobe", ("FFPROBE_BIN", "FFPROBE_PATH", "FFPROBE_BINARY"))
+
+
+def _resolve_binary(env_var: str, name: str) -> str:
+    """Backward-compatible alias for the former private resolver."""
+    return resolve_binary(name, (env_var,))
 
 
 def _ffmpeg_binary() -> str:
     """Path to the ffmpeg executable (cached by the OS/PATH lookup)."""
-    return _resolve_binary("FFMPEG_BINARY", "ffmpeg")
+    return resolve_ffmpeg_binary()
 
 
 def _ffprobe_binary() -> str:
     """Path to the ffprobe executable, sitting beside ffmpeg by default."""
-    return _resolve_binary("FFPROBE_BINARY", "ffprobe")
+    return resolve_ffprobe_binary()
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:

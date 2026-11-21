@@ -27,7 +27,7 @@ class VideoPreset:
     profile: str
     level: str
     pixel_format: str
-    
+
     def get_ffmpeg_params(self, codec: str | None = None) -> List[str]:
         """Get FFmpeg parameters for this preset."""
         params = [
@@ -95,8 +95,8 @@ VIDEO_PRESETS: Dict[str, VideoPreset] = {
     "quality": VideoPreset(
         name="Quality",
         codec="libx264",
-        preset="medium",
-        crf=18,
+        preset="slow",
+        crf=16,
         video_bitrate="8000k",
         audio_codec="aac",
         audio_bitrate="192k",
@@ -203,6 +203,16 @@ AUDIO_PRESETS: Dict[str, AudioPreset] = {
 }
 
 
+#: Narration pacing is calibrated per track because the two voices read at
+#: different speeds against the same word budget maths. Both were measured on
+#: real Fish narration, not guessed: PlotFlicks' denser hook-driven voice
+#: produced 18.1 s from a 60-word script (3.3 words/s), while Sideplot's calm
+#: documentary delivery measures 2.2 words/s. Keep every consumer importing
+#: these instead of re-declaring a private copy.
+PLOTFLICKS_WORDS_PER_SECOND = 3.3
+SIDEPLOT_WORDS_PER_SECOND = 2.2
+
+
 @dataclass(frozen=True)
 class SideplotProfile:
     """Editorial, caption and audio defaults for the Sideplot brand.
@@ -234,7 +244,7 @@ class SideplotProfile:
     # Calibrated against measured Fish narration on documentary delivery, which
     # runs slower than conversational estimates. Overestimating here would let a
     # script through planning only to fail the 30s render gate.
-    words_per_second: float = 2.2
+    words_per_second: float = SIDEPLOT_WORDS_PER_SECOND
     max_shot_seconds: float = 3.5
     min_scene_seconds: float = 1.0
     # Enough shots for a full 30s video at roughly a 2.5s average cut, which is
@@ -327,23 +337,47 @@ class SideplotProfile:
 
 
 # The active Sideplot profile, read once so every stage shares one calibration.
-SIDELPLOT_PROFILE = SideplotProfile.from_env()
+SIDEPLOT_PROFILE = SideplotProfile.from_env()
+# Backwards-compatible misspelling retained for existing imports.
+SIDELPLOT_PROFILE = SIDEPLOT_PROFILE
+
+#: Narration provider for Sideplot and brief videos. Those routes default to
+#: the paid ElevenLabs voice; the rest of the pipeline keeps its own default.
+#: ``SIDEPLOT_TTS_PROVIDER=openrouter`` selects the Fish Audio route instead.
+SIDEPLOT_DEFAULT_TTS_PROVIDER = "elevenlabs"
+#: Providers the Sideplot/brief narration routes can dispatch to.
+SIDEPLOT_TTS_PROVIDERS = ("elevenlabs", "openrouter")
+
+
+def sideplot_tts_provider() -> str:
+    """The explicitly requested Sideplot narration provider, if any.
+
+    An empty result means "use the package's own choice, else the default".
+    A misspelled value fails loudly instead of silently using another paid route.
+    """
+    requested = os.getenv("SIDEPLOT_TTS_PROVIDER", "").strip().lower()
+    if requested and requested not in SIDEPLOT_TTS_PROVIDERS:
+        raise ValueError(
+            f"SIDEPLOT_TTS_PROVIDER={requested!r} is not supported; "
+            f"use one of {', '.join(SIDEPLOT_TTS_PROVIDERS)}"
+        )
+    return requested
 
 
 # Default pipeline configuration
 class PipelineConfig:
     """Configuration for the entire pipeline."""
-    
+
     # Video settings - high quality without paying the cinema preset cost by default
     video_preset: str = "quality"
     target_resolution: tuple = (1080, 1920)  # 9:16 portrait for Shorts
     target_fps: int = 30
     max_duration: int = 30  # seconds
     min_duration: int = 15  # seconds
-    
+
     # Effects settings
     effects_preset: str = "cinematic"
-    
+
     # Audio settings
     audio_preset: str = "dramatic"
     # Fish Audio via OpenRouter is the default narration provider. Chatterbox
@@ -364,7 +398,7 @@ class PipelineConfig:
     background_music_volume: float = 0.18
     music_fade_in: float = 0.5
     music_fade_out: float = 1.2
-    
+
     # AI Generation settings
     ai_provider: str = "groq"  # "groq" (fast) or "gemini" (quality)
     use_ai_stories: bool = True  # Use AI for story generation
@@ -372,7 +406,7 @@ class PipelineConfig:
     story_candidate_count: int = 3  # Generate, score, and keep the strongest concept
     minimum_viral_score: float = 72.0
     save_viral_audit: bool = True
-    
+
     # Advanced editing settings
     use_multi_asset_editing: bool = True  # Use multiple clips per video
     num_clip_segments: int = 8  # More frequent visual changes for Shorts feed retention
@@ -393,7 +427,7 @@ class PipelineConfig:
     strict_content_validation: bool = True
     retain_run_assets: bool = True
     enable_queue: bool = False
-    
+
     # Output settings
     output_format: str = "mp4"
     extract_thumbnail: bool = True
@@ -415,7 +449,7 @@ class PipelineConfig:
     sideplot_platform_copies: bool = SIDELPLOT_PROFILE.keep_platform_copies
     sideplot_audio_stems: bool = SIDELPLOT_PROFILE.keep_audio_stems
     sideplot_preview: bool = SIDELPLOT_PROFILE.keep_preview
-    
+
     # Asset directories (relative to project root)
     assets_dir: str = str(_CONTENT_ROOT / "Assets")
     music_dir: str = str(_CONTENT_ROOT / "Assets" / "library" / "music")
@@ -423,7 +457,7 @@ class PipelineConfig:
     visuals_dir: str = str(_CONTENT_ROOT / "Assets" / "library" / "visuals")
     cache_dir: str = str(_CONTENT_ROOT / "Assets" / "cache")
 
-# ClipNova keeps source ingestion isolated from the existing Shorts asset
+    # ClipNova keeps source ingestion isolated from the existing Shorts asset
     # library and final-video folders.
     clipnova_root: str = str(_CONTENT_ROOT / "ClipNova")
     clipnova_incoming_dir: str = str(_CONTENT_ROOT / "ClipNova" / "Incoming")
@@ -469,15 +503,15 @@ class PipelineConfig:
             "final_videos": clipnova / "Final Videos",
             "rejected": clipnova / "Rejected",
         }
-    
+
     @classmethod
     def get_video_preset(cls) -> VideoPreset:
         return VIDEO_PRESETS[cls.video_preset]
-    
+
     @classmethod
     def get_effects_preset(cls) -> EffectsPreset:
         return EFFECTS_PRESETS[cls.effects_preset]
-    
+
     @classmethod
     def get_audio_preset(cls) -> AudioPreset:
         return AUDIO_PRESETS[cls.audio_preset]

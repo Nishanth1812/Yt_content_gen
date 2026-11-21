@@ -42,6 +42,74 @@ class ContentConstraints:
 CONSTRAINTS = ContentConstraints()
 
 
+# ── Banned-element matching ─────────────────────────────────────────────────
+# The banned list contains the bare phrase "the end". A plain substring match
+# also catches ordinary narration ("at the end of the hall"), which is not a
+# formulaic outro. Only the standalone closing tag is a real banned element, so
+# both hard-gate callers (the story engine and the content validator) share this
+# matcher instead of each growing its own special case.
+
+#: Quoted dialogue, shared by the story engine's tag audit and the Sideplot
+#: craft reviewer. A single quote is a delimiter only at a word boundary: the
+#: apostrophe inside "couldn't", "manager's" or "it's" has word characters on
+#: both sides, so it is never mistaken for an opening or closing quote. The
+#: lazy single-quote body also lets a genuine contraction *inside* quoted
+#: dialogue ("'I couldn't go,'") stay one span. Straight and curly double
+#: quotes are unambiguous and keep their historical behaviour.
+QUOTED_DIALOGUE_RE = re.compile(
+    r"\"[^\"]{2,}\""                          # "hello"
+    r"|\u201c[^\u201d]{2,}\u201d"              # “hello”
+    r"|(?<!\w)'(?!\s)[\s\S]{2,}?'(?!\w)"       # 'hello', but not couldn't
+)
+
+#: Obvious platform-follow promotions in narrated copy. Anchored to a real
+#: platform name so ordinary noir dialogue ("Follow me," she said) stays legal;
+#: a bare "follow me" is deliberately not banned. This is a lexical tripwire,
+#: not a semantic verdict about intent.
+PLATFORM_FOLLOW_RE = re.compile(
+    r"\b(?:follow|find)\s+(?:me|us|my|our)\s+(?:on|at)\s+(?:my\s+|the\s+|our\s+)?"
+    r"(?:instagram|tiktok|youtube|twitter|threads|facebook|snapchat|twitch|linkedin|x)\b"
+    r"|\bfollow\s+my\s+"
+    r"(?:instagram|tiktok|youtube|twitter|threads|facebook|snapchat|twitch|linkedin)\b",
+    re.IGNORECASE,
+)
+
+#: Characters that may open or close a quoted/bracketed standalone closer.
+_END_WRAPPERS = "\"'\u201c\u2018\u201d\u2019()[]"
+
+#: A standalone "The end." / "THE END" closer: its own sentence or line, at the
+#: very end of the text. It may be wrapped in quotes or brackets ("The end.",
+#: '[The end.]'), which are part of the narration's punctuation, not extra
+#: content. It never matches "... at the end of the hall" or "we reached the
+#: end": the leading boundary requires a sentence break (or an opening quote)
+#: and the trailing anchor requires the text to stop right after the closer.
+_STANDALONE_THE_END_RE = re.compile(
+    r"(?:^|(?<=[.!?;,:" + re.escape(_END_WRAPPERS) + r"])\s+|\n)"
+    r"\s*[" + re.escape(_END_WRAPPERS) + r"]?\s*the\s+end"
+    r"\s*[.!?]*[" + re.escape(_END_WRAPPERS) + r"]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_standalone_the_end(text: str) -> bool:
+    """True only for a formulaic standalone 'The end.' outro."""
+    return bool(_STANDALONE_THE_END_RE.search(text or ""))
+
+
+def banned_element_present(text: str, element: str) -> bool:
+    """Whether ``element`` occurs in ``text`` as a banned item.
+
+    Plain elements keep their historical case-insensitive substring behaviour.
+    The bare phrase ``"the end"`` is the sole exception: it is banned only as a
+    standalone outro, never as part of normal narration.
+    """
+    if not element:
+        return False
+    if " ".join(str(element).lower().split()) == "the end":
+        return is_standalone_the_end(text)
+    return str(element).lower() in (text or "").lower()
+
+
 # ── Animated-fruit lane coherence ───────────────────────────────────────────
 # The animated-fruit lane stars exactly one fruit per archetype. A script that
 # mentions a different fruit (or none at all) reads as a broken, stitched

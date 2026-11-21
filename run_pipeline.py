@@ -349,7 +349,21 @@ def generate_story_engine_candidates(
             )
             continue
         try:
-            story = contract_to_story_output(contract, archetype, constraints)
+            story = contract_to_story_output(
+                contract,
+                archetype,
+                constraints,
+                # The plan's assigned topic rides on the candidate; without it
+                # the story would claim no trend and every later gate would
+                # fall back to the run's primary trend for all candidates.
+                # Pass None (not "") for a legacy candidate: contract_to_story_output
+                # treats None as "no topic supplied" and falls back to the
+                # documented constraints.trend_topic, whereas "" is an explicit
+                # empty topic that silently bypasses that fallback. StoryCandidate
+                # defaults .trend to "", so the empty value must be normalised.
+                trend_topic=(getattr(candidate, "trend", None) or None),
+                contract_score=candidate.score,
+            )
         except (TypeError, ValueError) as error:
             rejected.append(
                 {
@@ -362,6 +376,9 @@ def generate_story_engine_candidates(
             continue
         result = validate_story_content(story, constraints)
         if result.passed:
+            # The craft score is attached by the conversion bridge above. It
+            # is a last tie-breaker only (see _reselect_with_craft_tiebreak);
+            # stories from other lanes simply have no such attribute.
             stories.append(story)
         else:
             rejected.append(
@@ -373,6 +390,32 @@ def generate_story_engine_candidates(
                 }
             )
     return stories, rejected
+
+
+def _reselect_with_craft_tiebreak(scored_candidates):
+    """Re-order already-scored candidates with the contract craft score last.
+
+    ``select_best_story`` owns the established ranking: trend alignment first,
+    then the viral score. Both stay in front here, so a better craft score can
+    only separate candidates the existing ranking already considers tied.
+    Stories without a research-engine score fall back to 0.0, which leaves
+    template and legacy lanes exactly where they were.
+
+    Returns ``(best_story, best_audit, ordered_candidates)``.
+    """
+    if not scored_candidates:
+        raise ValueError("No scored candidates to re-select")
+
+    def rank(item):
+        story, audit = item
+        return (
+            float(audit.metrics.get("trend_alignment", 1.0)),
+            float(audit.score),
+            float(getattr(story, "contract_score", 0.0) or 0.0),
+        )
+
+    ordered = sorted(scored_candidates, key=rank, reverse=True)
+    return ordered[0][0], ordered[0][1], ordered
 
 
 def _alignment_tokens(alignment) -> list:
@@ -1266,6 +1309,9 @@ def main():
         story_candidates,
         constraints,
         required_trend=primary_trend,
+    )
+    story, viral_audit, scored_candidates = _reselect_with_craft_tiebreak(
+        scored_candidates
     )
     from pipeline.performance_plan import ensure_performance_plan
     ensure_performance_plan(story)

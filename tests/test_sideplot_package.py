@@ -56,6 +56,18 @@ class SideplotPackageTests(unittest.TestCase):
         self.assertTrue(any("hook.audio_asset" in error and "audio" in error for error in errors))
         self.assertTrue(any("room_tone" in error and "ambience_asset_id" in error for error in errors))
 
+    def test_declared_intent_is_validated_and_optional_for_legacy_packages(self):
+        base = self.package()
+        for value in (True, False):
+            data = dict(base, intent={"fiction": value})
+            self.assertEqual(validate_package(data, Path("/tmp/package.json"), check_files=False), [])
+        # Older/hand-authored packages have no intent; their copy is untouched.
+        self.assertEqual(validate_package(base, Path("/tmp/package.json"), check_files=False), [])
+        for bad in ({"fiction": "yes"}, {"fiction": 1}, {}, "fiction", None):
+            data = dict(base, intent=bad)
+            errors = validate_package(data, Path("/tmp/package.json"), check_files=False)
+            self.assertTrue(any("intent" in error for error in errors), bad)
+
     def test_uvb76_production_example_matches_schema(self):
         example = Path(__file__).resolve().parents[1] / "examples" / "sideplot_001.json"
         self.assertEqual(validate_package(json.loads(example.read_text(encoding="utf-8")), example, check_files=False), [])

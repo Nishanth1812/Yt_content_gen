@@ -1043,10 +1043,17 @@ def batch_generate_stories(
         # so every parse failed and canned templates won. Ask once per candidate instead.
         # shortcut: multi-candidate results are not cached, add per-slot caching if API cost matters.
         stories = []
-        slot_trend = "" if is_surreal else normalized_primary
         from pipeline.dynamic_story_generator import generate_dynamic_story
 
         for slot in range(count):
+            # A failed/timed-out slot must fall back with its OWN assigned
+            # trend, not the run's primary trend: claiming a topic the slot was
+            # never assigned is fabricated context and corrupts scoring.
+            slot_trend = (
+                assigned_trends[slot]
+                if slot < len(assigned_trends)
+                else ("" if is_surreal else normalized_primary)
+            )
             slot_prompt = (
                 f"{combined}\n\nThis is candidate {slot + 1} of {count}. Use a concept and hook "
                 "angle clearly different from the other candidates. Return one JSON story package."

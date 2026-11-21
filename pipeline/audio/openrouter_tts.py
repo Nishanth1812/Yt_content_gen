@@ -43,6 +43,7 @@ def _normalise_response_format(value: Any) -> str:
 class OpenRouterTTSConfig:
     model: str = DEFAULT_MODEL
     voice: str = ""
+    style_instruction: str = ""
     response_format: str = DEFAULT_RESPONSE_FORMAT
     endpoint: str = DEFAULT_ENDPOINT
     timeout_seconds: float = 60.0
@@ -127,7 +128,11 @@ def build_speech_payload(text: str, config: OpenRouterTTSConfig) -> dict[str, An
         raise ValueError("TTS input text cannot be empty")
     payload: dict[str, Any] = {
         "model": config.model,
-        "input": spoken_text,
+        "input": (
+            f"[{config.style_instruction.strip()}] {spoken_text}"
+            if config.style_instruction.strip()
+            else spoken_text
+        ),
         # Never forward an unsupported format, even for a hand-built config.
         "response_format": _normalise_response_format(config.response_format),
     }

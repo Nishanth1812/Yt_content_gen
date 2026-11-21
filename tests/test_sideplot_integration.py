@@ -1,16 +1,55 @@
 import json
 import os
 import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageStat
 from pydub import AudioSegment, generators
 
 from pipeline.audio.openrouter_tts import TTSResult
 from pipeline.sideplot_runner import probe_media, run_sideplot
+
+
+def _seconds(timecode: str) -> float:
+    """SRT timestamp to seconds."""
+    hours, minutes, rest = timecode.strip().split(":")
+    seconds, milliseconds = rest.split(",")
+    return int(hours) * 3600 + int(minutes) * 60 + int(seconds) + int(milliseconds) / 1000
+
+
+def _caption_at(subtitles: str, at: float) -> str:
+    """The caption line the master shows at ``at`` seconds, or an empty string."""
+    for block in subtitles.strip().split("\n\n"):
+        lines = block.splitlines()
+        if len(lines) < 3 or " --> " not in lines[1]:
+            continue
+        start, end = (_seconds(part) for part in lines[1].split(" --> "))
+        if start <= at <= end:
+            return lines[2]
+    return ""
+
+
+def _frame(path: Path, *, at: float | None = None) -> Image.Image:
+    """Decode one frame to RGB, optionally from a point on the video timeline."""
+    with tempfile.TemporaryDirectory() as raw:
+        target = Path(raw) / "frame.png"
+        command = ["ffmpeg", "-y", "-v", "error"]
+        if at is not None:
+            command += ["-ss", f"{at:.3f}"]
+        command += ["-i", str(path), "-frames:v", "1", str(target)]
+        subprocess.run(command, check=True, capture_output=True)
+        with Image.open(target) as frame:
+            return frame.convert("RGB")
+
+
+def _bright_pixels(image: Image.Image, box: tuple[int, int, int, int], *, threshold: int = 200) -> int:
+    """How many near-white pixels a region holds: burned-in text, counted."""
+    histogram = image.crop(box).convert("L").histogram()
+    return sum(histogram[threshold:])
 
 
 class SideplotIntegrationTests(unittest.TestCase):
@@ -29,7 +68,9 @@ class SideplotIntegrationTests(unittest.TestCase):
         # maximum (SideplotProfile.max_duration_seconds). The first four keep
         # their original running order so "But sometimes" still lands at 10s.
         scene_lengths = [3, 3, 4, 2, 3, 4, 3, 4]
-        # One TTS take is sliced by character weight, so fixture line lengths follow it.
+        # Narration is synthesised per scene (the production default), so each
+        # fixture line gets its own measured duration; the values still follow
+        # character weight so the caption/timeline assertions stay exact.
         voice_durations = {line: (len(line) + 1) * 27.0 / sum(len(x) + 1 for x in lines) for line in lines}
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -69,7 +110,7 @@ class SideplotIntegrationTests(unittest.TestCase):
                 "captions": {"enabled": True, "style": "sideplot_default", "max_words": 5, "word_timing_file": "word_timing.json"},
                 "sound_design": {"source_events": [{"asset_id": "simulated_buzz", "start": 0, "end": 3, "gain_db": -8}], "silence_events": [{"start": 10, "end": 12}]},
                 "branding": {"name": "Sideplot", "logo": "media/logo.png", "logo_position": "top_left"},
-                "cover": {"frame_time": 1.0, "text": "THE SIGNAL THAT NEVER STOPS"},
+                "cover": {"frame_time": 4.0, "text": "THE BUZZER"},
                 "sources": [{"title": "Test reference", "url": "https://example.com/reference"}],
                 "metadata": {"youtube_title": "The Buzzer", "youtube_description": "A test package about a signal.", "instagram_caption": "4625 kHz. Still broadcasting.", "instagram_alt_text": "A radio signal test image."},
             }
@@ -79,29 +120,52 @@ class SideplotIntegrationTests(unittest.TestCase):
             calls = []
 
             def local_voice(provider, text, out):
+                # One synthesis call per scene, in scene order: give each call the
+                # duration the fixture assigns to that line.
                 calls.append(text.split("] ", 1)[-1])
+                duration = voice_durations[lines[min(len(calls) - 1, len(lines) - 1)]]
                 out.parent.mkdir(parents=True, exist_ok=True)
-                take = sum((generators.Sine(220).to_audio_segment(duration=round(d * 1000) - 150).apply_gain(-24) + AudioSegment.silent(duration=150) for d in voice_durations.values()), AudioSegment.empty())
+                take = generators.Sine(220).to_audio_segment(duration=round(duration * 1000) - 150).apply_gain(-24) + AudioSegment.silent(duration=150)
                 with take.export(out, format="wav"):
                     pass
                 return TTSResult(out, len(take) / 1000, "fixture", "fixture")
 
             output_root = root / "rendered"
-            with patch.dict(os.environ, {"OPENROUTER_API_KEY": "fixture", "SIDEPLOT_KEEP_REPORTS": "1"}):
+            with patch.dict(os.environ, {"OPENROUTER_API_KEY": "fixture", "SIDEPLOT_KEEP_REPORTS": "1", "SIDEPLOT_TTS_PROVIDER": "openrouter"}):
                 with patch("pipeline.audio.openrouter_tts.OpenRouterTTSProvider.synthesize", autospec=True, side_effect=local_voice), patch("pipeline.sideplot_runner._render_visuals", side_effect=RuntimeError("fixture interrupted before render")):
                     with self.assertRaisesRegex(RuntimeError, "fixture interrupted"):
                         run_sideplot(package_path, output_root=output_root)
                 run_dir = next((output_root / "uvb76-fixture").iterdir())
                 run_id = run_dir.name
                 output = run_sideplot(package_path, output_root=output_root, resume_run_id=run_id)
-            self.assertEqual(len(calls), 1, "one narration take, reused from cache on resume")
+            self.assertEqual(len(calls), 8, "one narration segment per scene, all reused from cache on resume")
 
             self.assertEqual(sorted(path.name for path in output.glob("*.mp4")), ["master.mp4"])
             self.assertTrue(all((output / name).is_file() for name in ("cover.jpg", "metadata.json", "asset_manifest.json", "build_report.json", "qa_report.json", "edl.json", "captions.srt", "script.txt")))
             self.assertFalse((output / "audio").exists(), "WAV stems are intermediates, not deliverables")
             metadata = json.loads((output / "metadata.json").read_text(encoding="utf-8"))
             self.assertEqual(metadata["research_sources"][0]["url"], "https://example.com/reference")
+            cover_record = json.loads((output / "build_report.json").read_text(encoding="utf-8"))["cover"]
+            self.assertEqual(cover_record["source"], "visual.mp4")
+            self.assertEqual(cover_record["frame_time"], 4.0)
+            self.assertEqual(cover_record["text"], "THE BUZZER")
             subtitles = (output / "captions.srt").read_text(encoding="utf-8")
+            # The cover frame must be a moment the master has captioned, or the
+            # "no caption contamination" check below would prove nothing.
+            self.assertTrue(_caption_at(subtitles, cover_record["frame_time"]), "the fixture must caption the cover frame")
+            # The cover is the master's picture at that timestamp without the
+            # burned-in caption: the middle of the frame is identical, while the
+            # caption band the master has inked is empty on the cover.
+            cover_image = _frame(output / "cover.jpg")
+            master_frame = _frame(output / "master.mp4", at=cover_record["frame_time"])
+            middle = (0, 600, 1080, 1200)
+            difference = ImageChops.difference(cover_image.crop(middle), master_frame.crop(middle))
+            self.assertLess(ImageStat.Stat(difference).mean[0], 6.0, "the cover is the same timeline frame")
+            caption_band = (0, 1500, 1080, 1700)
+            master_captions = _bright_pixels(master_frame, caption_band)
+            cover_captions = _bright_pixels(cover_image, caption_band)
+            self.assertGreater(master_captions, 200, "the master must be captioned at the cover frame")
+            self.assertEqual(cover_captions, 0, "the master's burned-in caption must not reach the cover")
             phrase_at = subtitles.index("But sometimes")
             timecode = subtitles.rfind(" --> ", 0, phrase_at)
             start_line = subtitles.rfind(chr(10), 0, timecode) + 1
@@ -122,6 +186,8 @@ class SideplotIntegrationTests(unittest.TestCase):
             report = json.loads((output / "build_report.json").read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "TEST_ONLY_RENDER")
             qa = json.loads((output / "qa_report.json").read_text(encoding="utf-8"))
+            import hashlib
+            self.assertEqual(qa["master_sha256"], hashlib.sha256((output / "master.mp4").read_bytes()).hexdigest())
             self.assertEqual(qa["summary"]["status"], "PASS")
             self.assertEqual(qa["summary"]["resolution"], "1080x1920")
             self.assertEqual(qa["summary"]["caption_timing"], "file")

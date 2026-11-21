@@ -10,6 +10,7 @@ import random
 import re
 from core.constraints import FRUIT_ARCHETYPE_FRUITS, fruits_mentioned
 from pipeline.story_generator import StoryOutput
+from pipeline.social_metadata import CHANNEL_VOICE_CTAS
 
 
 @dataclass
@@ -175,17 +176,8 @@ CATEGORY_DESCRIPTION_LINES = {
 }
 
 COMMENT_CTA_LINES = {
-    "surreal": "Which rule did you catch first — and would you break it?",
-    "mystery": "Which frame changed it for you?",
-    "reddit_story": "Would you have replied?",
-    "psychology": "Which pattern did you recognize first?",
-    "shock": "Which detail made you rewind?",
-    "controversy": "Do you agree or disagree?",
-    "social_commentary": "Which line felt too real?",
-    "motivation": "Which line did you need to hear?",
-    "unbelievable": "When did you stop doubting it?",
-    "conspiracy": "Does this feel random to you?",
-    "creepy_story": "Which part bothered you most?",
+    category: CHANNEL_VOICE_CTAS["documentary"][index % len(CHANNEL_VOICE_CTAS["documentary"])]
+    for index, category in enumerate(TITLE_PATTERNS)
 }
 
 # Hard cap for Shorts titles outside the fruit lane (the fruit lane keeps its
@@ -484,6 +476,14 @@ def _build_title_candidates(story_output: StoryOutput, archetype_name: str) -> L
 
     candidates: List[str] = []
     add = candidates.append
+    contract = getattr(story_output, "contract", None)
+    for value in (
+        getattr(contract, "hook", ""),
+        getattr(contract, "on_screen_hook", ""),
+        getattr(contract, "concept", ""),
+    ):
+        if isinstance(value, str) and value.strip():
+            add(value.strip())
     add(hook_core or phrase or "Watch this twice")
     if phrase and phrase.lower() != hook_core.lower():
         add(phrase)
@@ -637,7 +637,7 @@ def _build_summary_line(story_output: StoryOutput, category: str, archetype_name
 def _build_description(summary_line: str, category: str, tags: List[str]) -> str:
     """Description: keyword summary, one comment-bait question CTA, then the
     exactly-3 hashtags YouTube displays above the Shorts title."""
-    cta_line = COMMENT_CTA_LINES.get(category, "Which part hit hardest for you?")
+    cta_line = COMMENT_CTA_LINES.get(category, CHANNEL_VOICE_CTAS["documentary"][0])
     visible_hashtags = " ".join(f"#{t}" for t in tags[:3])
     return f"{summary_line}\n{cta_line}\n\n{visible_hashtags}\n\n@PlotFlicks"
 

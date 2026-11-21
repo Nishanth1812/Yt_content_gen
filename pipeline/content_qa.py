@@ -11,7 +11,11 @@ This module adds the content-level gates that would have caught those cases:
 * ``text_fruit_match``  - title + narration name the archetype's fruit and no other.
 * ``technical_specs``   - 1080x1920, 12-30s, audio stream present.
 * ``character_colour``  - dominant hue of the main character region matches the fruit.
-* ``caption_fit``       - no bright caption-coloured pixels touching the 20px frame edges.
+* ``caption_fit``       - no near-white glyph-like band touching the 20px frame
+                          edges. Sampled-pixel heuristic only: scene brightness
+                          is judged per edge so a bright upper half cannot hide
+                          a clip at the dark bottom. A finding is caption-like
+                          pixels to verify, not proof of clipping.
 * ``motion``            - the sampled frames are not frozen.
 
 Usage::
@@ -33,8 +37,6 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-
-import numpy as np
 
 __all__ = [
     "ALL_FRUITS",
@@ -90,6 +92,28 @@ CAPTION_BRIGHT_VALUE = 0.78
 CAPTION_MAX_SATURATION = 0.35
 #: Fraction of an edge band that must be caption-like before it counts as clipped.
 CAPTION_PIXEL_FRACTION = 0.01
+#: A clipped glyph makes a short horizontal stroke, not a full-width bright
+#: bar. The old "15% of the whole width per row" rule missed short words such
+#: as "GO!". Require a single contiguous near-white run of this fraction of the
+#: frame width instead; that still rejects a tiny corner accent or scattered
+#: bright pixels while seeing a narrow glyph stroke.
+CAPTION_MIN_TEXT_RUN_FRACTION = 0.06
+#: A uniform near-white scene lights every edge row. If this much of the
+#: frame *behind one edge* is near-white and low-saturation, the brightness is
+#: the scene itself, not clipped text: the sampled pixels cannot prove clipping
+#: in that case. Applied per edge, never across the whole frame, so a bright
+#: upper half cannot silence a real clip on a dark lower edge.
+CAPTION_SCENE_BRIGHT_FRACTION = 0.50
+#: A caption line has vertical extent. Require this many text-like rows so a
+#: stray highlight or a single antialiased edge row is not called a caption.
+CAPTION_MIN_DENSE_ROWS = 2
+#: Sampled pixels alone cannot prove a caption is clipped: a bright scene can
+#: look like a clipped glyph and a glyph on a bright scene can be missed. Say so
+#: in every finding so the report is not read as proof.
+CAPTION_HEURISTIC_NOTE = (
+    "sampled-pixel heuristic only: bright scenes can mimic clipped glyphs and "
+    "glyphs on bright scenes can be missed; verify manually"
+)
 #: Fraction of an edge band that must be occupied by the main character before it
 #: counts as the character running off the frame edge.  Deliberately higher than
 #: the caption fraction: small scene/accent slivers that happen to share the
@@ -393,6 +417,8 @@ def _probe_video(video_path: Path) -> dict:
 
 def _grab_frame(ffmpeg: str, video_path: Path, width: int, height: int, timestamp: float):
     """Decode one frame as raw RGB (fast: no PNG round-trip)."""
+    import numpy as np
+
     command = [
         ffmpeg,
         "-v",
@@ -444,6 +470,8 @@ def _sample_frames(
 
 def _to_hsv(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Vectorised RGB->HSV.  Returns (hue degrees 0-360, saturation, value)."""
+    import numpy as np
+
     scaled = frame.astype(np.float32) / 255.0
     red, green, blue = scaled[..., 0], scaled[..., 1], scaled[..., 2]
     maximum = scaled.max(axis=2)
@@ -466,6 +494,8 @@ def _to_hsv(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 def _dominant_hue(hue: np.ndarray, mask: np.ndarray) -> tuple[float | None, float]:
     """Most common hue inside ``mask`` plus its share."""
+    import numpy as np
+
     if int(mask.sum()) < CHARACTER_MIN_PIXELS:
         return None, 0.0
     histogram, edges = np.histogram(hue[mask], bins=HUE_BINS, range=(0.0, 360.0))
@@ -476,6 +506,8 @@ def _dominant_hue(hue: np.ndarray, mask: np.ndarray) -> tuple[float | None, floa
 
 def _background_hues(hue: np.ndarray, saturation: np.ndarray, value: np.ndarray) -> list[float]:
     """Modal hues of the frame border, used to reject the scene background."""
+    import numpy as np
+
     height, width = hue.shape
     band = max(2, int(BACKGROUND_BAND_FRACTION * width))
     ring = np.zeros((height, width), dtype=bool)
@@ -516,6 +548,8 @@ def _character_hue(frame: np.ndarray) -> float | None:
     as the character, which both falsely rejected real characters on bright
     backgrounds and let a bright blue/orange backdrop pass for the wrong fruit.
     """
+    import numpy as np
+
     hue, saturation, value = _to_hsv(frame)
     height, width = hue.shape
     y0, y1 = int(CHARACTER_CROP[0] * height), int(CHARACTER_CROP[1] * height)
@@ -634,7 +668,35 @@ def _edge_band_rows(height: int) -> int:
     return max(2, int(round(EDGE_BAND_FRACTION * height)))
 
 
+def _longest_true_run(row: np.ndarray) -> int:
+    """Longest stretch of consecutive True cells in one boolean row."""
+    longest = current = 0
+    for value in row:
+        current = current + 1 if value else 0
+        if current > longest:
+            longest = current
+    return longest
+
+
+def _edge_scene_is_bright(caption: np.ndarray, side: str, height: int) -> bool:
+    """Is the half of the frame behind ``side`` broadly near-white?
+
+    The guard is deliberately PER EDGE. A thin clipped caption leaves the rest
+    of its half dark, while a genuinely bright scene (a white backdrop, a
+    sunlit sky) lights that whole half. Judging the frame as one number let a
+    bright upper half silence a real clipped glyph on a dark lower edge - the
+    exact failure this replaces.
+
+    This is only a false-positive guard: sampled pixels cannot prove either
+    case, so a PASS here is not proof that no caption touches the edge.
+    """
+    half = caption[: height // 2, :] if side == "top" else caption[height // 2:, :]
+    return bool(half.size) and float(half.mean()) >= CAPTION_SCENE_BRIGHT_FRACTION
+
+
 def _caption_fit_check(frames: list[tuple[float, np.ndarray]], error: str | None) -> dict:
+    import numpy as np
+
     name = "caption_fit"
     if not frames:
         return {"name": name, "passed": False, "detail": error or "no frames sampled"}
@@ -650,16 +712,30 @@ def _caption_fit_check(frames: list[tuple[float, np.ndarray]], error: str | None
         caption = (value >= CAPTION_BRIGHT_VALUE) & (saturation <= CAPTION_MAX_SATURATION)
 
         # Bright, near-white caption pixels must not touch the top or bottom
-        # frame edge (captions sit at the top/bottom, so that is where
-        # clipping shows up).
-        top = float(caption[:rows, :].mean()) if rows <= frame.shape[0] else 0.0
-        bottom = float(caption[-rows:, :].mean())
-        worst_top = max(worst_top, top)
-        worst_bottom = max(worst_bottom, bottom)
-        if top >= CAPTION_PIXEL_FRACTION:
-            offenders.append(f"{timestamp:.1f}s caption top {top:.1%}")
-        if bottom >= CAPTION_PIXEL_FRACTION:
-            offenders.append(f"{timestamp:.1f}s caption bottom {bottom:.1%}")
+        # frame edge. A short word such as "GO!" makes a narrow glyph stroke,
+        # so look for a contiguous run of that colour rather than a row that is
+        # 15% bright across the whole width. Require several text-like rows and
+        # a minimum band coverage: a corner accent or scattered highlight is
+        # not clipped text on that evidence alone. The scene-brightness guard is
+        # applied per edge so a bright upper half cannot hide a clip at the
+        # dark bottom (and vice versa).
+        min_run = max(3, int(CAPTION_MIN_TEXT_RUN_FRACTION * width))
+        for side, band in (("top", caption[:rows, :]), ("bottom", caption[-rows:, :])):
+            fraction = float(band.mean()) if band.size else 0.0
+            text_rows = sum(1 for row in band if _longest_true_run(row) >= min_run)
+            if side == "top":
+                worst_top = max(worst_top, fraction)
+            else:
+                worst_bottom = max(worst_bottom, fraction)
+            if (
+                not _edge_scene_is_bright(caption, side, height)
+                and fraction >= CAPTION_PIXEL_FRACTION
+                and text_rows >= CAPTION_MIN_DENSE_ROWS
+            ):
+                offenders.append(
+                    f"{timestamp:.1f}s caption-like near-white band at the {side} "
+                    f"edge {fraction:.1%} ({CAPTION_HEURISTIC_NOTE})"
+                )
 
         # The main character must not run off the frame edge either: pixels that
         # share the dominant character hue and reach an edge band mean the
@@ -682,6 +758,10 @@ def _caption_fit_check(frames: list[tuple[float, np.ndarray]], error: str | None
                     & (band_val > CHARACTER_MIN_VALUE)
                 )
                 fraction = float(on_edge.mean()) if on_edge.size else 0.0
+                if side == "left":
+                    worst_left = max(worst_left, fraction)
+                elif side == "right":
+                    worst_right = max(worst_right, fraction)
                 if fraction >= CHARACTER_EDGE_FRACTION:
                     offenders.append(f"{timestamp:.1f}s character {side} {fraction:.1%}")
 
@@ -697,12 +777,15 @@ def _caption_fit_check(frames: list[tuple[float, np.ndarray]], error: str | None
         "detail": (
             f"no clipped caption or edge-runoff character in the edge bands "
             f"(worst top {worst_top:.2%}, bottom {worst_bottom:.2%}, "
-            f"left {worst_left:.2%}, right {worst_right:.2%})"
+            f"left {worst_left:.2%}, right {worst_right:.2%}); "
+            f"{CAPTION_HEURISTIC_NOTE}"
         ),
     }
 
 
 def _motion_check(frames: list[tuple[float, np.ndarray]], error: str | None) -> dict:
+    import numpy as np
+
     name = "motion"
     if len(frames) < 2:
         return {"name": name, "passed": False, "detail": error or "fewer than two frames sampled"}

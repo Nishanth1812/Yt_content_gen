@@ -33,6 +33,16 @@ BACKGROUND = (36, 60, 110)  # saturated navy: exercises background-hue rejection
 BANANA_YELLOW = (245, 214, 60)  # hue ~50
 BLOB_RED = (230, 45, 60)  # hue ~355 - the "red blob" character from the bad runs
 CAPTION_WHITE = (250, 250, 250)
+LIGHT_BACKGROUND = (150, 160, 190)  # light scene, below the near-white caption mask
+NEAR_WHITE_BACKGROUND = (230, 230, 230)  # uniform bright scene: must NOT read as clipped text
+
+#: A tiny 5x7 bitmap font. Real glyphs have strokes and gaps, unlike the old
+#: full-width white bar fixture; this makes "GO!" a realistic short caption.
+FONT_5X7: dict[str, tuple[str, ...]] = {
+    "G": ("01110", "10001", "10000", "10111", "10001", "10001", "01110"),
+    "O": ("00100", "01110", "10001", "10001", "10001", "10001", "01110"),
+    "!": ("00100", "00100", "00100", "00100", "00100", "00000", "00100"),
+}
 
 SMALL_SIZE = (216, 384)
 NEAR_RADIUS_FRACTION = 0.12
@@ -68,6 +78,58 @@ def _frame(
     if caption_rows is not None:
         start, end = caption_rows
         frame[start:end, :] = CAPTION_WHITE
+    return frame
+
+
+def _draw_glyph(
+    frame: np.ndarray,
+    text: str,
+    *,
+    scale: int = 5,
+    x: int = 12,
+    top: int = 0,
+    colour: tuple[int, int, int] = CAPTION_WHITE,
+) -> None:
+    """Draw ``text`` in bitmap glyphs into ``frame`` in place."""
+    for character in text:
+        pattern = FONT_5X7[character]
+        for gy, row in enumerate(pattern):
+            for gx, bit in enumerate(row):
+                if bit == "1":
+                    y0 = top + gy * scale
+                    frame[y0:y0 + scale, x + gx * scale:x + (gx + 1) * scale] = colour
+        x += 6 * scale
+
+
+def _glyph_frame(
+    size: tuple[int, int],
+    text: str,
+    *,
+    background: tuple[int, int, int] = LIGHT_BACKGROUND,
+    scale: int = 5,
+    top: int = 0,
+) -> np.ndarray:
+    """Draw ``text`` in near-white bitmap glyphs on a light background."""
+    width, height = size
+    frame = np.zeros((height, width, 3), dtype=np.uint8)
+    frame[:, :] = background
+    _draw_glyph(frame, text, scale=scale, top=top)
+    return frame
+
+
+def _split_frame(
+    size: tuple[int, int],
+    *,
+    bright_fraction: float = 0.55,
+    bright: tuple[int, int, int] = NEAR_WHITE_BACKGROUND,
+    dark: tuple[int, int, int] = BACKGROUND,
+) -> np.ndarray:
+    """Bright near-white top over a dark navy bottom, as in the QA finding."""
+    width, height = size
+    frame = np.zeros((height, width, 3), dtype=np.uint8)
+    split = int(bright_fraction * height)
+    frame[:split, :] = bright
+    frame[split:, :] = dark
     return frame
 
 
@@ -318,10 +380,116 @@ class TestCaptionHeuristic(unittest.TestCase):
         check = _caption_fit_check([(0.0, frame)], None)
         self.assertTrue(check["passed"])
 
+    def test_small_bright_mark_at_the_edge_is_not_clipped_text(self):
+        # A tiny bright corner accent covers a few percent of the edge band but
+        # is not a caption line. The old heuristic failed on this evidence alone.
+        frame = np.zeros((SMALL_SIZE[1], SMALL_SIZE[0], 3), dtype=np.uint8)
+        frame[:, :] = BACKGROUND
+        frame[0:4, 0:10] = CAPTION_WHITE
+        check = _caption_fit_check([(0.0, frame)], None)
+        self.assertTrue(check["passed"], check["detail"])
+
+    def test_scattered_bright_pixels_at_the_edge_are_not_clipped_text(self):
+        rng = np.random.default_rng(7)
+        frame = np.zeros((SMALL_SIZE[1], SMALL_SIZE[0], 3), dtype=np.uint8)
+        frame[:, :] = BACKGROUND
+        band = frame[:4]
+        band[rng.integers(0, 4, 120), rng.integers(0, SMALL_SIZE[0], 120)] = CAPTION_WHITE
+        check = _caption_fit_check([(0.0, frame)], None)
+        self.assertTrue(check["passed"], check["detail"])
+
+    def test_single_bright_edge_row_is_not_a_caption_line(self):
+        frame = np.zeros((SMALL_SIZE[1], SMALL_SIZE[0], 3), dtype=np.uint8)
+        frame[:, :] = BACKGROUND
+        frame[0:1, :] = CAPTION_WHITE
+        check = _caption_fit_check([(0.0, frame)], None)
+        self.assertTrue(check["passed"], check["detail"])
+
+    def test_clipped_short_glyph_caption_is_detected(self):
+        # "GO!" is only a few percent of the frame width, so the old 15%-of-width
+        # row rule could not see it. The glyph strokes form short contiguous runs.
+        frame = _glyph_frame(SMALL_SIZE, "GO!")
+        check = _caption_fit_check([(0.0, frame)], None)
+        self.assertFalse(check["passed"])
+        self.assertIn("edge", check["detail"])
+
+    def test_uniform_bright_scene_is_not_a_clipped_caption(self):
+        # A near-white, low-saturation background fills the whole frame: every
+        # edge row is "bright", but that is a bright scene, not clipped text.
+        frame = np.zeros((SMALL_SIZE[1], SMALL_SIZE[0], 3), dtype=np.uint8)
+        frame[:, :] = NEAR_WHITE_BACKGROUND
+        check = _caption_fit_check([(0.0, frame)], None)
+        self.assertTrue(check["passed"], check["detail"])
+
+    def test_centred_short_glyph_caption_is_accepted(self):
+        frame = _glyph_frame(
+            SMALL_SIZE, "GO!", top=int(0.60 * SMALL_SIZE[1])
+        )
+        check = _caption_fit_check([(0.0, frame)], None)
+        self.assertTrue(check["passed"], check["detail"])
+
     def test_no_frames_reports_the_sampling_error(self):
         check = _caption_fit_check([], "no frames could be decoded")
         self.assertFalse(check["passed"])
         self.assertIn("no frames", check["detail"])
+
+
+class TestCaptionPerEdgeSceneGuard(unittest.TestCase):
+    """A bright upper half must not silence a real clip on the dark lower edge.
+
+    These reproduce the independent QA finding: at 1080x1920 the top 55% was
+    near-white, the bottom navy, and a white "GO!" glyph clipped at the bottom
+    produced an erroneous PASS because the old guard judged scene brightness
+    across the whole frame.
+    """
+
+    def test_clipped_glyph_on_dark_bottom_with_bright_top_is_detected(self):
+        # The exact finding, at native resolution. scale 30 keeps a 3-cell
+        # glyph stroke (90px) above min_run (0.06 * 1080 = 64px).
+        frame = _split_frame((1080, 1920))
+        _draw_glyph(frame, "GO!", scale=30, top=1920 - 7 * 30)
+        check = _caption_fit_check([(0.0, frame)], None)
+        self.assertFalse(check["passed"], check["detail"])
+        self.assertIn("bottom", check["detail"])
+        # The report must state the pixel-heuristic limit, not claim proof.
+        self.assertIn("verify manually", check["detail"])
+
+    def test_same_opposite_edge_finding_is_detected_at_small_size(self):
+        frame = _split_frame(SMALL_SIZE)
+        _draw_glyph(frame, "GO!", scale=5, top=SMALL_SIZE[1] - 7 * 5)
+        check = _caption_fit_check([(0.0, frame)], None)
+        self.assertFalse(check["passed"], check["detail"])
+        self.assertIn("bottom", check["detail"])
+
+    def test_bright_top_without_a_bottom_glyph_is_accepted(self):
+        # The bright top is a natural bright scene edge, not a clip. Judging it
+        # per edge must leave the clean navy bottom alone and pass the frame.
+        frame = _split_frame(SMALL_SIZE)
+        check = _caption_fit_check([(0.0, frame)], None)
+        self.assertTrue(check["passed"], check["detail"])
+
+    def test_bright_textured_scene_is_not_a_clipped_caption(self):
+        # A bright, textured (but still near-white) background fills the frame.
+        # Texture must not be read as a clipped glyph, and the per-edge guard
+        # must still protect both edges from false positives.
+        rng = np.random.default_rng(42)
+        grey = rng.integers(220, 256, size=(SMALL_SIZE[1], SMALL_SIZE[0]), dtype=np.uint8)
+        frame = np.dstack([grey, grey, grey])
+        check = _caption_fit_check([(0.0, frame)], None)
+        self.assertTrue(check["passed"], check["detail"])
+
+    def test_clipped_bottom_glyph_on_bright_textured_top_is_detected(self):
+        # Bright textured sky above, navy below with a real clipped "GO!".
+        # Texture at one edge must not hide a clip at the opposite dark edge.
+        frame = _split_frame(SMALL_SIZE)
+        rng = np.random.default_rng(7)
+        split = int(0.55 * SMALL_SIZE[1])
+        grey = rng.integers(220, 256, size=(split, SMALL_SIZE[0]), dtype=np.uint8)
+        frame[:split] = np.dstack([grey, grey, grey])
+        _draw_glyph(frame, "GO!", scale=5, top=SMALL_SIZE[1] - 7 * 5)
+        check = _caption_fit_check([(0.0, frame)], None)
+        self.assertFalse(check["passed"], check["detail"])
+        self.assertIn("bottom", check["detail"])
 
 
 class TestMotionHeuristic(unittest.TestCase):

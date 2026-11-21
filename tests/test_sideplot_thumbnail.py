@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageStat
 
 from core.config import SideplotProfile
 from pipeline.sideplot_thumbnail import (
@@ -25,6 +25,10 @@ class CoverPromptTests(unittest.TestCase):
         self.assertIn("9:16", prompt)
         self.assertIn("no text, no logos, no watermarks", prompt)
         self.assertNotIn("clickbait!", prompt)
+
+    def test_prompt_asks_for_a_readable_focal_subject(self):
+        prompt = cover_prompt("the lighthouse keeper", "The light never went on.")
+        self.assertIn("clearly readable focal subject", prompt)
 
 
 class ThumbnailRequestTests(unittest.TestCase):
@@ -120,6 +124,36 @@ class ComposeCoverTests(unittest.TestCase):
             self.assertEqual(metadata["cover"], "thumbnail.jpg")
             self.assertFalse((run / "cover.jpg").exists(), "a review folder holds one cover")
             self.assertFalse((run / ".thumbnail_raw.png").exists(), "the raw generation is an intermediate")
+
+
+class SubjectReadabilityTests(unittest.TestCase):
+    @staticmethod
+    def _luminance(image, box):
+        return ImageStat.Stat(image.crop(box).convert("L")).mean[0]
+
+    def test_dark_subject_is_lifted_without_brightening_the_whole_frame(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "frame.jpg"
+            image = Image.new("RGB", (1080, 1920), (8, 8, 10))
+            ImageDraw.Draw(image).rectangle((300, 200, 780, 900), fill=(30, 30, 34))
+            image.save(source, "JPEG")
+            output = compose_cover(source, Path(folder) / "cover.jpg", "")
+            with Image.open(output) as cover:
+                subject = self._luminance(cover, (360, 300, 720, 800))
+                background = self._luminance(cover, (100, 1500, 300, 1700))
+
+        self.assertGreater(subject, 30)
+        self.assertLess(background, 15)
+
+    def test_already_readable_frame_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "bright.jpg"
+            Image.new("RGB", (1080, 1920), (180, 180, 180)).save(source, "JPEG")
+            output = compose_cover(source, Path(folder) / "cover.jpg", "")
+            with Image.open(output) as cover:
+                luminance = self._luminance(cover, (360, 300, 720, 800))
+
+        self.assertAlmostEqual(luminance, 180, delta=2)
 
 
 if __name__ == "__main__":

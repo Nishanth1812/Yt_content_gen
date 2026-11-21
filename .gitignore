@@ -212,6 +212,8 @@ assets/
 
 # Sideplot script builds: media, caches and rendered runs
 sideplot_runs/
+.tmp_preview/
+/out.mp3
 
 
 # Generated local media / validation artifacts

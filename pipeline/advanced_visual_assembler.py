@@ -37,6 +37,13 @@ _SUBTITLE_CACHE = {}
 _GRAIN_CACHE = {}
 
 
+def _cache_store(cache: dict, key, value, max_size: int = 16) -> None:
+    # Full-frame arrays are large; 16 entries cover recent reuse without retaining a batch forever.
+    if key not in cache and len(cache) >= max_size:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
+
+
 class TerminalEncodingLogger:
     """Minimal MoviePy logger that prints coarse terminal progress."""
 
@@ -172,9 +179,6 @@ VIRAL_CONFIG = {
     'micro_zoom_amount': 1.02,
     
     # Tension pulse for pattern interrupts
-    'tension_pulse_enabled': True,
-    'tension_pulse_amount': 1.02,
-    
     # Reveal effect — punchy but professional
     'reveal_flash_enabled': True,
     'reveal_flash_intensity': 1.15,
@@ -1091,7 +1095,7 @@ def create_watermark_overlay(size: tuple, channel_name: str = "@PlotFlicks") -> 
     draw.text((x, y), channel_name, font=font, fill=(255, 255, 255, 120))
     
     result = np.array(img)
-    _OVERLAY_CACHE[cache_key] = result
+    _cache_store(_OVERLAY_CACHE, cache_key, result)
     return result
 
 
@@ -1139,7 +1143,7 @@ def create_brand_overlay(size: tuple, branding: dict) -> np.ndarray:
         )
         draw.text((text_x, y), handle, font=font, fill=(*color, 245))
     result = np.array(overlay)
-    _OVERLAY_CACHE[cache_key] = result
+    _cache_store(_OVERLAY_CACHE, cache_key, result)
     return result
 
 
@@ -1170,7 +1174,7 @@ def create_brand_cta_overlay(size: tuple, text: str, color: str = "#FFFFFF") -> 
     )
     draw.text((x, y), text, font=font, fill=(*fill, 255))
     result = np.array(overlay)
-    _OVERLAY_CACHE[cache_key] = result
+    _cache_store(_OVERLAY_CACHE, cache_key, result)
     return result
 
 
@@ -1258,7 +1262,7 @@ def create_subscribe_overlay(size: tuple, style: str = "subtle") -> Optional[np.
         full_overlay.paste(overlay, (x_pos, y_pos), overlay)
         
         result = np.array(full_overlay)
-        _OVERLAY_CACHE[cache_key] = result
+        _cache_store(_OVERLAY_CACHE, cache_key, result)
         return result
 
 
@@ -1310,7 +1314,7 @@ def create_like_overlay(size: tuple, text: str = "👍 if this scared you") -> O
     full_overlay.paste(overlay, (x_pos, y_pos), overlay)
     
     result = np.array(full_overlay)
-    _OVERLAY_CACHE[cache_key] = result
+    _cache_store(_OVERLAY_CACHE, cache_key, result)
     return result
 
 
@@ -1360,7 +1364,7 @@ def create_follow_overlay(size: tuple, text: str = "@PlotFlicks 🔔") -> Option
     full_overlay.paste(overlay, (x_pos, y_pos), overlay)
     
     result = np.array(full_overlay)
-    _OVERLAY_CACHE[cache_key] = result
+    _cache_store(_OVERLAY_CACHE, cache_key, result)
     return result
 
 
@@ -1711,7 +1715,7 @@ def create_kinetic_subtitle_clip(
             global_index += 1
 
     array = np.array(img)
-    _SUBTITLE_CACHE[cache_key] = array
+    _cache_store(_SUBTITLE_CACHE, cache_key, array, max_size=4)
     return ImageClip(array).set_duration(float(duration)).set_fps(60)
 
 
@@ -1847,7 +1851,7 @@ def assemble_advanced_video(
     """
     from moviepy.editor import (
         VideoFileClip, AudioFileClip, CompositeVideoClip,
-        concatenate_videoclips
+        concatenate_videoclips, vfx
     )
     from core.config import PipelineConfig
     from pipeline.encoding import choose_encoder, detect_encoder_names
@@ -1892,9 +1896,9 @@ def assemble_advanced_video(
     target_fps = getattr(PipelineConfig, "target_fps", video_preset.fps)
     grain_key = (target_width, target_height, 10)
     if grain_key not in _GRAIN_CACHE:
-        _GRAIN_CACHE[grain_key] = create_film_grain(
+        _cache_store(_GRAIN_CACHE, grain_key, create_film_grain(
             (target_width, target_height), intensity=grain_key[2]
-        )
+        ), max_size=2)
     film_grain = _GRAIN_CACHE[grain_key]
     
     # Calculate viral pacing - faster cuts in first half.
@@ -2024,13 +2028,23 @@ def assemble_advanced_video(
         base_clip = concatenate_videoclips(processed_clips, method="compose", padding=transition_padding)
         if base_clip.duration > duration:
             base_clip = base_clip.subclip(0, duration)
+        elif base_clip.duration < duration:
+            base_clip = base_clip.fx(
+                vfx.freeze,
+                t=max(0.0, base_clip.duration - 1.0 / target_fps),
+                freeze_duration=duration - base_clip.duration,
+            )
     
     print_progress("Applying VIRAL effects (hook zoom + drift)", 4)
     
     # Determine zoom drift direction for variety
     zoom_in_direction = random.choice([True, False])
     clip_duration = duration
-    hook_overlay = create_hook_text_overlay(story_output, archetype_name, (target_width, target_height))
+    hook_overlay = (
+        None
+        if getattr(story_output, "precise_caption_timing", False)
+        else create_hook_text_overlay(story_output, archetype_name, (target_width, target_height))
+    )
     interrupt_times = []
     interrupt_base_times = pacing_preset.get("pattern_interrupt_base_times",
                                               VIRAL_CONFIG["pattern_interrupt_base_times"])
@@ -2143,6 +2157,12 @@ def assemble_advanced_video(
         return result
     
     base_clip = base_clip.fl(add_viral_effects)
+    final_hold = 1.0
+    base_clip = base_clip.fx(
+        vfx.freeze,
+        t=max(0.0, duration - 1.0 / target_fps),
+        freeze_duration=final_hold,
+    )
     
     # Ensure clip properties
     base_clip.duration = float(duration)
@@ -2156,7 +2176,7 @@ def assemble_advanced_video(
     
     # Composite with explicit size
     final = CompositeVideoClip([base_clip] + subtitle_clips, size=(target_width, target_height))
-    final.duration = float(duration)
+    final.duration = float(duration + final_hold)
     final.fps = float(target_fps)
     
     # Add audio

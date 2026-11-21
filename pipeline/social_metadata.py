@@ -23,6 +23,7 @@ Copy strategy:
 
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any
 
@@ -30,6 +31,19 @@ TITLE_LIMIT = 60
 COVER_LIMIT = 40
 MAX_TAGS = 8
 DESCRIPTION_TAGS = 3
+BRAND_TAGS = ("#sideplot", "#internetstories")
+CHANNEL_VOICE_CTAS: dict[str, tuple[str, ...]] = {
+    "documentary": (
+        "What detail stayed with you?",
+        "Which part changed how you saw it?",
+        "What do you think happened next?",
+    ),
+    "hype": (
+        "Which detail caught you off guard?",
+        "Would you have seen that coming?",
+        "What would you do next?",
+    ),
+}
 
 _TOKEN = re.compile(r"[A-Za-z][A-Za-z'\u2019]*")
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
@@ -295,12 +309,22 @@ def _first_sentence(script: str) -> str:
     return _SENTENCE_SPLIT.split(line, maxsplit=1)[0].strip()
 
 
-def _title_candidates(brief) -> list[tuple[str, bool]]:
+def _title_candidates(brief, contract=None) -> list[tuple[str, bool]]:
     """Candidate titles as ``(text, fits_without_truncation)`` pairs."""
     topic = _clean(getattr(brief, "topic", "") or "")
     phrase = _topic_phrase(topic)
     first = _first_sentence(getattr(brief, "script", "") or "")
     raw = []
+    for value in (
+        getattr(contract, "hook", ""),
+        getattr(contract, "on_screen_hook", ""),
+        f"{getattr(contract, 'concept', '').rstrip('?.!')}?"
+        if isinstance(getattr(contract, "concept", ""), str)
+        and getattr(contract, "concept", "").strip()
+        else "",
+    ):
+        if isinstance(value, str) and value.strip():
+            raw.append(value.strip())
     if first:
         raw.append(first)
     if phrase:
@@ -326,8 +350,8 @@ def _title_candidates(brief) -> list[tuple[str, bool]]:
     return candidates
 
 
-def _title(brief) -> str:
-    candidates = _title_candidates(brief)
+def _title(brief, contract=None) -> str:
+    candidates = _title_candidates(brief, contract)
     # A complete hook always beats one that had to be cut off mid-thought.
     pool = [text for text, complete in candidates if complete] or [
         text for text, _complete in candidates
@@ -345,9 +369,9 @@ def _title(brief) -> str:
     return best or candidates[0][0]
 
 
-def _cover_note(brief, title: str) -> str:
+def _cover_note(brief, title: str, contract=None) -> str:
     """Short Reels cover text: the title if it fits, else the shortest hook that does."""
-    for candidate in (title, *(text for text, _complete in _title_candidates(brief))):
+    for candidate in (title, *(text for text, _complete in _title_candidates(brief, contract))):
         if len(candidate) <= COVER_LIMIT:
             return candidate
     return _fit(title, COVER_LIMIT)
@@ -417,8 +441,8 @@ def _discovery_tags(topic: str, script: str, limit: int = 3) -> list[str]:
 
 
 def _hashtags(topic: str, script: str) -> list[str]:
-    """Up to eight lowercase tags: #shorts, niche tags, discovery tags."""
-    tags = ["#shorts"]
+    """Up to eight lowercase tags: #shorts, brand tags, discovery tags."""
+    tags = ["#shorts", *BRAND_TAGS]
     for tag in _niche_tags(topic) + _discovery_tags(topic, script):
         if tag not in tags:
             tags.append(tag)
@@ -433,16 +457,27 @@ def _hashtags(topic: str, script: str) -> list[str]:
 # --------------------------------------------------------------------------- #
 # copy blocks
 # --------------------------------------------------------------------------- #
-def _summary(topic: str) -> str:
+def _summary(topic: str, contract=None) -> str:
+    promise = getattr(contract, "audience_promise", "")
+    trigger = getattr(contract, "send_trigger", "")
+    concept = getattr(contract, "concept", "")
+    specifics = [
+        value.strip()
+        for value in (promise, trigger, concept)
+        if isinstance(value, str) and value.strip()
+    ]
+    if specifics:
+        return " ".join(specifics[:2])
     display = _fix_case(_display(topic)) or "This story"
     return f"{display} \u2014 explained in under a minute"
 
 
-def _pinned_comment(topic: str) -> str:
-    phrase = _fix_case(_topic_phrase(topic)) or "this"
-    if _is_clause(phrase):
-        return f"Tell me honestly: what's your take on {_lower_first(phrase)}?"
-    return f"Tell me honestly: which part of {_lower_first(phrase)} surprised you most?"
+def _channel_cta(text: str, channel_voice: str, topic: str = "") -> str:
+    bank = CHANNEL_VOICE_CTAS.get(channel_voice, CHANNEL_VOICE_CTAS["documentary"])
+    seed = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:8], "big")
+    cta = bank[seed % len(bank)]
+    phrase = _fix_case(_topic_phrase(topic))
+    return f"On {phrase}: {cta[0].lower()}{cta[1:]}" if phrase else cta
 
 
 def _credits(pexels_sources: list[dict]) -> list[str]:
@@ -454,22 +489,28 @@ def _credits(pexels_sources: list[dict]) -> list[str]:
     ]
 
 
-def build_social_metadata(brief, pexels_sources: list[dict]) -> dict[str, Any]:
+def build_social_metadata(
+    brief,
+    pexels_sources: list[dict],
+    contract=None,
+    channel_voice: str = "documentary",
+) -> dict[str, Any]:
     topic = getattr(brief, "topic", "") or ""
     script = getattr(brief, "script", "") or ""
     cta = (getattr(brief, "cta", "") or "").strip()
     brand = getattr(brief, "brand", None)
     handle = (getattr(brand, "handle", "") or "").strip()
 
-    title = _title(brief)
+    title = _title(brief, contract)
     hashtags = _hashtags(topic, script)
+    pinned_comment = _channel_cta(f"{topic}\n{script}", channel_voice, topic)
     credits = _credits(pexels_sources)
     credit_text = "\n".join(credits)
 
     description = "\n\n".join(
         part
         for part in (
-            _summary(topic),
+            _summary(topic, contract),
             cta,
             " ".join(hashtags[:DESCRIPTION_TAGS]),
             handle,
@@ -486,14 +527,14 @@ def build_social_metadata(brief, pexels_sources: list[dict]) -> dict[str, Any]:
         "title": title,
         "description": description,
         "tags": [tag[1:] for tag in hashtags],
-        "pinned_comment": _pinned_comment(topic),
+        "pinned_comment": pinned_comment,
         "video_file": "final.mp4",
         "thumbnail_file": "thumbnail.jpg",
     }
     instagram = {
         "caption": caption,
         "hashtags": hashtags,
-        "cover_note": _cover_note(brief, title),
+        "cover_note": _cover_note(brief, title, contract),
         "alt_text": f"Vertical captioned video about {_clean(topic) or 'this topic'}.",
         "video_file": "final.mp4",
         "thumbnail_file": "thumbnail.jpg",

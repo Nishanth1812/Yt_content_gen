@@ -12,7 +12,7 @@ PLATFORMS = {"instagram_reels", "youtube_shorts"}
 ASSET_TYPES = {"video", "image", "audio"}
 ACQUISITIONS = {"supplied", "direct_url", "search"}
 ROLES = {"authentic_source", "illustrative", "graphic", "music", "ambience"}
-TOP_LEVEL = {"schema_version", "content_id", "series", "topic", "platforms", "target_duration", "format", "hook", "scenes", "assets", "captions", "sound_design", "branding", "metadata", "cover", "loop", "test_only", "sources", "voice"}
+TOP_LEVEL = {"schema_version", "content_id", "series", "topic", "platforms", "target_duration", "format", "hook", "scenes", "assets", "captions", "sound_design", "branding", "metadata", "cover", "loop", "test_only", "sources", "voice", "intent"}
 
 
 def validate_package(
@@ -291,6 +291,16 @@ def validate_package(
             valid_loop = False
         if not valid_loop:
             errors.append("loop: declare matching source_events at the opening and ending with loop=true")
+    # `intent` is optional so older, hand-authored packages keep working. When
+    # present it must declare a real boolean: the runner forwards this value to
+    # metadata.json and the upload relies on it for the fiction disclosure, so
+    # a string or a truthy object could silently drop a mandatory label.
+    if "intent" in data:
+        intent = data["intent"]
+        if not isinstance(intent, dict):
+            errors.append("intent: expected an object")
+        elif "fiction" not in intent or not isinstance(intent["fiction"], bool):
+            errors.append("intent.fiction: required boolean")
     metadata = data.get("metadata", {})
     if isinstance(metadata, dict):
         requested_metadata = {

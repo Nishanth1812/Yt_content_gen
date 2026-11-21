@@ -17,7 +17,14 @@ Design rules:
   measured"`` with warning severity and a detail naming what the caller
   must supply. A required artifact (the delivered video) that cannot be
   probed at all fails hard instead.
-* Nothing is ever reported as passing with a fabricated number.
+* Nothing is ever reported as passing with a fabricated number. An
+  unmeasured gate therefore has ``passed=False`` too: an absent input is
+  neither a measured pass nor a measured failure, and must never be counted
+  as a pass. Advisory (warning-severity) gates still do not block the build,
+  so legacy reports that lack the newer inputs remain schedulable.
+* Every result carries a machine-readable ``status`` (``"pass"``,
+  ``"fail"`` or ``"not_measured"``) so callers can tell those three states
+  apart without string-matching ``measured``.
 
 The speaker-alignment / drift / loudness inputs are the plain ``to_dict()``
 shapes of the Phase 1 dataclasses (:class:`pipeline.audio.aligner
@@ -41,6 +48,9 @@ from typing import Any, Callable, Sequence
 
 __all__ = [
     "BANNED_PHRASES",
+    "BLACK_PIX_TH",
+    "BLACK_TAIL_END_SLACK_SECONDS",
+    "BLACK_TAIL_MIN_DURATION",
     "CAPTION_MAX_ON_SCREEN_SECONDS",
     "CAPTION_SAFE_BAND_MAX_Y",
     "CAPTION_SAFE_RIGHT_EDGE_X",
@@ -52,6 +62,7 @@ __all__ = [
     "GATE_NAMES",
     "HOOK_DELIVERY_LIMIT_SECONDS",
     "TEXT_SHARE_CEILING",
+    "NOT_MEASURED",
     "GateResult",
     "QaContext",
     "QaReport",
@@ -76,6 +87,21 @@ TRUE_PEAK_TOLERANCE = 0.2  # dB
 DEFAULT_DRIFT_THRESHOLD = 0.8
 HEAD_SILENCE_BUDGET_SECONDS = 0.12
 HOOK_DELIVERY_LIMIT_SECONDS = 3.0
+#: How close to the end of the video a black interval must reach to count as a
+#: dead final sample. ffmpeg reports black_end at the first non-black frame (or
+#: at EOF), so a few frames of slack absorb frame-timing rounding without
+#: mistaking an ordinary mid-video black stretch for the ending.
+BLACK_TAIL_END_SLACK_SECONDS = 0.15
+
+#: Conservative blackdetect pixel threshold. The old 0.10 (luma ~26/255) also
+#: called a legitimately dark final scene "black"; 0.08 (~20/255) still catches
+#: true black (including compressed limited-range black) while preserving dark
+#: non-black footage. This is a pixel heuristic, not proof of a dead sample.
+BLACK_PIX_TH = 0.08
+#: A dead final sample can be shorter than the 0.4s the general black_frames
+#: gate needs. The tail gate looks for a shorter stretch but only accepts one
+#: that actually reaches the last video frame, so mid-edit dips still pass.
+BLACK_TAIL_MIN_DURATION = 0.12
 
 #: The spoken hook may not eat more than this share of the video.
 HOOK_MAX_VIDEO_SHARE = 0.15
@@ -93,6 +119,10 @@ MAX_STATIC_SHOT_SLACK_SECONDS = 2.0  # moving shots may overrun by this much
 SHOT_COVER_GAP_SECONDS = 0.2
 STREAM_START_SLACK_SECONDS = 0.05
 Loudness_fallback = -70.0  # reported for silence / "-inf" measurements
+
+#: The single literal that marks a gate whose input was unavailable. Kept as a
+#: constant so ``GateResult.status`` and every producer agree on the sentinel.
+NOT_MEASURED = "not measured"
 
 #: Phrases a narration may never contain (filler, platform bait, series-yap).
 BANNED_PHRASES: tuple[str, ...] = (
@@ -129,6 +159,18 @@ class GateResult:
     detail: str = ""  # extra context
     severity: str = "error"  # "error" | "warning"
 
+    @property
+    def status(self) -> str:
+        """Machine-readable outcome: ``"pass"``, ``"fail"`` or ``"not_measured"``.
+
+        Derived from the existing fields so every gate return site stays
+        unchanged and old callers keep working. An unavailable input is never
+        conflated with a measured fail even though both have ``passed=False``.
+        """
+        if self.measured == NOT_MEASURED:
+            return "not_measured"
+        return "pass" if self.passed else "fail"
+
     def to_dict(self) -> dict:
         return {
             "name": self.name,
@@ -137,6 +179,7 @@ class GateResult:
             "expected": self.expected,
             "detail": self.detail,
             "severity": self.severity,
+            "status": self.status,
         }
 
 
@@ -182,9 +225,24 @@ class QaReport:
         """Every WARNING-severity gate that did not pass."""
         return tuple(g for g in self.gates if g.severity == "warning" and not g.passed)
 
+    def not_measured(self) -> tuple[GateResult, ...]:
+        """Every gate whose input was unavailable (never counted as a pass)."""
+        return tuple(g for g in self.gates if g.status == "not_measured")
+
+    def summary(self) -> dict[str, int]:
+        """Counts that keep measured outcomes distinct from unavailable inputs."""
+        return {
+            "gates": len(self.gates),
+            "passed": sum(g.status == "pass" for g in self.gates),
+            "failed": sum(g.status == "fail" for g in self.gates),
+            "not_measured": len(self.not_measured()),
+            "warnings": len(self.warnings()),
+        }
+
     def to_dict(self) -> dict:
         return {
             "passed": self.passed,
+            "summary": self.summary(),
             "gates": [gate.to_dict() for gate in self.gates],
         }
 
@@ -318,9 +376,16 @@ def measure_loudness(path: str | Path) -> dict:
 
 
 def detect_black_intervals(
-    path: str | Path, min_duration: float = 0.4
+    path: str | Path,
+    min_duration: float = 0.4,
+    pix_th: float = BLACK_PIX_TH,
 ) -> list[tuple[float, float]]:
-    """``[(start, end), ...]`` black intervals of at least ``min_duration``."""
+    """``[(start, end), ...]`` black intervals of at least ``min_duration``.
+
+    ``min_duration`` is passed to ffmpeg as ``d``: the general gate asks for
+    0.4s, the final-sample gate asks for a shorter window so a brief dead tail
+    is not skipped. ``pix_th`` stays conservative so dark footage is preserved.
+    """
     ffmpeg = resolve_ffmpeg_binary()
     code, _stdout, stderr = _run_process(
         [
@@ -330,7 +395,7 @@ def detect_black_intervals(
             "-i",
             str(path),
             "-vf",
-            "blackdetect=d=0.4:pix_th=0.10",
+            f"blackdetect=d={min_duration:g}:pix_th={pix_th:g}",
             "-f",
             "null",
             "-",
@@ -338,13 +403,11 @@ def detect_black_intervals(
     )
     if code != 0:
         raise RuntimeError(f"blackdetect failed for {path}: {stderr.strip()[-300:]}")
-    intervals = [
+    return [
         (float(start), float(end))
-        for start, end, _duration in _BLACK_INTERVAL_RE.findall(stderr)
+        for start, end, duration in _BLACK_INTERVAL_RE.findall(stderr)
+        if float(duration) >= min_duration - 1e-6
     ]
-    if min_duration == 0.4:
-        return intervals  # the filter's d=0.4 already guarantees the length
-    return [(start, end) for start, end in intervals if end - start >= min_duration]
 
 
 def detect_freeze_starts(path: str | Path) -> list[float]:
@@ -524,6 +587,7 @@ class _QaInputs:
         self._loudness = context.loudness if context.loudness else None
         self._loudness_source = "supplied by the caller" if self._loudness else ""
         self._black: tuple[list[tuple[float, float]], str] | None = None
+        self._tail_black: tuple[list[tuple[float, float]], str] | None = None
         self._freeze: tuple[list[float], str] | None = None
         self._head_silence: tuple[float, str] | None = None
 
@@ -627,6 +691,23 @@ class _QaInputs:
             self._black = (state, error)
         return self._black
 
+    def tail_black_intervals(self) -> tuple[list[tuple[float, float]], str]:
+        """Short black stretches used only by the final-sample gate."""
+        if self._tail_black is None:
+            state: list[tuple[float, float]] = []
+            error = ""
+            if not self.video_ready:
+                error = "no delivered video to analyse"
+            else:
+                try:
+                    state = detect_black_intervals(
+                        self.video_path, min_duration=BLACK_TAIL_MIN_DURATION
+                    )
+                except Exception as run_error:  # noqa: BLE001
+                    state, error = [], str(run_error)
+            self._tail_black = (state, error)
+        return self._tail_black
+
     def freeze_starts(self) -> tuple[list[float], str]:
         if self._freeze is None:
             state: list[float] = []
@@ -688,7 +769,7 @@ def _gate(name: str):
                 return GateResult(
                     name,
                     False,
-                    "not measured",
+                    NOT_MEASURED,
                     "gate raised an exception; see detail",
                     f"{name} gate raised: {error}",
                     _GATE_SEVERITY.get(name, "error"),
@@ -701,13 +782,18 @@ def _gate(name: str):
 
 
 def _not_measured(name: str, expected: str, detail: str) -> GateResult:
-    """Explicit 'input unavailable' result: never a fabricated pass."""
-    return GateResult(name, True, "not measured", expected, detail, "warning")
+    """Explicit 'input unavailable' result: never a fabricated pass.
+
+    ``passed=False`` records that nothing was measured; the warning severity
+    keeps this advisory so a legacy report lacking a newer input is not
+    silently turned into a hard failure by the scheduler.
+    """
+    return GateResult(name, False, NOT_MEASURED, expected, detail, "warning")
 
 
 def _hard_unavailable(name: str, expected: str, detail: str) -> GateResult:
     """The delivered video itself is unusable: fail hard, measure nothing."""
-    return GateResult(name, False, "not measured", expected, detail, "error")
+    return GateResult(name, False, NOT_MEASURED, expected, detail, "error")
 
 
 def _video_missing(inputs: _QaInputs) -> str:
@@ -1153,7 +1239,10 @@ def _gate_video_duration(inputs: _QaInputs) -> GateResult:
 @_gate("video.black_frames")
 def _gate_black_frames(inputs: _QaInputs) -> GateResult:
     name = "video.black_frames"
-    expected = f"no black interval >= 0.4s (blackdetect d=0.4, pix_th=0.10)"
+    expected = (
+        f"no black interval >= 0.4s "
+        f"(blackdetect d=0.4, pix_th={BLACK_PIX_TH:g})"
+    )
     if not inputs.video_ready:
         return _hard_unavailable(name, expected, _video_missing(inputs))
     intervals, error = inputs.black_intervals()
@@ -1170,6 +1259,63 @@ def _gate_black_frames(inputs: _QaInputs) -> GateResult:
             f"dead black at {longest[0]:.2f}s..{longest[1]:.2f}s — the render lane failed here"
         )
     return GateResult(name, passed, measured, expected, detail, "error")
+
+
+@_gate("video.final_black")
+def _gate_final_black(inputs: _QaInputs) -> GateResult:
+    """A black interval that reaches the end of the video is a dead final sample.
+
+    Ordinary reveal transitions dip through black for a fraction of a second in
+    the middle of the edit; that is legitimate and is covered by
+    ``video.black_frames``. An interval that still holds at the last frame is
+    different: the renderer never fades out after the final scene, so a black
+    tail means the edit failed to fill the end of the timeline. The old report
+    only measured the *start* of black stretches and called them warnings, so a
+    fully black ending shipped as READY_FOR_REVIEW.
+
+    The search window is shorter than ``video.black_frames`` so a sub-0.4s tail
+    is caught, and the pixel threshold is conservative so a dark non-black
+    ending is not called dead. A near-black ending whose pixels are
+    indistinguishable from true black remains outside what a pixel threshold
+    can prove; that limit is reported rather than hidden.
+    """
+    name = "video.final_black"
+    expected = (
+        f"no black interval reaching the end of the video stream "
+        f"(blackdetect d={BLACK_TAIL_MIN_DURATION:g}, pix_th={BLACK_PIX_TH:g}; "
+        f"within {BLACK_TAIL_END_SLACK_SECONDS:g}s of the stream duration)"
+    )
+    if not inputs.video_ready:
+        return _hard_unavailable(name, expected, _video_missing(inputs))
+    # blackdetect reports times on the video stream. Comparing black_end to the
+    # container duration misses a tail when the audio bed runs longer than the
+    # picture, so use the video stream's duration and a short search window.
+    intervals, error = inputs.tail_black_intervals()
+    if error:
+        return _not_measured(name, expected, f"blackdetect failed: {error}")
+    duration = inputs.video_duration
+    if not duration:
+        return _not_measured(name, expected, "the video stream duration could not be read")
+    cutoff = duration - BLACK_TAIL_END_SLACK_SECONDS
+    tails = [pair for pair in intervals if pair[1] >= cutoff and pair[1] > pair[0]]
+    if tails:
+        start, end = max(tails, key=lambda pair: pair[1] - pair[0])
+        return GateResult(
+            name,
+            False,
+            f"dead black {start:.2f}s..{end:.2f}s at the end of the {duration:.2f}s video",
+            expected,
+            "the render did not fill the end of the timeline",
+            "error",
+        )
+    return GateResult(
+        name,
+        True,
+        f"no black interval reaches the end of the {duration:.2f}s video stream",
+        expected,
+        "",
+        "error",
+    )
 
 
 @_gate("video.frozen_frames")
@@ -1548,7 +1694,7 @@ _GATE_SEVERITY.update(
     }
 )
 
-#: All 26 evaluated gates, in report order.
+#: All 27 evaluated gates, in report order.
 _GATES: tuple[Callable[[_QaInputs], GateResult], ...] = (
     _gate_audio_loudness,
     _gate_audio_true_peak,
@@ -1566,6 +1712,7 @@ _GATES: tuple[Callable[[_QaInputs], GateResult], ...] = (
     _gate_fps,
     _gate_video_duration,
     _gate_black_frames,
+    _gate_final_black,
     _gate_frozen_frames,
     _gate_static_shot,
     _gate_shot_coverage,
