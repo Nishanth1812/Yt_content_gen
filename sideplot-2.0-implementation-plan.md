@@ -670,7 +670,7 @@ sideplot:
 
 ## 18. Dependent phases, tasks and acceptance criteria
 
-Implement in dependency order; do not start the next phase until the previous acceptance checks pass. Phase 0's *documentation inventory* is complete (§2), but baseline measurement and live capability probes remain implementation gates. **Latest explicit order (§0):** implementation may now proceed in dependency order with multiple subagents as an **explicit exception** to the Phase 0 acceptance gate — the baseline stays unmeasured, no provider charges or live probes are authorized, and this is **not** a claim that Phase 0 acceptance passed.
+Implement in dependency order and verify each phase's acceptance criteria before proceeding. Phase 0's *documentation inventory* is complete (§2), but its dry-run baseline remains unmeasured and live capability probes remain unauthorized. **Latest explicit order (§0):** implementation may proceed with multiple subagents as an **explicit exception** to the Phase 0 acceptance gate. This does not mark Phase 0 accepted, authorize live probes, or waive later phase gates. No provider charges or live probes are authorized.
 
 ### Phase 0 — Discovery baseline and safety rails
 - **Tasks:** confirm §2 inventory against runtime; inspect last ten publication records and local planning report (record what is missing); measure baseline dry-run quality, cost, time, failures, resources; verify Remotion license eligibility/runtime. (The "add opt-in flags and rollback" task has been moved to Phase 1, where its first consumer exists — see the resolved mismatch in §0.)
