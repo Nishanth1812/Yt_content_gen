@@ -49,11 +49,13 @@ class TestIntelligenceTools(unittest.TestCase):
                 self.assertNotIn("write_composition", tool_names_for(agent_id))
 
     def test_tools_for_returns_callables(self):
-        for agent_id in AGENT_IDS:
-            with self.subTest(agent_id=agent_id):
-                self.assertTrue(
-                    all(callable(fn) for fn in tools_for(agent_id, ToolScope(Path.cwd())))
-                )
+        with tempfile.TemporaryDirectory() as tmp:
+            scope = ToolScope(Path(tmp) / "workspace")
+            for agent_id in AGENT_IDS:
+                with self.subTest(agent_id=agent_id):
+                    self.assertTrue(
+                        all(callable(fn) for fn in tools_for(agent_id, scope))
+                    )
 
     def test_source_read_is_confined_to_application_owned_root(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -104,20 +106,23 @@ class TestIntelligenceTools(unittest.TestCase):
 
     def test_model_facing_tools_never_expose_a_root(self):
         """No model-visible tool signature may accept a root or absolute path."""
-        scope = ToolScope(Path.cwd())
-        for agent_id, tool_name in (
-            ("research", "read_cached_source"),
-            ("research", "read_planning_report"),
-            ("video_editor", "read_composition"),
-            ("video_editor", "write_composition"),
-        ):
-            with self.subTest(agent_id=agent_id, tool_name=tool_name):
-                tool = next(fn for fn in tools_for(agent_id, scope) if fn.__name__ == tool_name)
-                params = Function.from_callable(tool).parameters["properties"]
-                self.assertNotIn("root", params)
-                self.assertNotIn("path", params)
-                with self.assertRaises(TypeError):
-                    tool(root=str(Path.cwd()))
+        with tempfile.TemporaryDirectory() as tmp:
+            scope = ToolScope(Path(tmp) / "workspace")
+            for agent_id, tool_name in (
+                ("research", "read_cached_source"),
+                ("research", "read_planning_report"),
+                ("video_editor", "read_composition"),
+                ("video_editor", "write_composition"),
+            ):
+                with self.subTest(agent_id=agent_id, tool_name=tool_name):
+                    tool = next(
+                        fn for fn in tools_for(agent_id, scope) if fn.__name__ == tool_name
+                    )
+                    params = Function.from_callable(tool).parameters["properties"]
+                    self.assertNotIn("root", params)
+                    self.assertNotIn("path", params)
+                    with self.assertRaises(TypeError):
+                        tool(root=str(tmp))
 
     def test_outlier_score_requires_a_cohort_and_floor(self):
         low = outlier_score(10.0, [1.0, 2.0, 3.0])

@@ -11,6 +11,9 @@ contain IDs and relative paths; it cannot name a root or an absolute path.
 from __future__ import annotations
 
 import json
+import os
+import re
+import stat
 import statistics
 from pathlib import Path
 from typing import Callable, Iterable
@@ -23,6 +26,108 @@ class ToolAccessError(PermissionError):
 
 
 MAX_COMPOSITION_BYTES = 512 * 1024
+MAX_SOURCE_READ_BYTES = 1024 * 1024
+MAX_PLANNING_REPORT_BYTES = 256 * 1024
+
+# This is a second-line filename check inside an application-owned root, not a
+# content classifier. It covers common credential/config names without treating
+# ordinary prose names such as "keyboard" or "key-moments" as credentials.
+_SECRET_TOKENS = (
+    r"\.env",
+    r"envrc",
+    r"dotenv",
+    r"env",
+    r"secrets?",
+    r"credentials?",
+    r"passwords?",
+    r"passwd",
+    r"htpasswd",
+    r"api[_-]?keys?",
+    r"private[_-]?keys?",
+    r"access[_-]?keys?",
+    r"service[_-]?accounts?",
+    r"netrc",
+    r"pgpass",
+    r"npmrc",
+    r"pypirc",
+    r"keystore",
+    r"p12",
+    r"pfx",
+    r"auth",
+    r"server(?:[_-]|\.)?pem",
+    r"docker",
+    r"id[_-]?(?:rsa|ed25519|dsa|ecdsa)",
+)
+_SECRET_NAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:" + "|".join(_SECRET_TOKENS) + r")(?:[^a-z0-9]|$)"
+)
+_SECRET_EMBEDDED_RE = re.compile(r"(?:secrets?|credentials?|passwords?)(?:$|[^a-z0-9])")
+_TOKEN_FILE_RE = re.compile(r"(?:^|[._])tokens?(?:[._]|$)")
+
+# Junctions and other reparse points are not reported by Path.is_symlink() on
+# Windows, so their lstat file attributes must be inspected explicitly.
+_REPARSE_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+
+
+def _is_secret_shaped(relative: str | Path) -> bool:
+    """True when any path component looks like a credential or dotenv file."""
+    return any(
+        _SECRET_NAME_RE.search(part.lower())
+        or _SECRET_EMBEDDED_RE.search(part.lower())
+        or _TOKEN_FILE_RE.search(part.lower())
+        for part in Path(relative).parts
+    )
+
+
+def _has_reparse_attribute(info: os.stat_result) -> bool:
+    """True for a symlink or any Windows reparse point (e.g. a junction)."""
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return bool(getattr(info, "st_file_attributes", 0) & _REPARSE_ATTRIBUTE)
+
+
+def _reject_unsafe_components(root: Path, candidate: Path) -> None:
+    """Reject reparse points before resolution."""
+    current = root
+    for part in candidate.parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ToolAccessError("cannot inspect path components") from exc
+        if _has_reparse_attribute(info):
+            raise ToolAccessError(
+                "symlink/reparse-point path components are not allowed"
+            )
+
+
+def _read_bounded_text(path: Path, limit: int, label: str) -> str:
+    """Read a bounded regular file from an application-owned scope.
+
+    The path checks and open are not an atomic OS-level sandbox; callers must
+    keep scoped roots free of untrusted concurrent writers.
+    """
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise ToolAccessError(f"cannot read {label}") from exc
+    if _has_reparse_attribute(info):
+        raise ToolAccessError(f"{label} is not a regular file")
+    if not stat.S_ISREG(info.st_mode):
+        raise ToolAccessError(f"{label} is not a regular file")
+    if info.st_nlink > 1:
+        raise ToolAccessError(f"{label} has multiple links")
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(limit + 1)
+    except OSError as exc:
+        raise ToolAccessError(f"cannot read {label}") from exc
+    if len(data) > limit:
+        raise ToolAccessError(f"{label} exceeds size limit")
+    return data.decode("utf-8", errors="replace")
+
 
 TRUSTED_COMPONENTS = (
     "media-frame",
@@ -48,7 +153,12 @@ def _trusted_root(value: str | Path, label: str) -> Path:
 
 
 class ToolScope:
-    """Trusted roots for one run; never constructed from model-provided data."""
+    """Trusted roots for one run; never constructed from model-provided data.
+
+    The caller must keep scoped roots application-owned and free of untrusted
+    concurrent writers. Path validation and file reads/writes are not atomic OS
+    sandboxes; use a private workspace for any scope exposed to model tools.
+    """
 
     SCOPED_TOOLS = frozenset(
         {
@@ -69,23 +179,27 @@ class ToolScope:
             else self.workspace_root
         )
 
-    @classmethod
-    def default(cls) -> ToolScope:
-        """Scope derived from the process working directory, not from a model."""
-        return cls(Path.cwd())
-
     def _confine(self, relative: str | Path, root: Path) -> Path:
-        """Resolve a relative path inside ``root``, rejecting traversal/symlinks."""
+        """Resolve a relative path inside ``root``, rejecting aliases and escapes."""
         if not isinstance(relative, (str, Path)):
             raise ToolAccessError("path must be a relative ID or path")
         candidate = Path(relative)
         if candidate.is_absolute() or ".." in candidate.parts:
             raise ToolAccessError("path must be relative and contained in the workspace")
+        if any(":" in part for part in candidate.parts):
+            raise ToolAccessError("alternate data stream components are not allowed")
+        if _is_secret_shaped(candidate):
+            raise ToolAccessError("secret-shaped paths are not allowed")
+        _reject_unsafe_components(root, candidate)
         target = (root / candidate).resolve()
         try:
-            target.relative_to(root)
+            relative_target = target.relative_to(root)
         except ValueError as exc:
             raise ToolAccessError("path escapes the workspace") from exc
+        # Resolution can canonicalise an alias (e.g. an NTFS 8.3 short name) into
+        # a secret-shaped name the requested spelling did not reveal.
+        if _is_secret_shaped(relative_target):
+            raise ToolAccessError("secret-shaped paths are not allowed")
         return target
 
     def read_cached_source(self, source_id: str) -> str:
@@ -93,16 +207,17 @@ class ToolScope:
         path = self._confine(source_id, self.workspace_root)
         if not path.is_file():
             raise ToolAccessError("source not present in cache")
-        return path.read_text(encoding="utf-8", errors="replace")
+        return _read_bounded_text(path, MAX_SOURCE_READ_BYTES, "source")
 
     def read_planning_report(self, relative_path: str) -> dict:
         """Read a configured planning report as data; never follow a value as a path."""
         target = self._confine(relative_path, self.planning_root)
         if not target.is_file():
             raise ToolAccessError("planning report not present")
+        text = _read_bounded_text(target, MAX_PLANNING_REPORT_BYTES, "planning report")
         try:
-            payload = json.loads(target.read_text(encoding="utf-8"))
-        except (ValueError, OSError) as exc:
+            payload = json.loads(text)
+        except ValueError as exc:
             raise ToolAccessError("planning report is not valid local JSON") from exc
         if not isinstance(payload, dict):
             raise ToolAccessError("planning report must be a JSON object")
@@ -115,7 +230,7 @@ class ToolScope:
         path = self._confine(relative_path, self.workspace_root)
         if not path.is_file():
             raise ToolAccessError("composition not found")
-        return path.read_text(encoding="utf-8", errors="replace")
+        return _read_bounded_text(path, MAX_COMPOSITION_BYTES, "composition")
 
     def write_composition(
         self, relative_path: str, content: str, expected_version: str
@@ -161,6 +276,7 @@ class ToolScope:
         else:
             raise ToolAccessError(f"tool is not scope-bound: {name!r}")
         tool.__name__ = name
+        tool.__sideplot_scope__ = self
         return tool
 
 

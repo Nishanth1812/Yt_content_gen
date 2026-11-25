@@ -92,13 +92,15 @@ def tools_for(
 ) -> list[Callable]:
     """Build the explicit tool list for one agent (never a wildcard toolkit).
 
-    ``scope`` is application-owned configuration. A model can only ever see the
-    bound closures, whose signatures contain IDs and relative paths.
+    ``scope`` is application-owned configuration and is mandatory: the registry
+    never invents a fallback root. A model can only ever see the bound closures,
+    whose signatures contain IDs and relative paths.
     """
-    trusted_scope = scope or safe.ToolScope.default()
+    if not isinstance(scope, safe.ToolScope):
+        raise safe.ToolAccessError("an explicit ToolScope is required")
     tools: list[Callable] = []
     for name in sorted(tool_names_for(agent_id)):
         tools.append(
-            trusted_scope.bind(name) if name in SCOPED_TOOL_NAMES else TOOL_FUNCTIONS[name]
+            scope.bind(name) if name in SCOPED_TOOL_NAMES else TOOL_FUNCTIONS[name]
         )
     return tools
