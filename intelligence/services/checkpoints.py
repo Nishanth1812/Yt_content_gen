@@ -25,8 +25,16 @@ class CheckpointCorrupt(RuntimeError):
     """A checkpoint file exists but cannot be read or validated as state."""
 
 
+class CheckpointExists(RuntimeError):
+    """A checkpoint already exists; creating state again would discard progress."""
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return _now().isoformat()
 
 
 class CheckpointStore:
@@ -52,19 +60,26 @@ class CheckpointStore:
     def new_state(
         self, run_id: str, production_id: str, mode: str = "legacy"
     ) -> RunState:
-        # Never overwrite an unreadable checkpoint: that would re-run billed steps.
-        if self._path(run_id).is_file():
-            self.load(run_id)
-        state = RunState(
-            run_id=run_id,
-            production_id=production_id,
-            mode=mode,
-            status="queued",
-            next_step=STEP_ORDER[0],
-            updated_at=_utc_now(),
-        )
-        self.save(state)
-        return state
+        """Create state for a new run; never replace an existing checkpoint.
+
+        A valid checkpoint holds completed steps, so overwriting it would re-run
+        billed work; an unreadable one must stay in place for inspection. Both
+        cases refuse creation: the unreadable case raises ``CheckpointCorrupt``.
+        """
+        with self._lock(run_id):
+            if self._path(run_id).is_file():
+                self.load(run_id)
+                raise CheckpointExists(f"checkpoint already exists for run {run_id!r}")
+            state = RunState(
+                run_id=run_id,
+                production_id=production_id,
+                mode=mode,
+                status="queued",
+                next_step=STEP_ORDER[0],
+                updated_at=_utc_now(),
+            )
+            self._write(state)
+            return state
 
     def _write(self, state: RunState) -> None:
         """Write while the caller already holds the run lock."""
@@ -118,7 +133,7 @@ class CheckpointStore:
             if state is None or state.lease_owner != owner:
                 return False
             state.lease_expires_at = (
-                datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
+                _now() + timedelta(seconds=ttl_seconds)
             ).isoformat()
             state.updated_at = _utc_now()
             self._write(state)
@@ -204,7 +219,7 @@ class CheckpointStore:
             state = self.load(run_id)
             if state is None:
                 return False
-            now = datetime.now(timezone.utc)
+            now = _now()
             if state.lease_owner and state.lease_expires_at:
                 expires = datetime.fromisoformat(state.lease_expires_at)
                 if expires > now and state.lease_owner != owner:

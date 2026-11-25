@@ -1,4 +1,12 @@
-"""Shared per-production accounting; tool-call ceilings are not cost ceilings."""
+"""Shared per-production accounting; tool-call ceilings are not cost ceilings.
+
+The tool-call ceiling is charged from the tool executions Agno reports for a
+completed (or failed) run, so it refuses the *next* reservation instead of
+pretending to cancel a call already in flight. Agno's per-agent
+``tool_call_limit`` bounds the in-flight call; ``max_elapsed_seconds`` is checked
+before each reservation and the per-agent deadline is enforced on the provider
+transport.
+"""
 
 from __future__ import annotations
 

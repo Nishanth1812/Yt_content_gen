@@ -35,10 +35,11 @@ class AgentSpec:
     tools: frozenset[str]
     tool_call_limit: int
     retries: int
-    # Declared ceiling only. Agno 3.2.1 Agent.run has no timeout argument and
-    # cancel_run is cooperative, so there is no safe cancellation: a thread
-    # wrapper would leak an uninterruptible call. The enforced wall-clock
-    # ceiling is the shared Budget.max_elapsed_seconds (checked before calls).
+    # Enforced on the routed provider transport: the Groq / OpenAI-compatible
+    # client is given an httpx client capped at this deadline for the whole call
+    # (see ``intelligence.models``), so a hung read cannot outlive it and no
+    # thread wrapper or uninterruptible call is left behind. The shared
+    # Budget.max_elapsed_seconds still bounds total time across steps.
     deadline_seconds: int
     max_revisions: int
     instructions_version: str = "v1"

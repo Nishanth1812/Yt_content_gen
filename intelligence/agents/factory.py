@@ -2,6 +2,10 @@
 
 History, cross-run memory, telemetry and a database are deliberately disabled:
 traces must not carry prompts containing secrets or private analytics.
+
+A ``ToolScope`` is required, not defaulted: an agent's file tools are only ever
+bound to roots the application constructed. There is no process-working-directory
+or fallback-root path through this factory.
 """
 
 from __future__ import annotations
@@ -10,7 +14,10 @@ from collections.abc import Callable, Sequence
 
 from agno.agent import Agent
 
-from intelligence.tools.registry import FORBIDDEN_TOOL_NAMES, tools_for
+from intelligence.tools.registry import (
+    FORBIDDEN_TOOL_NAMES,
+    tools_for,
+)
 from intelligence.tools.safe import ToolScope
 
 from .instructions.loader import INSTRUCTION_VERSION, load_versioned_instructions
@@ -21,14 +28,14 @@ def build_agent(
     agent_id: str,
     model,
     *,
+    scope: ToolScope,
     tools: Sequence[Callable] | None = None,
-    scope: ToolScope | None = None,
     instructions_version: str = INSTRUCTION_VERSION,
 ) -> Agent:
     """Build one bounded Agent from a registered spec and an injected model.
 
-    ``scope`` comes from trusted workflow/factory configuration, never from a
-    model. When omitted, the process working directory is the trusted root.
+    ``scope`` is required and must come from trusted workflow/factory
+    configuration, never from a model.
     """
     spec: AgentSpec = get_spec(agent_id)
     tool_list = (
@@ -38,6 +45,16 @@ def build_agent(
     denied = tool_names & FORBIDDEN_TOOL_NAMES
     if denied:
         raise PermissionError(f"agent {agent_id} was given forbidden tools: {sorted(denied)}")
+    foreign_scoped_tools = {
+        getattr(fn, "__name__", "")
+        for fn in tool_list
+        if getattr(fn, "__sideplot_scope__", scope) is not scope
+    }
+    if foreign_scoped_tools:
+        raise PermissionError(
+            f"agent {agent_id} was given tools bound to a different scope: "
+            f"{sorted(foreign_scoped_tools)}"
+        )
     if not tool_names.issubset(spec.tools):
         raise PermissionError(
             f"agent {agent_id} was given tools outside its allowlist: "

@@ -2,9 +2,29 @@
 
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
-from intelligence.services.checkpoints import CheckpointCorrupt, CheckpointStore, STEP_ORDER
+from intelligence.services.checkpoints import (
+    CheckpointCorrupt,
+    CheckpointExists,
+    CheckpointStore,
+    STEP_ORDER,
+)
+
+
+class _FakeClock:
+    """Deterministic UTC clock so lease windows are tested without sleeping."""
+
+    def __init__(self) -> None:
+        self.now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
 
 
 class TestIntelligenceCheckpoints(unittest.TestCase):
@@ -107,6 +127,54 @@ class TestIntelligenceCheckpoints(unittest.TestCase):
         self.store.new_state("run-1", "prod-1", mode="agentic")
         self.assertTrue(self.store.acquire_lease("run-1", "worker-a", ttl_seconds=ttl))
         self.assertFalse(self.store.acquire_lease("run-1", "worker-b", ttl_seconds=ttl))
+
+    def test_new_state_refuses_to_overwrite_an_existing_valid_checkpoint(self):
+        self.store.new_state("run-1", "prod-1", mode="agentic")
+        self.store.record_step("run-1", "prepare", artifact_id="a1", artifact_hash="h1")
+        with self.assertRaises(CheckpointExists):
+            self.store.new_state("run-1", "prod-2", mode="legacy")
+        state = self.store.load("run-1")
+        self.assertEqual(state.production_id, "prod-1")
+        self.assertEqual(state.mode, "agentic")
+        self.assertIn("prepare", state.completed_steps)
+
+    def test_lease_ttl_is_derived_from_the_enforced_deadline(self):
+        from intelligence.workflows import foundation
+
+        with patch.object(
+            foundation, "enforced_deadline_seconds", side_effect=lambda agent_id: 10
+        ):
+            self.assertEqual(
+                foundation.foundation_lease_ttl_seconds(),
+                20 + foundation.LEASE_MARGIN_SECONDS,
+            )
+
+    def test_lease_does_not_expire_during_a_call_that_uses_its_whole_deadline(self):
+        from intelligence.models import enforced_deadline_seconds
+        from intelligence.workflows.foundation import (
+            LEASE_MARGIN_SECONDS,
+            foundation_lease_ttl_seconds,
+        )
+
+        clock = _FakeClock()
+        enforced = sum(
+            enforced_deadline_seconds(agent_id) for agent_id in ("research", "strategy")
+        )
+        ttl = foundation_lease_ttl_seconds()
+        self.assertEqual(ttl, enforced + LEASE_MARGIN_SECONDS)
+        with patch("intelligence.services.checkpoints._now", clock):
+            self.store.new_state("run-1", "prod-1", mode="agentic")
+            self.assertTrue(self.store.acquire_lease("run-1", "worker-a", ttl_seconds=ttl))
+            # A long call that consumes its entire enforced deadline must not
+            # free the lease, or a second worker would duplicate billed work.
+            clock.advance(enforced)
+            self.assertFalse(
+                self.store.acquire_lease("run-1", "worker-b", ttl_seconds=ttl)
+            )
+            clock.advance(LEASE_MARGIN_SECONDS + 1)
+            self.assertTrue(
+                self.store.acquire_lease("run-1", "worker-b", ttl_seconds=ttl)
+            )
 
 
 if __name__ == "__main__":

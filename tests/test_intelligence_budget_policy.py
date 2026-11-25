@@ -54,6 +54,18 @@ class TestIntelligenceBudgets(unittest.TestCase):
         restored.reserve("strategy")
         self.assertEqual(restored.snapshot()["charges"], 2)
 
+    def test_recorded_tool_calls_stop_the_next_reservation(self):
+        # The tool-call ceiling is charged from the tool executions Agno reports
+        # after a run, so it refuses the next reservation rather than pretending
+        # to cancel a call already in flight.
+        controller = BudgetController(Budget(max_tool_calls=3, max_charges=5))
+        reservation = controller.reserve("research")
+        controller.record(reservation, tool_calls=5)
+        self.assertEqual(controller.snapshot()["tool_calls"], 5)
+        with self.assertRaises(BudgetExceeded):
+            controller.reserve("strategy")
+        self.assertEqual(controller.snapshot()["charges"], 1)
+
 
 class TestIntelligencePolicy(unittest.TestCase):
     def test_valid_typed_output_passes_only_in_agentic_mode(self):

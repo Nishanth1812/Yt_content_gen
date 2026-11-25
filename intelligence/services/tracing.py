@@ -18,10 +18,19 @@ SECRET_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 SECRET_VALUE_PATTERNS = (
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|github_pat|sk|rk)_[A-Za-z0-9]{8,}\b"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._-]{8,}\b", re.IGNORECASE),
+    # Provider key shapes, including prefixed keys such as Groq's ``gsk_`` and
+    # OpenRouter's ``sk-or-v1-``.
     re.compile(
-        r"\b(?:api[_-]?key|access[_-]?token|secret)\s*[=:]\s*[A-Za-z0-9._-]{6,}",
+        r"\b(?:github_pat|sk-or-v1|gsk|ghp|gho|ghu|ghs|sk|rk)[_-][A-Za-z0-9._-]{8,}\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._-]{8,}\b", re.IGNORECASE),
+    # ``KEY=value`` pairs. The lookbehind replaces the old ``\b``: ``_`` is a word
+    # character, so ``\b`` never matched the credential part of a suffixed name
+    # such as ``OPENROUTER_API_KEY=...`` or ``FLASK_SECRET_KEY=...``.
+    re.compile(
+        r"(?<![A-Za-z0-9])(?:api[_-]?key|access[_-]?token|token|secret|password|credential|authorization)"
+        r"(?:[_-](?:key|token|id|value))?\s*[=:]\s*[A-Za-z0-9._\-/+]{6,}",
         re.IGNORECASE,
     ),
 )
