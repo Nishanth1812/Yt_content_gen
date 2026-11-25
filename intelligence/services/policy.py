@@ -10,6 +10,12 @@ from typing import Iterable
 from intelligence.agents.registry import get_spec
 from intelligence.mode import AGENTIC_MODE
 from intelligence.tools.registry import FORBIDDEN_TOOL_NAMES
+from intelligence.tools.safe import similarity_check
+
+# Documented deterministic hook gate: three variants, no near-duplicate opening
+# lines (token Jaccard < 0.8), and an explicitly selected, existing hook ID.
+MIN_HOOK_VARIANTS = 3
+MAX_HOOK_SIMILARITY = 0.8
 
 
 class PolicyViolation(ValueError):
@@ -50,7 +56,26 @@ def validate_agent_output(agent_id: str, output: object, mode: str) -> None:
             raise PolicyViolation("hard failures cannot be routed away by a pass verdict")
 
     if agent_id == "script":
-        if output.selected_hook_id and output.hook_variants:
-            ids = {variant.hook_id for variant in output.hook_variants}
-            if output.selected_hook_id not in ids:
-                raise PolicyViolation("selected hook is not among the variants")
+        variants = output.hook_variants
+        if len(variants) < MIN_HOOK_VARIANTS:
+            raise PolicyViolation(
+                f"a script requires at least {MIN_HOOK_VARIANTS} hook variants"
+            )
+        hook_ids: list[str] = []
+        openings: list[str] = []
+        for variant in variants:
+            hook_id = (variant.hook_id or "").strip()
+            mechanism = (variant.mechanism or "").strip()
+            opening = (variant.opening_line or "").strip()
+            if not hook_id or not mechanism or not opening:
+                raise PolicyViolation("hook variants must be nonempty")
+            hook_ids.append(hook_id)
+            openings.append(opening)
+        if len(set(hook_ids)) != len(hook_ids):
+            raise PolicyViolation("hook variant IDs must be distinct")
+        if not output.selected_hook_id or output.selected_hook_id not in hook_ids:
+            raise PolicyViolation("selected hook is not among the variants")
+        for index, left in enumerate(openings):
+            for right in openings[index + 1 :]:
+                if similarity_check(left, right) >= MAX_HOOK_SIMILARITY:
+                    raise PolicyViolation("hook variants must be meaningfully distinct")

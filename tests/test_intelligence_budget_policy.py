@@ -25,6 +25,35 @@ class TestIntelligenceBudgets(unittest.TestCase):
         with self.assertRaises(BudgetExceeded):
             controller.charge("research", elapsed_seconds=4)
 
+    def test_reserve_charges_once_and_records_failure_without_double_charge(self):
+        controller = BudgetController(Budget(max_charges=2))
+        reservation = controller.reserve("research")
+        controller.record(reservation, elapsed_seconds=1.5, failed=True)
+        self.assertEqual(controller.snapshot()["charges"], 1)
+        self.assertEqual(controller.snapshot()["failures"], 1)
+        self.assertEqual(controller.snapshot()["elapsed_seconds"], 1.5)
+        controller.record(reservation, elapsed_seconds=1.0, failed=False)
+        self.assertEqual(controller.snapshot()["charges"], 1)
+        self.assertEqual(controller.snapshot()["failures"], 1)
+
+    def test_reserve_refuses_a_call_past_the_ceiling(self):
+        controller = BudgetController(Budget(max_charges=1))
+        reservation = controller.reserve("research")
+        controller.record(reservation, elapsed_seconds=1.0)
+        with self.assertRaises(BudgetExceeded):
+            controller.reserve("strategy")
+        self.assertEqual(controller.snapshot()["charges"], 1)
+
+    def test_snapshot_roundtrip_preserves_the_ceiling_across_resume(self):
+        budget = Budget(max_charges=3, max_elapsed_seconds=30, max_tool_calls=5)
+        controller = BudgetController(budget)
+        reservation = controller.reserve("research")
+        controller.record(reservation, elapsed_seconds=4.0, tool_calls=2)
+        restored = BudgetController.from_snapshot(controller.snapshot(), budget=budget)
+        self.assertEqual(restored.snapshot(), controller.snapshot())
+        restored.reserve("strategy")
+        self.assertEqual(restored.snapshot()["charges"], 2)
+
 
 class TestIntelligencePolicy(unittest.TestCase):
     def test_valid_typed_output_passes_only_in_agentic_mode(self):
@@ -56,6 +85,67 @@ class TestIntelligencePolicy(unittest.TestCase):
 
         with self.assertRaises(PolicyViolation):
             validate_tool_allowlist("qa", {"publish"})
+
+    def test_script_requires_three_distinct_nonempty_hooks(self):
+        from intelligence.contracts import HookVariant, VideoScript
+
+        def variant(hook_id: str, opening: str) -> HookVariant:
+            return HookVariant(
+                hook_id=hook_id,
+                mechanism="question",
+                opening_line=opening,
+            )
+
+        three = ["Why did the tide turn?", "What hid in the static?", "Who rewrote the map?"]
+        valid = VideoScript(
+            script_id="s1",
+            version="v001",
+            hook_variants=[variant(f"h{i}", line) for i, line in enumerate(three)],
+            selected_hook_id="h0",
+        )
+        validate_agent_output("script", valid, mode="agentic")
+
+        bad_cases = {
+            "empty": VideoScript(script_id="s1", version="v001"),
+            "one_hook": VideoScript(
+                script_id="s1", version="v001", hook_variants=[variant("h0", three[0])]
+            ),
+            "no_selection": VideoScript(
+                script_id="s1",
+                version="v001",
+                hook_variants=[variant(f"h{i}", line) for i, line in enumerate(three)],
+            ),
+            "invalid_selection": VideoScript(
+                script_id="s1",
+                version="v001",
+                hook_variants=[variant(f"h{i}", line) for i, line in enumerate(three)],
+                selected_hook_id="missing",
+            ),
+            "near_duplicates": VideoScript(
+                script_id="s1",
+                version="v001",
+                hook_variants=[
+                    variant("h0", "Why did the tide turn at dawn?"),
+                    variant("h1", "Why did the tide turn at dawn?"),
+                    variant("h2", "Why did the tide turn at dusk?"),
+                ],
+                selected_hook_id="h0",
+            ),
+            "blank_content": VideoScript(
+                script_id="s1",
+                version="v001",
+                hook_variants=[
+                    variant("h0", "   "),
+                    variant("h1", three[1]),
+                    variant("h2", three[2]),
+                ],
+                selected_hook_id="h1",
+            ),
+        }
+        for name, script in bad_cases.items():
+            with self.subTest(case=name):
+                with self.assertRaises(PolicyViolation):
+                    validate_agent_output("script", script, mode="agentic")
 
 
 if __name__ == "__main__":

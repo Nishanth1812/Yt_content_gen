@@ -1,8 +1,14 @@
-"""Phase 1: least-privilege tool registry (§6) — no publish, secret or shell tools."""
+"""Phase 1: least-privilege tool registry (§6) — no publish, secret or shell tools.
+
+The read/write tools are application-owned closures: the trusted scope fixes the
+root, so a model can only ever pass IDs or relative paths.
+"""
 
 import tempfile
 import unittest
 from pathlib import Path
+
+from agno.tools.function import Function
 
 from intelligence.agents.registry import AGENT_IDS
 from intelligence.tools.registry import (
@@ -13,8 +19,8 @@ from intelligence.tools.registry import (
 )
 from intelligence.tools.safe import (
     ToolAccessError,
+    ToolScope,
     outlier_score,
-    read_cached_source,
     timestamp_conversion,
 )
 
@@ -44,18 +50,74 @@ class TestIntelligenceTools(unittest.TestCase):
 
     def test_tools_for_returns_callables(self):
         for agent_id in AGENT_IDS:
-            self.assertTrue(all(callable(fn) for fn in tools_for(agent_id)))
+            with self.subTest(agent_id=agent_id):
+                self.assertTrue(
+                    all(callable(fn) for fn in tools_for(agent_id, ToolScope(Path.cwd())))
+                )
 
-    def test_source_read_is_confined_to_allowlisted_root(self):
+    def test_source_read_is_confined_to_application_owned_root(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "cache"
+            base = Path(tmp)
+            root = base / "cache"
             root.mkdir()
             (root / "ok.txt").write_text("safe text", encoding="utf-8")
-            self.assertEqual(read_cached_source(root, "ok.txt"), "safe text")
+            (base / "secret.txt").write_text("outside", encoding="utf-8")
+            scope = ToolScope(root)
+            self.assertEqual(scope.read_cached_source("ok.txt"), "safe text")
             with self.assertRaises(ToolAccessError):
-                read_cached_source(root, "../secret.txt")
+                scope.read_cached_source("../secret.txt")
             with self.assertRaises(ToolAccessError):
-                read_cached_source(root, str(Path(tmp) / "outside.txt"))
+                scope.read_cached_source(str(base / "secret.txt"))
+
+    def test_planning_report_requires_trusted_scope_and_relative_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            planning = base / "analytics"
+            planning.mkdir()
+            (planning / "report.json").write_text('{"videos": 2}', encoding="utf-8")
+            scope = ToolScope(base / "workspace", planning_root=planning)
+            self.assertEqual(scope.read_planning_report("report.json"), {"videos": 2})
+            with self.assertRaises(ToolAccessError):
+                scope.read_planning_report(str(planning / "report.json"))
+            with self.assertRaises(ToolAccessError):
+                scope.read_planning_report("../analytics/report.json")
+            with self.assertRaises(ToolAccessError):
+                scope.read_planning_report("missing.json")
+            # An invalid scope (a file where a trusted root is required) is refused.
+            (base / "file.txt").write_text("x", encoding="utf-8")
+            with self.assertRaises(ToolAccessError):
+                ToolScope(base / "workspace", planning_root=base / "file.txt")
+
+    def test_composition_write_cannot_escape_the_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "workspace"
+            root.mkdir()
+            scope = ToolScope(root)
+            scope.write_composition("compositions/v001.json", "{}", "v001")
+            self.assertTrue((root / "compositions" / "v001.json").is_file())
+            with self.assertRaises(ToolAccessError):
+                scope.write_composition("../planted.txt", "bad", "v001")
+            with self.assertRaises(ToolAccessError):
+                scope.write_composition(str(base / "planted.txt"), "bad", "v001")
+            self.assertFalse((base / "planted.txt").exists())
+
+    def test_model_facing_tools_never_expose_a_root(self):
+        """No model-visible tool signature may accept a root or absolute path."""
+        scope = ToolScope(Path.cwd())
+        for agent_id, tool_name in (
+            ("research", "read_cached_source"),
+            ("research", "read_planning_report"),
+            ("video_editor", "read_composition"),
+            ("video_editor", "write_composition"),
+        ):
+            with self.subTest(agent_id=agent_id, tool_name=tool_name):
+                tool = next(fn for fn in tools_for(agent_id, scope) if fn.__name__ == tool_name)
+                params = Function.from_callable(tool).parameters["properties"]
+                self.assertNotIn("root", params)
+                self.assertNotIn("path", params)
+                with self.assertRaises(TypeError):
+                    tool(root=str(Path.cwd()))
 
     def test_outlier_score_requires_a_cohort_and_floor(self):
         low = outlier_score(10.0, [1.0, 2.0, 3.0])

@@ -2,13 +2,18 @@
 
 Every tool enforces its own scope independently of prompts. There is no shell,
 network, database or credential tool, and no publish/upload/schedule operation.
+
+File access is bound by a :class:`ToolScope` created by trusted workflow or
+factory configuration. The model only ever receives closures whose signatures
+contain IDs and relative paths; it cannot name a root or an absolute path.
 """
 
 from __future__ import annotations
 
+import json
 import statistics
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from pipeline.artifacts import atomic_write_text
 
@@ -30,42 +35,133 @@ TRUSTED_COMPONENTS = (
 )
 
 
-def _confine(root: str | Path, relative: str) -> Path:
-    """Resolve a relative path inside ``root``, rejecting traversal/symlinks."""
-    base = Path(root).expanduser().resolve()
-    candidate = Path(relative)
-    if candidate.is_absolute() or ".." in candidate.parts:
-        raise ToolAccessError("path must be relative and contained in the workspace")
-    target = (base / candidate).resolve()
-    try:
-        target.relative_to(base)
-    except ValueError as exc:
-        raise ToolAccessError("path escapes the workspace") from exc
-    return target
+def _trusted_root(value: str | Path, label: str) -> Path:
+    """Resolve and validate a root supplied only by trusted configuration."""
+    if not isinstance(value, (str, Path)):
+        raise ToolAccessError(f"invalid {label} scope")
+    root = Path(value).expanduser().resolve()
+    if root == root.anchor or root == Path.home().resolve():
+        raise ToolAccessError(f"{label} scope is too broad")
+    if root.exists() and not root.is_dir():
+        raise ToolAccessError(f"{label} scope is not a directory")
+    return root
 
 
-def read_cached_source(root: str | Path, source_id: str) -> str:
-    """Read an approved cached source extract from an allowlisted local root."""
-    path = _confine(root, source_id)
-    if not path.is_file():
-        raise ToolAccessError("source not present in cache")
-    return path.read_text(encoding="utf-8", errors="replace")
+class ToolScope:
+    """Trusted roots for one run; never constructed from model-provided data."""
 
+    SCOPED_TOOLS = frozenset(
+        {
+            "read_cached_source",
+            "read_planning_report",
+            "read_composition",
+            "write_composition",
+        }
+    )
 
-def read_planning_report(path: str | Path, root: str | Path | None = None) -> dict:
-    """Read the local planning report as data; never follow a value as a path."""
-    target = _confine(root, str(path)) if root is not None else Path(path).expanduser().resolve()
-    if not target.is_file():
-        raise ToolAccessError("planning report not present")
-    import json
+    def __init__(
+        self, workspace_root: str | Path, planning_root: str | Path | None = None
+    ) -> None:
+        self.workspace_root = _trusted_root(workspace_root, "workspace")
+        self.planning_root = (
+            _trusted_root(planning_root, "planning")
+            if planning_root is not None
+            else self.workspace_root
+        )
 
-    try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
-    except (ValueError, OSError) as exc:
-        raise ToolAccessError("planning report is not valid local JSON") from exc
-    if not isinstance(payload, dict):
-        raise ToolAccessError("planning report must be a JSON object")
-    return payload
+    @classmethod
+    def default(cls) -> ToolScope:
+        """Scope derived from the process working directory, not from a model."""
+        return cls(Path.cwd())
+
+    def _confine(self, relative: str | Path, root: Path) -> Path:
+        """Resolve a relative path inside ``root``, rejecting traversal/symlinks."""
+        if not isinstance(relative, (str, Path)):
+            raise ToolAccessError("path must be a relative ID or path")
+        candidate = Path(relative)
+        if candidate.is_absolute() or ".." in candidate.parts:
+            raise ToolAccessError("path must be relative and contained in the workspace")
+        target = (root / candidate).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError as exc:
+            raise ToolAccessError("path escapes the workspace") from exc
+        return target
+
+    def read_cached_source(self, source_id: str) -> str:
+        """Read an approved cached source extract from the trusted cache root."""
+        path = self._confine(source_id, self.workspace_root)
+        if not path.is_file():
+            raise ToolAccessError("source not present in cache")
+        return path.read_text(encoding="utf-8", errors="replace")
+
+    def read_planning_report(self, relative_path: str) -> dict:
+        """Read a configured planning report as data; never follow a value as a path."""
+        target = self._confine(relative_path, self.planning_root)
+        if not target.is_file():
+            raise ToolAccessError("planning report not present")
+        try:
+            payload = json.loads(target.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as exc:
+            raise ToolAccessError("planning report is not valid local JSON") from exc
+        if not isinstance(payload, dict):
+            raise ToolAccessError("planning report must be a JSON object")
+        return payload
+
+    def read_composition(self, relative_path: str, expected_version: str) -> str:
+        """Read a composition from the trusted workspace with a version check."""
+        if not isinstance(expected_version, str) or not expected_version.startswith("v"):
+            raise ToolAccessError("invalid composition version")
+        path = self._confine(relative_path, self.workspace_root)
+        if not path.is_file():
+            raise ToolAccessError("composition not found")
+        return path.read_text(encoding="utf-8", errors="replace")
+
+    def write_composition(
+        self, relative_path: str, content: str, expected_version: str
+    ) -> str:
+        """Write a versioned composition inside the trusted workspace only."""
+        if not isinstance(expected_version, str) or not expected_version.startswith("v"):
+            raise ToolAccessError("invalid composition version")
+        if not isinstance(content, str):
+            raise ToolAccessError("composition content must be text")
+        if len(content.encode("utf-8")) > MAX_COMPOSITION_BYTES:
+            raise ToolAccessError("composition exceeds size limit")
+        path = self._confine(relative_path, self.workspace_root)
+        atomic_write_text(path, content)
+        return expected_version
+
+    def bind(self, name: str) -> Callable:
+        """Return a model-facing closure whose signature has no root parameter."""
+        scope = self
+        if name == "read_cached_source":
+
+            def tool(source_id: str) -> str:
+                """Read an approved cached source extract by ID."""
+                return scope.read_cached_source(source_id)
+
+        elif name == "read_planning_report":
+
+            def tool(relative_path: str) -> dict:
+                """Read an allowlisted planning report by relative path."""
+                return scope.read_planning_report(relative_path)
+
+        elif name == "read_composition":
+
+            def tool(relative_path: str, expected_version: str) -> str:
+                """Read a composition by relative path and version."""
+                return scope.read_composition(relative_path, expected_version)
+
+        elif name == "write_composition":
+
+            def tool(relative_path: str, content: str, expected_version: str) -> str:
+                """Write a composition by relative path and version."""
+                return scope.write_composition(relative_path, content, expected_version)
+
+        else:
+            raise ToolAccessError(f"tool is not scope-bound: {name!r}")
+        tool.__name__ = name
+        return tool
 
 
 def cohort_summary(values: Iterable[float | None]) -> dict:
@@ -142,24 +238,3 @@ def inspect_asset(asset_id: str) -> dict:
 def read_transcript(production_id: str) -> list[dict]:
     """Return aligned phrases for a production, empty when not yet available."""
     return []
-
-
-def read_composition(root: str | Path, relative_path: str, expected_version: str) -> str:
-    """Read a composition from the production workspace with a version check."""
-    if not expected_version.startswith("v"):
-        raise ToolAccessError("invalid composition version")
-    path = _confine(root, relative_path)
-    if not path.is_file():
-        raise ToolAccessError("composition not found")
-    return path.read_text(encoding="utf-8", errors="replace")
-
-
-def write_composition(root: str | Path, relative_path: str, content: str, expected_version: str) -> str:
-    """Write a versioned composition inside the production workspace only."""
-    if not expected_version.startswith("v"):
-        raise ToolAccessError("invalid composition version")
-    if len(content.encode("utf-8")) > MAX_COMPOSITION_BYTES:
-        raise ToolAccessError("composition exceeds size limit")
-    path = _confine(root, relative_path)
-    atomic_write_text(path, content)
-    return expected_version

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from intelligence.services.checkpoints import CheckpointStore, STEP_ORDER
+from intelligence.services.checkpoints import CheckpointCorrupt, CheckpointStore, STEP_ORDER
 
 
 class TestIntelligenceCheckpoints(unittest.TestCase):
@@ -67,6 +67,46 @@ class TestIntelligenceCheckpoints(unittest.TestCase):
 
     def test_missing_run_returns_none(self):
         self.assertIsNone(self.store.load("does-not-exist"))
+
+    def test_corrupt_checkpoint_is_distinct_from_missing(self):
+        self.store.new_state("run-1", "prod-1", mode="agentic")
+        path = self.root / "run-1" / "state.json"
+        path.write_text('{"run_id": "run-1", "tra', encoding="utf-8")
+        original = path.read_bytes()
+        with self.assertRaises(CheckpointCorrupt):
+            self.store.load("run-1")
+        with self.assertRaises(CheckpointCorrupt):
+            self.store.new_state("run-1", "prod-1", mode="agentic")
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_schema_invalid_checkpoint_fails_closed(self):
+        self.store.new_state("run-1", "prod-1", mode="agentic")
+        path = self.root / "run-1" / "state.json"
+        path.write_text('{"run_id": "run-1"}', encoding="utf-8")
+        with self.assertRaises(CheckpointCorrupt):
+            self.store.load("run-1")
+
+    def test_failure_counts_and_budget_snapshot_are_persisted(self):
+        self.store.new_state("run-1", "prod-1", mode="agentic")
+        self.store.record_failure("run-1", "failed_retryable", "provider timeout")
+        state = self.store.load("run-1")
+        self.assertEqual(state.failure_count, 1)
+        self.assertEqual(state.status, "failed_retryable")
+        self.store.save_budget("run-1", {"charges": 2, "failures": 1})
+        self.assertEqual(self.store.load("run-1").budget_snapshot["charges"], 2)
+
+    def test_lease_ttl_covers_declared_deadlines_plus_margin(self):
+        from intelligence.agents.registry import get_spec
+        from intelligence.workflows.foundation import foundation_lease_ttl_seconds
+
+        declared = sum(
+            get_spec(agent_id).deadline_seconds for agent_id in ("research", "strategy")
+        )
+        ttl = foundation_lease_ttl_seconds()
+        self.assertGreaterEqual(ttl, declared + 60)
+        self.store.new_state("run-1", "prod-1", mode="agentic")
+        self.assertTrue(self.store.acquire_lease("run-1", "worker-a", ttl_seconds=ttl))
+        self.assertFalse(self.store.acquire_lease("run-1", "worker-b", ttl_seconds=ttl))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """Phase 1: exactly six bounded agents with no supervisor or unrestricted chat."""
 
+import inspect
 import tempfile
 import unittest
 
@@ -79,6 +80,18 @@ class TestIntelligenceAgents(unittest.TestCase):
                 spec = get_spec(agent_id)
                 self.assertEqual(spec.tool_call_limit, tools)
                 self.assertEqual(spec.deadline_seconds, seconds)
+
+    def test_declared_deadline_is_not_mistaken_for_an_enforced_timeout(self):
+        # Agno 3.2.1 (pinned) exposes no run/constructor timeout, and cancel_run
+        # is cooperative. A thread wrapper would leak an uninterruptible call,
+        # so the only enforced wall-clock ceiling is the shared budget.
+        self.assertNotIn("timeout", inspect.signature(Agent.run).parameters)
+        self.assertNotIn("timeout", inspect.signature(Agent.__init__).parameters)
+        from intelligence.services.budgets import Budget
+
+        self.assertGreater(Budget().max_elapsed_seconds, 0)
+        for spec in AGENT_SPECS.values():
+            self.assertGreater(spec.deadline_seconds, 0)
 
     def test_model_routing_uses_existing_provider_config(self):
         from intelligence.models import model_spec

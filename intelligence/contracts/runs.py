@@ -28,6 +28,8 @@ class RunState(Contract):
     lease_owner: str | None = None
     lease_expires_at: str | None = None
     error: str | None = None
+    failure_count: int = Field(default=0, ge=0)
+    budget_snapshot: dict[str, Any] | None = None
 
 
 class MetricSnapshot(Contract):

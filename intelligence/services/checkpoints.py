@@ -21,6 +21,10 @@ STEP_ORDER = ("prepare", "research", "strategy", "finalize")
 DONE = "done"
 
 
+class CheckpointCorrupt(RuntimeError):
+    """A checkpoint file exists but cannot be read or validated as state."""
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -48,6 +52,9 @@ class CheckpointStore:
     def new_state(
         self, run_id: str, production_id: str, mode: str = "legacy"
     ) -> RunState:
+        # Never overwrite an unreadable checkpoint: that would re-run billed steps.
+        if self._path(run_id).is_file():
+            self.load(run_id)
         state = RunState(
             run_id=run_id,
             production_id=production_id,
@@ -68,14 +75,54 @@ class CheckpointStore:
             self._write(state)
 
     def load(self, run_id: str) -> RunState | None:
+        """Return ``None`` only when absent; raise on unreadable/invalid state."""
         path = self._path(run_id)
         if not path.is_file():
             return None
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             return RunState.model_validate(payload)
-        except (ValueError, OSError):
-            return None
+        except (ValueError, OSError, TypeError) as exc:
+            raise CheckpointCorrupt(f"unreadable checkpoint for run {run_id!r}") from exc
+
+    def record_failure(
+        self, run_id: str, status: str, error: str
+    ) -> RunState | None:
+        """Persist a bounded failure count with the terminal/retryable status."""
+        with self._lock(run_id):
+            state = self.load(run_id)
+            if state is None:
+                return None
+            state.failure_count += 1
+            state.status = status  # type: ignore[assignment]
+            state.error = error
+            state.updated_at = _utc_now()
+            self._write(state)
+            return state
+
+    def save_budget(self, run_id: str, snapshot: dict[str, Any]) -> RunState | None:
+        """Persist accounting so a resumed run keeps the same shared ceiling."""
+        with self._lock(run_id):
+            state = self.load(run_id)
+            if state is None:
+                return None
+            state.budget_snapshot = snapshot
+            state.updated_at = _utc_now()
+            self._write(state)
+            return state
+
+    def renew_lease(self, run_id: str, owner: str, ttl_seconds: int) -> bool:
+        """Extend the trusted worker's lease; refuse if ownership was lost."""
+        with self._lock(run_id):
+            state = self.load(run_id)
+            if state is None or state.lease_owner != owner:
+                return False
+            state.lease_expires_at = (
+                datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
+            ).isoformat()
+            state.updated_at = _utc_now()
+            self._write(state)
+            return True
 
     def update_status(
         self, run_id: str, status: str, error: str | None = None

@@ -11,6 +11,7 @@ from collections.abc import Callable, Sequence
 from agno.agent import Agent
 
 from intelligence.tools.registry import FORBIDDEN_TOOL_NAMES, tools_for
+from intelligence.tools.safe import ToolScope
 
 from .instructions.loader import INSTRUCTION_VERSION, load_versioned_instructions
 from .registry import AgentSpec, get_spec
@@ -21,11 +22,18 @@ def build_agent(
     model,
     *,
     tools: Sequence[Callable] | None = None,
+    scope: ToolScope | None = None,
     instructions_version: str = INSTRUCTION_VERSION,
 ) -> Agent:
-    """Build one bounded Agent from a registered spec and an injected model."""
+    """Build one bounded Agent from a registered spec and an injected model.
+
+    ``scope`` comes from trusted workflow/factory configuration, never from a
+    model. When omitted, the process working directory is the trusted root.
+    """
     spec: AgentSpec = get_spec(agent_id)
-    tool_list = list(tools) if tools is not None else tools_for(agent_id)
+    tool_list = (
+        list(tools) if tools is not None else tools_for(agent_id, scope=scope)
+    )
     tool_names = {getattr(fn, "__name__", "") for fn in tool_list}
     denied = tool_names & FORBIDDEN_TOOL_NAMES
     if denied:

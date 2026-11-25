@@ -69,10 +69,14 @@ TOOL_ALLOWLIST = {
     ),
 }
 
+# Tools that take file paths are scope-bound closures; the rest are pure helpers.
+SCOPED_TOOL_NAMES = frozenset(safe.ToolScope.SCOPED_TOOLS)
+
 TOOL_FUNCTIONS: dict[str, Callable] = {
     name: getattr(safe, name)
     for allowlist in TOOL_ALLOWLIST.values()
     for name in allowlist
+    if name not in SCOPED_TOOL_NAMES
 }
 
 
@@ -83,6 +87,18 @@ def tool_names_for(agent_id: str) -> frozenset[str]:
         raise ValueError(f"unknown agent id: {agent_id!r}") from exc
 
 
-def tools_for(agent_id: str) -> list[Callable]:
-    """Build the explicit tool list for one agent (never a wildcard toolkit)."""
-    return [TOOL_FUNCTIONS[name] for name in sorted(tool_names_for(agent_id))]
+def tools_for(
+    agent_id: str, scope: safe.ToolScope | None = None
+) -> list[Callable]:
+    """Build the explicit tool list for one agent (never a wildcard toolkit).
+
+    ``scope`` is application-owned configuration. A model can only ever see the
+    bound closures, whose signatures contain IDs and relative paths.
+    """
+    trusted_scope = scope or safe.ToolScope.default()
+    tools: list[Callable] = []
+    for name in sorted(tool_names_for(agent_id)):
+        tools.append(
+            trusted_scope.bind(name) if name in SCOPED_TOOL_NAMES else TOOL_FUNCTIONS[name]
+        )
+    return tools
