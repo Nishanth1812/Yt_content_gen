@@ -30,6 +30,11 @@ dependencies = [
     "librosa>=0.11.0",
     "elevenlabs>=2.77.0",
     "filelock>=3.13.0",
+    # Sideplot 2.0 Phase 1 — pinned additive foundation. No provider SDKs or
+    # new integrations are pulled in; existing model/TTS/asset providers stay
+    # authoritative. Pin exact versions and keep uv.lock in sync.
+    "agno==3.2.1",
+    "pydantic==2.13.5",
 ]
 
 [build-system]
@@ -37,4 +42,4 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["core*", "pipeline*", "backend*"]
+include = ["core*", "pipeline*", "backend*", "intelligence*"]
