@@ -26,6 +26,17 @@ from pipeline.sideplot_feedback import (
 from pipeline.sideplot_planner import ScriptPlan, plan_script
 from pipeline.sideplot_runner import run_sideplot
 
+
+def _fake_ffmpeg(argv, *args, **kwargs):
+    """Stand-in for the ffmpeg runner: every command's output is its last argument."""
+    Path(argv[-1]).write_bytes(b"fake-mp4")
+
+
+def _fake_cover_frame(package, visuals, duration, work, **kwargs):
+    """Stand-in for the cover extractor: writes the cover the upload ships, so QA can bind it."""
+    (Path(work) / "cover.jpg").write_bytes(b"\xff\xd8fake-cover")
+    return {"source": "visual.mp4", "frame_time": 0.5, "text": ""}
+
 SCRIPT = """This sound has been broadcasting from Russia for decades.
 
 Twenty-four hours a day, the same strange signal repeats on 4625 kilohertz.
@@ -458,11 +469,8 @@ class DirectRunnerAnalyticsTests(unittest.TestCase):
                 return_value=([("A door opened.", 0.0, 2.0)], "narration"),
             ))
             stack.enter_context(patch("pipeline.sideplot_runner._write_ass", return_value=None))
-            stack.enter_context(patch("pipeline.sideplot_runner._run", return_value=None))
-            stack.enter_context(patch(
-                "pipeline.sideplot_runner._cover_frame",
-                return_value={"source": "visual.mp4", "frame_time": 0.5, "text": ""},
-            ))
+            stack.enter_context(patch("pipeline.sideplot_runner._run", side_effect=_fake_ffmpeg))
+            stack.enter_context(patch("pipeline.sideplot_runner._cover_frame", side_effect=_fake_cover_frame))
             stack.enter_context(patch("pipeline.sideplot_runner._write_cut_review", return_value=None))
             stack.enter_context(patch("pipeline.sideplot_runner.probe_media", return_value=probe))
             stack.enter_context(patch("pipeline.sideplot_runner._quality_report", return_value=([], qa_payload)))

@@ -25,6 +25,7 @@ from core.config import (
     sideplot_tts_provider,
 )
 from pipeline.artifacts import atomic_write_json, atomic_write_text, file_hash, slugify
+from pipeline.qa.gates import QaReport
 from pipeline.sideplot_media import (
     download_verified_url as _download,
 )
@@ -1517,14 +1518,53 @@ def _shared_qa_gate(production_qa: dict[str, Any], master: Path, *, strict: bool
     return GateResult("production", Status.PASS, "objective production QA passed", evidence, False)
 
 
-def _write_qa_report(work: Path, shared_report, legacy: dict[str, Any]) -> None:
-    """Write the admission-gating QaReport and keep the legacy summary keys.
+class _SideplotQaReport(QaReport):
+    """The admission QaReport plus the legacy summary keys the scheduler reads.
 
-    ``backend/sideplot_youtube_schedule.py`` still reads ``status`` and
-    ``summary`` from this file; ``QaReport.load`` ignores extra keys, so both
-    readers see what they expect.
+    ``backend/sideplot_youtube_schedule.py`` reads ``status``, ``summary``,
+    ``production_qa`` and ``master_sha256`` from this file. ``QaReport.load``
+    ignores extra keys, so admission and the scheduler both see what they expect.
     """
-    atomic_write_json(work / "qa_report.json", {**legacy, **shared_report.to_dict()})
+
+    legacy: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**self.legacy, **super().to_dict()}
+
+
+def _write_qa_report(work: Path, shared_report, legacy: dict[str, Any]) -> None:
+    """The one write of this run's ``qa_report.json``, through ``finalize_qa_report``.
+
+    Callers invoke it only after every gate has run, and at most once per attempt.
+    """
+    from pipeline.qa.gates import finalize_qa_report
+
+    report = _SideplotQaReport(shared_report.run_id, shared_report.lane,
+                               list(shared_report.results), shared_report.generated_at)
+    report.legacy = dict(legacy)
+    finalize_qa_report(report, work)
+
+
+def _deliverables_gate(paths: Mapping[str, Path]):
+    """Early gate: every file the upload ships is recorded with its size and SHA-256.
+
+    A missing, empty or non-JPEG ``.jpg`` raises, so run_gates records a blocking ERROR.
+    """
+    from pipeline.qa.admission import record_deliverables
+    from pipeline.qa.gates import GateResult, Status
+
+    records = record_deliverables(paths)
+    return GateResult("deliverables", Status.PASS, "deliverables recorded", {"deliverables": records}, False)
+
+
+def _render_gate(qa_errors: list[str], master: Path):
+    """Early gate: the technical render checks. Its verdict is recorded before production QA runs."""
+    from pipeline.qa.gates import GateResult, Status
+
+    evidence = {"video_path": str(master), "sha256": file_hash(master), "hard": bool(qa_errors)}
+    if qa_errors:
+        return GateResult("render", Status.FAIL, "; ".join(qa_errors), evidence, True)
+    return GateResult("render", Status.PASS, "render QA passed", evidence, False)
 
 
 def _invalidate_qa_report(work: Path) -> None:
@@ -1783,6 +1823,7 @@ def run_sideplot(
     atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": "RUNNING", "package": package["_package_path"], "package_sha256": package_digest})
     report: dict[str, Any] = {"content_id": package["content_id"], "run_id": run_id, "stages": {}, "stage_seconds": {}, "status": "RUNNING", "warnings": [], "analytics": _run_analytics_block(cues)}
     current_stage = "asset_acquisition"
+    qa_verdict_written = False
     try:
         phase_started = time.monotonic()
         assets, asset_manifest = acquire_assets(package, work, force=force_refresh, cache_dir=cache / "cache" / "assets" / slugify(package["content_id"]))
@@ -1961,14 +2002,22 @@ def run_sideplot(
             package, scenes, captions, assets, probe, master, duration,
             caption_source=caption_source, profile=profile,
         )
-        from pipeline.qa.gates import GateContext, GateResult, Status, run_gates
+        from pipeline.qa.gates import GateContext, Status, run_gates
         strict_qa = _sideplot_strict_qa()
+        # Every gate runs here; the verdict is written once, after the last one.
         shared_report = run_gates(
-            [("production", lambda ctx: _shared_qa_gate(qa["production_qa"], master, strict=strict_qa))],
+            [
+                ("render", lambda ctx: _render_gate(qa_errors, master)),
+                ("deliverables", lambda ctx: _deliverables_gate({
+                    "master.mp4": master,
+                    "cover.jpg": work / "cover.jpg",
+                    "metadata.json": work / "metadata.json",
+                    "asset_manifest.json": work / "asset_manifest.json",
+                })),
+                ("production", lambda ctx: _shared_qa_gate(qa["production_qa"], master, strict=strict_qa)),
+            ],
             GateContext(run_id, "sideplot", work, master, {}),
         )
-        if qa_errors:
-            shared_report.results.append(GateResult("render", Status.FAIL, "; ".join(qa_errors), {"hard": True}, True))
         report["warnings"].extend(qa["warnings"])
         # Hard = checker ERROR (incl. exception) or a FAIL that strict mode made
         # blocking. A warn-only FAIL is still reviewable; it is only refused queue admission.
@@ -1980,6 +2029,7 @@ def run_sideplot(
             messages = [result.message for result in hard_failures]
             report.update({"status": "FAILED_QA", "qa_errors": messages})
             _write_qa_report(work, shared_report, {"status": "FAILED_QA", **qa})
+            qa_verdict_written = True
             raise RuntimeError("QA failed: " + "; ".join(messages))
         if shared_report.blocks_publish:
             report["warnings"].append(
@@ -2000,6 +2050,7 @@ def run_sideplot(
             "timeline_duration_seconds": duration, "scene_count": len(scenes),
             "caption_count": len(captions), "asset_count": len(asset_manifest),
         })
+        qa_verdict_written = True
         atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": report["status"], "package": package["_package_path"], "package_sha256": package_digest})
         atomic_write_json(work / "build_report.json", report)
         shutil.rmtree(scratch, ignore_errors=True)
@@ -2008,8 +2059,15 @@ def run_sideplot(
     except Exception as error:
         status = "FAILED_QA" if current_stage == "qa" else "FAILED_STAGE"
         report.update({"status": status, "failed_stage": current_stage, "error": str(error), "elapsed_seconds": round(time.monotonic() - started, 2)})
-        if status == "FAILED_QA" and not (work / "qa_report.json").exists():
-            atomic_write_json(work / "qa_report.json", {"status": status, "errors": [str(error)]})
+        if status == "FAILED_QA" and not qa_verdict_written:
+            # QA failed before its gates produced a verdict: one blocking ERROR report, written once.
+            from pipeline.qa.gates import GateResult, Status
+
+            incomplete = QaReport(run_id, "sideplot", [GateResult(
+                "qa", Status.ERROR, f"QA could not complete: {error}", {"hard": True}, True)],
+                datetime.now(timezone.utc).isoformat())
+            _write_qa_report(work, incomplete, {"status": status, "errors": [str(error)]})
+            qa_verdict_written = True
         if status == "FAILED_STAGE":
             try:
                 _invalidate_qa_report(work)

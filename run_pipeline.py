@@ -787,6 +787,108 @@ def print_output_locations(config):
     print(f"Export root: {output_root()}")
 
 
+def _verdict(gate_id: str, passed: bool, message: str, evidence: dict | None = None):
+    """A QA verdict the caller has already measured, recorded as a gate result."""
+    from pipeline.qa.gates import GateResult, Status
+
+    return GateResult(gate_id, Status.PASS if passed else Status.FAIL, message,
+                      dict(evidence or {}), not passed)
+
+
+def _replay_gate(result):
+    """A gate that returns a verdict measured earlier, so run_gates records it with the others."""
+    def replay(ctx):
+        return result
+    return replay
+
+
+def invalidate_shorts_qa_report(short_dir) -> None:
+    """Remove the QA verdict of an earlier attempt before this run's gates start.
+
+    If the file cannot be removed it is replaced with a blocking report. If that
+    also fails, RuntimeError: the caller must stop and must not queue.
+    """
+    from pipeline.qa.gates import GateResult, QaReport, Status
+
+    path = Path(short_dir) / "qa_report.json"
+    try:
+        path.unlink(missing_ok=True)
+        return
+    except OSError as unlink_error:
+        blocking = QaReport("qa_invalidated", "shorts", [GateResult(
+            "invalidated", Status.ERROR,
+            f"stale QA report could not be removed: {unlink_error}", {}, True)],
+            datetime.utcnow().isoformat())
+    try:
+        blocking.write(path)
+    except OSError as write_error:
+        raise RuntimeError(f"cannot invalidate stale QA report: {write_error}") from write_error
+
+
+def _shorts_deliverables_gate(deliverables):
+    """Gate factory: records every file shipped with the video (size and SHA-256).
+
+    A missing, empty or non-JPEG ``.jpg`` raises, so run_gates records a blocking ERROR.
+    """
+    from pipeline.qa.admission import record_deliverables
+    from pipeline.qa.gates import GateResult, Status
+
+    def gate(ctx):
+        records = record_deliverables(deliverables)
+        return GateResult("deliverables", Status.PASS, "deliverables recorded", {"deliverables": records}, False)
+
+    return gate
+
+
+def finalize_shorts_qa(short_id, short_dir, output_path, archetype_name, gates, deliverables=None):
+    """Run every Shorts gate, then write qa_report.json exactly once.
+
+    ``gates`` is a sequence of (gate_id, gate) pairs. run_gates turns a raising
+    checker into an ERROR result. Every result is stamped with the final output's
+    path and SHA-256, so admission binds the verdict to these bytes. An output
+    that cannot be hashed adds a blocking ERROR.
+    """
+    from dataclasses import replace
+
+    from pipeline.artifacts import file_hash
+    from pipeline.qa.gates import GateContext, GateResult, Status, finalize_qa_report, run_gates
+
+    short_dir = Path(short_dir)
+    output = Path(output_path)
+    try:
+        digest = file_hash(output)
+    except OSError:
+        digest = None
+    gate_list = list(gates)
+    if deliverables is not None:
+        gate_list.append(("deliverables", _shorts_deliverables_gate(deliverables)))
+    context = GateContext(short_id, "shorts", short_dir, output, {"archetype_name": archetype_name})
+    report = run_gates(gate_list, context)
+    if digest is None:
+        report.results.append(GateResult("output", Status.ERROR,
+                                         "final output cannot be read for hashing",
+                                         {"video_path": str(output)}, True))
+    else:
+        report.results = [
+            replace(result, evidence={**result.evidence, "video_path": str(output), "sha256": digest})
+            for result in report.results
+        ]
+    finalize_qa_report(report, short_dir)
+    return report
+
+
+def admit_short_for_queue(short_dir, output_path, shipped_files) -> None:
+    """Queue admission: the QA report must bind the video and every file the queue or upload ships.
+
+    Raises PublishBlocked, and the caller must not queue. Each shipped file is re-hashed
+    against its QA record immediately before the queue reads it.
+    """
+    from pipeline.qa.admission import require_admission, require_deliverables
+
+    require_admission(short_dir, output_path)
+    require_deliverables(short_dir, shipped_files)
+
+
 def main():
     parser = build_argument_parser()
     args = parser.parse_args()
@@ -2042,8 +2144,16 @@ def main():
     # Step 8: Validate and queue
     print("\n[8/8] ✅ Validating output...")
     begin_stage("qa")
+    try:
+        invalidate_shorts_qa_report(short_dir)
+    except RuntimeError as invalidation_error:
+        fail_stage("qa", invalidation_error)
+        print(f"      ❌ ERROR: {invalidation_error}")
+        sys.exit(1)
     overall_passed = False
     production_report = None
+    verdicts = []
+    qa_details = {"passed": False, "error": "QA did not complete"}
     try:
         result = validate_output(story, str(output_path), constraints, config)
         from pipeline.audio.qa import validate_audio_artifact, validate_timeline_bounds
@@ -2119,11 +2229,26 @@ def main():
         build_passed = overall_passed and (
             production_report is None or production_report.passed
         )
-        # Diagnostics only. The admission-gating qa_report.json is written after
-        # the content gate, so this file must not share its name.
-        atomic_write_json(
-            short_dir / "qa_details.json",
-            {
+        verdicts.extend([
+            _verdict("technical", result.passed, result.reason),
+            _verdict("story_content", content_quality.passed, content_quality.reason),
+            _verdict("audio", audio_qa.passed, audio_qa.reason),
+            _verdict("timeline", timeline_qa.passed, timeline_qa.reason),
+            _verdict("visual", visual_qa.passed,
+                     "visual quality passed" if visual_qa.passed
+                     else "sampled frames failed visual quality gates"),
+        ])
+        if production_report is not None:
+            production_failures = [gate.name for gate in production_report.failures()]
+            verdicts.append(_verdict(
+                "production", production_report.passed,
+                "production QA passed" if production_report.passed
+                else "production QA failed: " + ", ".join(production_failures),
+                {"failures": production_failures,
+                 "warnings": [gate.name for gate in production_report.warnings()]},
+            ))
+        # Diagnostics only: written after the final verdict, never before it.
+        qa_details = {
                 "passed": build_passed,
                 "production": (
                     production_report.to_dict() if production_report else None
@@ -2150,8 +2275,7 @@ def main():
                     "fallback_used": bool(audio_stages.get("fallback_used", False)),
                     "cache_hit": bool(audio_stages.get("cache_hit", False)),
                 },
-            },
-        )
+        }
         qa_artifact = {
             "passed": build_passed,
             "production": (
@@ -2194,10 +2318,11 @@ def main():
     except Exception as e:
         fail_stage("qa", e)
         print(f"      ❌ ERROR: Validation failed: {e}")
-        atomic_write_json(
-            short_dir / "qa_details.json",
-            {"passed": False, "error": str(e)},
-        )
+        from pipeline.qa.gates import GateResult, Status
+
+        verdicts.append(GateResult("validation", Status.ERROR, f"checker error: {e}",
+                                   {"exception": f"{type(e).__name__}: {e}"}, True))
+        qa_details = {"passed": False, "error": str(e)}
 
     # Record the production facts next to the outputs: these are the numbers a
     # reviewer otherwise has to dig out of four separate artifacts.
@@ -2252,56 +2377,43 @@ def main():
     except OSError as error:
         print(f"      Warning: Could not persist production summary: {error}")
 
-    # Content QA: the gates above only measure the render. They happily passed
+    # Content QA: the render gates only measure the render. They happily passed
     # videos whose story was about the wrong fruit, whose character was the
-    # wrong colour, and whose captions were clipped by the frame edge.
-    # Fail closed: a checker that raises becomes an ERROR result (run_gates), and
-    # any ERROR or blocking FAIL keeps the artifact out of the queue.
+    # wrong colour, and whose captions were clipped by the frame edge. Every gate
+    # runs before the one write of qa_report.json. A checker that raises becomes
+    # an ERROR result (run_gates), and any ERROR or blocking FAIL keeps the
+    # artifact out of the queue.
     from pipeline.content_qa import content_gate
-    from pipeline.qa.gates import GateContext, GateResult, Status, finalize_qa_report, run_gates
+    from pipeline.qa.gates import Status
 
-    content_context = GateContext(short_id, "shorts", short_dir, output_path, {"archetype_name": archetype.name})
-    gate_report = run_gates([("content", content_gate)], content_context)
-    content_result = gate_report.results[0]
-    content_qa_passed = not gate_report.blocks_publish
+    # Every file the queue or upload ships is bound by this verdict and re-checked at admission.
+    shipped_files = {"metadata.txt": metadata_path, "post_metadata.json": post_meta_path}
+    if thumb_result:
+        shipped_files["thumbnail.jpg"] = thumbnail_path
+    qa_report = finalize_shorts_qa(
+        short_id, short_dir, output_path, archetype.name,
+        [*((verdict.gate_id, _replay_gate(verdict)) for verdict in verdicts), ("content", content_gate)],
+        deliverables=shipped_files,
+    )
+    atomic_write_json(short_dir / "qa_details.json", qa_details)
+    content_result = next(result for result in qa_report.results if result.gate_id == "content")
     for _check in content_result.evidence.get("checks", []):
         if not _check.get("passed"):
             print(f"      Content QA: FAILED — {_check['name']}: {_check.get('detail', '')}")
-    if content_qa_passed:
+    if content_result.status == Status.PASS:
         print("      Content QA: PASSED ✓")
     elif content_result.status == Status.ERROR:
         print(f"      Content QA: FAILED — checker error: {content_result.message}")
     else:
         print(f"      Content QA: FAILED — {content_result.message}")
 
-    # Every gate is in the report before it is written once; render and
-    # production verdicts are blocking so admission sees the whole picture.
-    if not overall_passed:
-        gate_report.results.append(GateResult("render", Status.FAIL, "Render QA failed", {}, True))
-    if production_report is not None:
-        failed_gates = [gate.name for gate in production_report.failures()]
-        gate_report.results.append(GateResult(
-            "production",
-            Status.PASS if production_report.passed else Status.FAIL,
-            "production QA passed" if production_report.passed
-            else "production QA failed: " + ", ".join(failed_gates),
-            {"failures": failed_gates, "warnings": [gate.name for gate in production_report.warnings()]},
-            True,
-        ))
-    finalize_qa_report(gate_report, short_dir)
-
-    production_passed = production_report is None or production_report.passed
-    qa_passed = overall_passed and production_passed and content_qa_passed
+    qa_passed = not qa_report.blocks_publish
     if not qa_passed:
-        if not content_qa_passed:
+        blocking = [result.gate_id for result in qa_report.results if result.blocks_publish]
+        if content_result.blocks_publish:
             print("      CONTENT QA FAILED")
-        if not overall_passed:
-            print("      ❌ QA gate failed; upload queueing is disabled for this artifact.")
-        if not production_passed:
-            print(
-                "      ❌ Production QA failed: "
-                + ", ".join(gate.name for gate in production_report.failures())
-            )
+        print("      ❌ QA gate failed; upload queueing is disabled for this artifact: "
+              + ", ".join(blocking))
         if qa_strict:
             raise SystemExit(1)
         print(
@@ -2314,11 +2426,10 @@ def main():
     if getattr(config, "enable_queue", False) and qa_passed:
         # Admission is independent of strict mode: a missing, unreadable,
         # blocking or changed-artifact report never reaches the queue.
-        from pipeline.qa.admission import require_admission
         from pipeline.qa.gates import PublishBlocked
 
         try:
-            require_admission(short_dir, output_path)
+            admit_short_for_queue(short_dir, output_path, shipped_files)
         except PublishBlocked as blocked:
             print(f"      ❌ Queue admission blocked: {blocked}")
             raise SystemExit(1)

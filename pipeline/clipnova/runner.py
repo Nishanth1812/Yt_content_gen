@@ -16,7 +16,7 @@ import ctypes
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from core.config import PipelineConfig
 from core.paths import channel_export_dir
@@ -35,7 +35,8 @@ from .metadata import (
 )
 from .models import ClipSource
 from .providers.local import LocalClipProvider
-from .qa import validate_clipnova_output, clipnova_gate
+from .qa import clipnova_deliverables, clipnova_gate, package_files, validate_clipnova_output
+from pipeline.qa.admission import file_matches
 from pipeline.qa.gates import GateContext, GateResult, QaReport, Status, run_gates, finalize_qa_report
 
 
@@ -80,36 +81,56 @@ def _rename_no_replace(source: Path, destination: Path) -> None:
         raise ExportError(f'Atomic no-replace export unavailable: {exc}') from exc
 
 
-def _export_output(video: Path, qa_hash: str, folder: str | None = None) -> Path:
+def _evidence_records(sources: dict[str, Path], evidence) -> dict[str, dict]:
+    """The QA record for every delivered file. A missing or mismatched entry refuses the export."""
+    records: dict[str, dict] = {}
+    for name, source in sources.items():
+        record = evidence.get(name) if isinstance(evidence, Mapping) else None
+        if (not isinstance(record, Mapping) or record.get('path') != str(source)
+                or not isinstance(record.get('sha256'), str) or not isinstance(record.get('size'), int)):
+            raise ValueError(f'Missing QA evidence for {name}')
+        records[name] = dict(record)
+    return records
+
+
+def _export_output(video: Path, evidence, folder: str | None = None) -> Path:
+    """Export the three QA-verified files of one output, or nothing.
+
+    Every file is re-hashed against its QA record immediately before staging, and
+    each staged copy is hashed again before it is published. Any mismatch raises
+    and leaves no staging directory behind.
+    """
     video = Path(video)
     parent = channel_export_dir('ClipNova')
     parent.mkdir(parents=True, exist_ok=True)
     destination = parent / (folder or video.stem)
-    sources = {'master.mp4': video, 'cover.jpg': video.with_name(video.stem + '_thumbnail.jpg'),
-               'metadata.txt': video.with_name(video.stem + '_metadata.txt')}
-    for source in sources.values():
+    sources = package_files(video)
+    for name, source in sources.items():
         if not source.is_file():
             raise ValueError(f'Missing export file: {source.name}')
-    hashes = {name: _sha256(source) for name, source in sources.items()}
-    if hashes['master.mp4'] != qa_hash:
-        raise ValueError(f'QA hash mismatch for {video}')
+    records = _evidence_records(sources, evidence)
+    for name, source in sources.items():
+        if not file_matches(source, records[name]):
+            raise ValueError(f'QA hash mismatch for {name}: {source}')
     if destination.exists():
         if (destination.is_dir() and {p.name for p in destination.iterdir()} == set(sources)
-                and all((destination / name).is_file() and _sha256(destination / name) == digest
-                        for name, digest in hashes.items())):
+                and all(file_matches(destination / name, records[name]) for name in sources)):
             return destination
         raise ValueError(f'Export destination differs or contains extra files: {destination}')
     staged = Path(tempfile.mkdtemp(prefix=f'.{destination.name}.', dir=parent))
     try:
         for name, source in sources.items():
             shutil.copyfile(source, staged / name)
-        if any(_sha256(staged / name) != digest for name, digest in hashes.items()):
-            raise ValueError(f'Export hash mismatch for {video}')
+        for name in sources:
+            if not file_matches(staged / name, records[name]):
+                raise ValueError(f'Export hash mismatch for {name}')
         _rename_no_replace(staged, destination)
         return destination
     finally:
         if staged.exists():
             shutil.rmtree(staged)
+
+
 from .render import create_viral_gaming_clip
 from .retrieval import run_ingestion, write_report
 from .sources import ClipListError, load_clip_list
@@ -515,8 +536,16 @@ class ClipNovaRunner:
                 if report.blocks_publish or len(report.results) != len(required_paths):
                     return None
                 for path, result in zip(required_paths, report.results):
-                    if result.status != Status.PASS or result.evidence.get("path") != str(path) or result.evidence.get("sha256") != _sha256(path):
+                    if result.status != Status.PASS or result.evidence.get("path") != str(path):
                         return None
+                    deliverables = result.evidence.get("deliverables")
+                    sources = package_files(path)
+                    if not isinstance(deliverables, Mapping) or set(deliverables) != set(sources):
+                        return None
+                    for name, source in sources.items():
+                        record = deliverables[name]
+                        if not isinstance(record, Mapping) or record.get("path") != str(source) or not file_matches(source, record):
+                            return None
                 return report
             except (OSError, json.JSONDecodeError, TypeError, ValueError, KeyError):
                 return None
@@ -542,8 +571,11 @@ class ClipNovaRunner:
                         after = _sha256(path)
                         if before != after:
                             raise RuntimeError(f"Video changed during QA: {path}")
+                        # Cover and metadata are part of the package: validated and recorded here, before finalize.
+                        deliverables = clipnova_deliverables(path)
                         return GateResult(result.gate_id, result.status, result.message,
-                                          {**result.evidence, "path": str(path), "sha256": after}, result.blocks_publish)
+                                          {**result.evidence, "path": str(path), "sha256": after,
+                                           "deliverables": deliverables}, result.blocks_publish)
                     context = GateContext(self.run_id, "clipnova", run_dir, path, {
                         "validator": validate_clipnova_output,
                         "max_duration": float(getattr(self.config, "clipnova_max_clip_seconds", 30.0)),
@@ -583,7 +615,7 @@ class ClipNovaRunner:
                 for path, result in zip(required_paths, report.results):
                     if result.status != Status.PASS or result.evidence.get("path") != str(path):
                         raise ValueError(f"Missing passing QA evidence for {path}")
-                    export_paths.append(str(_export_output(path, result.evidence["sha256"],
+                    export_paths.append(str(_export_output(path, result.evidence.get("deliverables"),
                                                            f"{self.run_id}_{path.stem}")))
             except Exception as error:
                 qa_record = {"passed": False, "reason": f"Export failed: {error}"}

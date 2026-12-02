@@ -5,7 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from pipeline.qa.admission import require_admission
+from pipeline.qa.admission import (
+    file_matches,
+    file_record,
+    record_deliverables,
+    require_admission,
+    require_deliverable,
+    require_deliverables,
+)
 from pipeline.qa.gates import GateResult, PublishBlocked, QaReport, Status
 
 
@@ -153,3 +160,112 @@ def test_relocated_run_is_refused_with_a_path_reason(run_and_video, tmp_path):
     moved.write_bytes(video.read_bytes())
     with pytest.raises(PublishBlocked, match="QA evidence names a different path"):
         require_admission(run_dir, moved)
+
+
+def test_deliverable_must_match_its_recorded_bytes(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    cover = run_dir / "cover.jpg"
+    cover.write_bytes(b"\xff\xd8cover")
+    QaReport("run-2", "sideplot", [GateResult(
+        "deliverables", Status.PASS, "ok", {"deliverables": {"cover.jpg": file_record(cover)}}, False,
+    )], "2026-12-02T00:00:00+00:00").write(run_dir / "qa_report.json")
+
+    assert require_deliverable(run_dir, "cover.jpg", cover)["sha256"] == _digest(cover)
+    cover.write_bytes(b"\xff\xd8edited")
+    with pytest.raises(PublishBlocked, match="changed since QA"):
+        require_deliverable(run_dir, "cover.jpg", cover)
+
+
+def test_deliverable_without_evidence_is_refused(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    cover = run_dir / "cover.jpg"
+    cover.write_bytes(b"\xff\xd8cover")
+    _write_report(run_dir, [GateResult("deliverables", Status.PASS, "ok", {}, False)])
+    with pytest.raises(PublishBlocked, match="No QA evidence for cover.jpg"):
+        require_deliverable(run_dir, "cover.jpg", cover)
+
+
+def test_deliverable_recorded_for_another_path_is_refused(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    cover = run_dir / "cover.jpg"
+    cover.write_bytes(b"\xff\xd8cover")
+    other = tmp_path / "elsewhere.jpg"
+    other.write_bytes(b"\xff\xd8cover")
+    QaReport("run-3", "sideplot", [GateResult(
+        "deliverables", Status.PASS, "ok", {"deliverables": {"cover.jpg": file_record(other)}}, False,
+    )], "2026-12-02T00:00:00+00:00").write(run_dir / "qa_report.json")
+    with pytest.raises(PublishBlocked, match="different path"):
+        require_deliverable(run_dir, "cover.jpg", cover)
+
+
+def test_file_matches_checks_size_and_digest(tmp_path):
+    target = tmp_path / "file.bin"
+    target.write_bytes(b"abc")
+    record = file_record(target)
+    assert file_matches(target, record)
+    target.write_bytes(b"abd")
+    assert not file_matches(target, record)
+    target.unlink()
+    assert not file_matches(target, record)
+
+
+def _report_with_deliverables(run_dir: Path, records: dict) -> None:
+    QaReport("run-4", "shorts", [GateResult(
+        "deliverables", Status.PASS, "ok", {"deliverables": records}, False,
+    )], "2026-12-02T00:00:00+00:00").write(run_dir / "qa_report.json")
+
+
+def test_require_deliverables_checks_every_named_file(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    thumb, metadata, post = run_dir / "thumbnail.jpg", run_dir / "metadata.txt", run_dir / "post_metadata.json"
+    thumb.write_bytes(b"\xff\xd8thumb")
+    metadata.write_text("title", encoding="utf-8")
+    post.write_text("{}", encoding="utf-8")
+    shipped = {"thumbnail.jpg": thumb, "metadata.txt": metadata, "post_metadata.json": post}
+    _report_with_deliverables(run_dir, record_deliverables(shipped))
+
+    assert set(require_deliverables(run_dir, shipped)) == set(shipped)
+    post.write_text('{"title": "edited"}', encoding="utf-8")
+    with pytest.raises(PublishBlocked, match="post_metadata.json changed since QA"):
+        require_deliverables(run_dir, shipped)
+
+
+def test_require_deliverables_refuses_a_file_without_evidence(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    thumb, metadata = run_dir / "thumbnail.jpg", run_dir / "metadata.txt"
+    thumb.write_bytes(b"\xff\xd8thumb")
+    metadata.write_text("title", encoding="utf-8")
+    _report_with_deliverables(run_dir, record_deliverables({"thumbnail.jpg": thumb}))
+    with pytest.raises(PublishBlocked, match="No QA evidence for metadata.txt"):
+        require_deliverables(run_dir, {"thumbnail.jpg": thumb, "metadata.txt": metadata})
+
+
+def test_record_deliverables_accepts_jpeg_and_text(tmp_path):
+    thumb, metadata = tmp_path / "thumbnail.jpg", tmp_path / "metadata.txt"
+    thumb.write_bytes(b"\xff\xd8thumb")
+    metadata.write_text("title", encoding="utf-8")
+    records = record_deliverables({"thumbnail.jpg": thumb, "metadata.txt": metadata})
+    assert records["thumbnail.jpg"]["sha256"] == _digest(thumb)
+    assert records["metadata.txt"]["size"] == len("title")
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "error"),
+    [
+        ("thumbnail.jpg", None, FileNotFoundError),
+        ("thumbnail.jpg", b"", ValueError),
+        ("thumbnail.jpg", b"PNG-not-a-jpeg", ValueError),
+        ("metadata.txt", b"", ValueError),
+    ],
+)
+def test_record_deliverables_fails_closed(tmp_path, name, content, error):
+    path = tmp_path / name
+    if content is not None:
+        path.write_bytes(content)
+    with pytest.raises(error):
+        record_deliverables({name: path})

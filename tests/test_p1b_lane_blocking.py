@@ -55,7 +55,7 @@ def _production(failures=(), warnings=(), error=None):
 
 
 def _run(tmp_path, production_qa, *, strict=False, shared_gate=None, package_overrides=None,
-         prune_error=None, acquire_error=None, resume_run_id=None):
+         prune_error=None, acquire_error=None, resume_run_id=None, quality_error=None):
     """Drive run_sideplot with the render mocked; return the work dir or raise."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     package_file = tmp_path / "package.json"
@@ -86,7 +86,7 @@ def _run(tmp_path, production_qa, *, strict=False, shared_gate=None, package_ove
             Path(command[-1]).write_bytes(b"rendered-master-bytes")
 
     def fake_cover(package_, visuals, duration, work, **kwargs):
-        (Path(work) / "cover.jpg").write_bytes(b"cover-bytes")
+        (Path(work) / "cover.jpg").write_bytes(b"\xff\xd8cover-bytes")
         return {"source": "visual.mp4", "frame_time": 0.5, "text": ""}
 
     with ExitStack() as stack:
@@ -114,7 +114,10 @@ def _run(tmp_path, production_qa, *, strict=False, shared_gate=None, package_ove
         stack.enter_context(patch("pipeline.sideplot_runner._cover_frame", side_effect=fake_cover))
         stack.enter_context(patch("pipeline.sideplot_runner._write_cut_review", return_value=None))
         stack.enter_context(patch("pipeline.sideplot_runner.probe_media", return_value=PROBE))
-        stack.enter_context(patch("pipeline.sideplot_runner._quality_report", return_value=([], qa_payload)))
+        if quality_error is not None:
+            stack.enter_context(patch("pipeline.sideplot_runner._quality_report", side_effect=quality_error))
+        else:
+            stack.enter_context(patch("pipeline.sideplot_runner._quality_report", return_value=([], qa_payload)))
         if prune_error is not None:
             stack.enter_context(patch("pipeline.sideplot_runner._prune_outputs", side_effect=prune_error))
         if shared_gate is not None:
@@ -134,6 +137,11 @@ def _status(work: Path) -> str:
 
 def _report(work: Path) -> QaReport:
     return QaReport.load(work / "qa_report.json")
+
+
+def _production_result(work: Path):
+    """The shared production verdict; the render verdict now comes first, ahead of it."""
+    return next(result for result in _report(work).results if result.gate_id == "production")
 
 
 def _no_ready_verdict(work: Path) -> bool:
@@ -220,7 +228,7 @@ def test_checker_crash_blocks_ready_and_admission(tmp_path, strict):
         _run(tmp_path / "run", _production([_crash("video.fps")]), strict=strict)
     work = _work(tmp_path / "run")
     assert _status(work) == "FAILED_QA"
-    assert _report(work).results[0].status == Status.ERROR
+    assert _production_result(work).status == Status.ERROR
     with pytest.raises(PublishBlocked):
         require_admission(work, work / "master.mp4")
 
@@ -230,7 +238,7 @@ def test_checker_error_prevents_ready_for_review(tmp_path):
         _run(tmp_path / "error", _production(error="production QA failed to run: boom"))
     work = _work(tmp_path / "error")
     assert _status(work) == "FAILED_QA"
-    assert _report(work).results[0].status == Status.ERROR
+    assert _production_result(work).status == Status.ERROR
 
 
 def test_checker_exception_prevents_ready_for_review(tmp_path):
@@ -238,7 +246,7 @@ def test_checker_exception_prevents_ready_for_review(tmp_path):
         _run(tmp_path / "raise", _production(), shared_gate=RuntimeError("checker exploded"))
     work = _work(tmp_path / "raise")
     assert _status(work) == "FAILED_QA"
-    assert _report(work).results[0].status == Status.ERROR
+    assert _production_result(work).status == Status.ERROR
 
 
 def test_clean_render_is_ready_and_admissible(tmp_path):
@@ -390,13 +398,18 @@ def _main_source_tree():
     return next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
 
 
+def _finalize_source_tree():
+    tree = ast.parse((ROOT / "run_pipeline.py").read_text(encoding="utf-8"))
+    return next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "finalize_shorts_qa")
+
+
 def test_run_pipeline_admission_is_called_only_inside_the_queue_branch():
     main = _main_source_tree()
     text = (ROOT / "run_pipeline.py").read_text(encoding="utf-8")
     guards = [
         node for node in ast.walk(main)
         if isinstance(node, ast.If) and any(
-            isinstance(call, ast.Call) and getattr(call.func, "id", "") == "require_admission"
+            isinstance(call, ast.Call) and getattr(call.func, "id", "") == "admit_short_for_queue"
             for call in ast.walk(node)
         )
     ]
@@ -408,7 +421,9 @@ def test_run_pipeline_admission_is_called_only_inside_the_queue_branch():
 def test_run_pipeline_content_qa_is_a_gate_not_a_fail_open_try():
     text = (ROOT / "run_pipeline.py").read_text(encoding="utf-8")
     assert "WARNING — checker error" not in text
+    # The gates and the single verdict write live in finalize_shorts_qa; main supplies content_gate.
     names = {n.id for n in ast.walk(_main_source_tree()) if isinstance(n, ast.Name)}
+    names |= {n.id for n in ast.walk(_finalize_source_tree()) if isinstance(n, ast.Name)}
     assert {"run_gates", "content_gate", "finalize_qa_report"} <= names
 
 
@@ -554,6 +569,6 @@ def test_frozen_and_static_shot_errors_alone_block_ready(tmp_path):
     assert str(blocked.value) == "QA failed: objective production QA failed: video.frozen_frames, video.static_shot"
     work = _work(tmp_path / "still")
     assert _status(work) == "FAILED_QA"
-    assert _report(work).results[0].evidence["failed_gates"] == ["video.frozen_frames", "video.static_shot"]
+    assert _production_result(work).evidence["failed_gates"] == ["video.frozen_frames", "video.static_shot"]
     with pytest.raises(PublishBlocked):
         require_admission(work, work / "master.mp4")

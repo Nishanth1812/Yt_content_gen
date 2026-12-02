@@ -461,6 +461,15 @@ def reserve_upload_dir(
             continue
 
 
+def _require_copied(copied: Path, record) -> None:
+    """The uploaded copy must be the QA-verified bytes; a mismatch aborts the upload."""
+    from pipeline.qa.admission import file_matches
+    from pipeline.qa.gates import PublishBlocked
+
+    if not file_matches(copied, record):
+        raise PublishBlocked(f"{copied.name} changed while it was copied for upload")
+
+
 def _load_asset_manifest(run_path: Path) -> list[Mapping[str, Any]] | None:
     """Return the run's ``asset_manifest.json`` records, or ``None`` if absent.
 
@@ -538,16 +547,22 @@ def publish_upload(
     # Queue admission, independent of strict QA: the build must have finished
     # as READY_FOR_REVIEW, and the QA report must be present, readable,
     # non-blocking, and must match master.mp4's exact bytes.
-    from pipeline.qa.admission import require_admission
+    from pipeline.qa.admission import deliverable_record, require_admission, require_deliverable
 
     _require_ready_build(run_path)
     require_admission(run_path, master)
-
+    # Every file the upload ships or builds from is re-checked against its QA record before it is read or copied.
+    master_record = require_deliverable(run_path, "master.mp4", master)
+    cover_record = require_deliverable(run_path, "cover.jpg", cover)
     if metadata is None:
         metadata_path = run_path / "metadata.json"
         if not metadata_path.is_file():
             raise FileNotFoundError(f"metadata.json not found in {run_path}")
+        require_deliverable(run_path, "metadata.json", metadata_path)
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    manifest_path = run_path / "asset_manifest.json"
+    if manifest_path.is_file() or deliverable_record(run_path, "asset_manifest.json") is not None:
+        require_deliverable(run_path, "asset_manifest.json", manifest_path)
 
     assets = _load_asset_manifest(run_path)
 
@@ -555,7 +570,9 @@ def publish_upload(
     upload = reserve_upload_dir(root, prefix=prefix)
     try:
         shutil.copy2(master, upload / "master.mp4")
+        _require_copied(upload / "master.mp4", master_record)
         shutil.copy2(cover, upload / "cover.jpg")
+        _require_copied(upload / "cover.jpg", cover_record)
         atomic_write_text(upload / "metadata.txt", build_metadata_txt(metadata, assets=assets))
     except Exception:
         # Remove only the folder this call reserved; never delete user data.

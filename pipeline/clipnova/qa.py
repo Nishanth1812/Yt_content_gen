@@ -6,6 +6,52 @@ import math
 from pathlib import Path
 
 from pipeline.qa.gates import GateContext, GateResult, Status
+from pipeline.qa.admission import file_record
+
+
+def package_files(video: Path) -> dict[str, Path]:
+    """The three files a ClipNova output ships: the master, its cover and its metadata."""
+    video = Path(video)
+    return {
+        "master.mp4": video,
+        "cover.jpg": video.with_name(video.stem + "_thumbnail.jpg"),
+        "metadata.txt": video.with_name(video.stem + "_metadata.txt"),
+    }
+
+
+def validate_cover(path: Path) -> None:
+    """A cover must be a nonempty JPEG: it has to start with the SOI marker FF D8."""
+    path = Path(path)
+    if path.stat().st_size == 0:
+        raise ValueError(f"cover.jpg is empty: {path.name}")
+    with path.open("rb") as stream:
+        if stream.read(2) != b"\xff\xd8":
+            raise ValueError(f"cover is not a JPEG: {path.name}")
+
+
+def validate_metadata_text(path: Path) -> None:
+    """Metadata must be nonempty UTF-8 text."""
+    data = Path(path).read_bytes()
+    if not data.strip():
+        raise ValueError(f"metadata.txt is empty: {Path(path).name}")
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"metadata.txt is not UTF-8 text: {Path(path).name}") from exc
+
+
+def clipnova_deliverables(video: Path) -> dict[str, dict]:
+    """Validate the package of one output and record path, size and SHA-256 for all three files.
+
+    Runs inside the QA gate, so a missing or invalid file becomes an ERROR result that blocks the report.
+    """
+    files = package_files(video)
+    for name, path in files.items():
+        if not path.is_file():
+            raise ValueError(f"Missing deliverable: {name}")
+    validate_cover(files["cover.jpg"])
+    validate_metadata_text(files["metadata.txt"])
+    return {name: file_record(path) for name, path in files.items()}
 
 
 def validate_clipnova_output(

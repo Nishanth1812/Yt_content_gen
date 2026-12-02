@@ -719,7 +719,6 @@ class BriefIntentTests(unittest.TestCase):
             )
             from tests.test_sideplot_upload import _write_passing_qa_report
 
-            _write_passing_qa_report(run)
             long_url = "https://example.com/" + ("b" * 240) + ".jpg"
             (run / "asset_manifest.json").write_text(
                 json.dumps(
@@ -738,6 +737,7 @@ class BriefIntentTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            _write_passing_qa_report(run)  # evidence must cover every shipped file, manifest included
             upload = publish_upload(run, base / "Videos")
             text = (upload / "metadata.txt").read_text(encoding="utf-8")
 
