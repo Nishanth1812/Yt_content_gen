@@ -1,4 +1,13 @@
-"""Serialization helpers used to resume completed pipeline stages safely."""
+"""Serialization helpers used to resume completed pipeline stages safely.
+
+Status semantics: ``RunState.status`` is ``complete`` once ``mark_complete`` has verified every
+recorded stage as intact and current. It means "every stage finished with validated outputs".
+It does not carry a lane's own verdict (a QA pass or fail); lanes keep those in their reports.
+
+Fencing: ``complete_stage``/``fail_stage`` refuse to write when the instance no longer owns the
+persisted running attempt. Fencing covers state transitions only, not side effects: a superseded
+attempt may already have written its files, and the next integrity check is what catches them.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +20,7 @@ import time
 import uuid
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from core.atomic_io import atomic_write_json
 from core.events import emit_event, scrub_text
@@ -47,6 +56,10 @@ class RunStateIntegrityError(RunStateError):
 
 class StaleOperationError(RunStateError):
     """This instance does not own the persisted running attempt for the stage."""
+
+
+class ArtifactOutsideRootError(RunStateError):
+    """An artifact lies outside every named root, so it cannot be recorded relative to one."""
 
 
 def serialize_story(story: StoryOutput) -> dict[str, Any]:
@@ -206,25 +219,57 @@ class RunState:
       ``complete_stage``/``fail_stage`` re-read the persisted manifest and raise
       ``StaleOperationError`` when another attempt has superseded it. There is no file
       lock, so two writers racing inside one read-modify-write window can still interleave.
-    - Artifact paths: an artifact inside ``run_dir`` is recorded relative to it; one outside
-      is recorded as an absolute path. A relative entry that escapes ``run_dir`` (for example
-      ``../x``) is never intact. Absolute entries are checked at their recorded location.
+    - Artifact paths without ``roots`` (legacy behaviour): an artifact inside ``run_dir`` is
+      recorded relative to it; one outside is recorded as an absolute path. A relative entry
+      that escapes ``run_dir`` (for example ``../x``) is never intact.
+    - Artifact paths with ``roots`` (name -> directory): each artifact must lie inside one root
+      and is recorded as ``{"root": name, "path": <relative posix path>}``, with no absolute path.
+      An artifact inside no root raises ``ArtifactOutsideRootError``. A root that is not supplied
+      on resume makes its artifacts unverifiable, so those stages rerun.
+    - Fingerprints: ``inputs`` is the run-wide fingerprint (global inputs). ``stage_inputs`` maps
+      a stage name to that stage's own inputs. A stage's fingerprint is SHA-256 over the run-wide
+      fingerprint and that stage's inputs, recorded when the stage begins. A changed stage
+      fingerprint invalidates that stage and everything after it; upstream stages are reused.
+      A stage record without a ``fingerprint`` (written before per-stage fingerprints) is accepted
+      whenever the run-wide fingerprint matches. Only fingerprints are persisted, never inputs.
+    - Hashing: each artifact is hashed at most once per instance, cached by (path, mtime_ns,
+      size). A rewrite that restores both mtime and size during one instance's lifetime is not
+      detected by the cache; a new instance (a new process) always re-hashes.
     - ``complete_stage(name, [])`` is allowed and records ``"artifacts": []``. Such a stage
       has no artifact integrity check, but it is still tied to the inputs fingerprint and
       to upstream stages.
     - Legacy state: when ``run_state.json`` is absent but a pre-v2 ``manifest.json`` exists,
       ``load_or_create`` validates it against the caller's lane, backs it up to
       ``manifest.json.v1.bak`` and writes a v2 state whose stages are all ``invalidated``.
-      Other refusals (future schema, wrong lane, malformed) never write.
+      Other refusals (future schema, wrong lane, malformed) never write. The ``guard`` does NOT
+      run on this migration: a lane that must refuse on a legacy value checks it first with
+      ``peek_legacy`` (read-only), before calling ``load_or_create``.
+    - Read-only checks: ``peek`` (a v2 state) and ``peek_legacy`` (a pre-v2 manifest) never write.
+    - Metadata: ``set_metadata``/``metadata`` hold run-level, non-secret values a lane needs even when
+      an artifact is corrupted (for example a brief hash). They are not fingerprints and never invalidate.
+    - Roots: a lane must pass the same ``roots`` on every resume. A root left out makes its artifacts
+      unverifiable, so those stages rerun.
+    - Status and fencing semantics are described in the module docstring.
     """
 
-    def __init__(self, run_dir: Path, data: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        run_dir: Path,
+        data: dict[str, Any],
+        *,
+        stage_inputs: Mapping[str, Mapping[str, Any]] | None = None,
+        roots: Mapping[str, Path] | None = None,
+    ) -> None:
         self._run_dir = Path(run_dir)
         self._data = data
+        self._stage_inputs = {name: dict(values) for name, values in (stage_inputs or {}).items()}
+        self._roots = {name: Path(path) for name, path in (roots or {}).items()}
         # stage name -> (operation_id, attempt) of the attempt this instance began.
         self._active: dict[str, tuple[str, int]] = {}
         # stage name -> monotonic start time of the attempt this instance began (for events).
         self._started: dict[str, float] = {}
+        # (resolved path, mtime_ns, size) -> (size, sha256); one hash per artifact per instance.
+        self._digests: dict[tuple[str, int, int], tuple[int, str]] = {}
 
     @property
     def _path(self) -> Path:
@@ -232,10 +277,25 @@ class RunState:
 
     @classmethod
     def load_or_create(
-        cls, run_dir: Path, *, lane: str, inputs: Mapping[str, Any]
+        cls,
+        run_dir: Path,
+        *,
+        lane: str,
+        inputs: Mapping[str, Any],
+        stage_inputs: Mapping[str, Mapping[str, Any]] | None = None,
+        roots: Mapping[str, Path] | None = None,
+        guard: Callable[["RunState"], None] | None = None,
     ) -> "RunState":
+        """Open or create the state. ``guard`` runs on the stored state before any write.
+
+        A lane uses it to refuse a resume (raise from ``guard``) without the invalidation that a
+        changed fingerprint would otherwise persist. The guard sees this same instance, so its
+        integrity checks share the artifact hash cache.
+        """
         run_dir = Path(run_dir)
         run_dir.mkdir(parents=True, exist_ok=True)
+        stage_inputs = _checked_stage_inputs(stage_inputs)
+        roots = _checked_roots(roots)
         data = {
             "schema_version": MANIFEST_SCHEMA_VERSION,
             "lane": lane,
@@ -243,8 +303,9 @@ class RunState:
             "status": "running",
             "stage_order": [],
             "stages": {},
+            "metadata": {},
         }
-        state = cls(run_dir, data)
+        state = cls(run_dir, data, stage_inputs=stage_inputs, roots=roots)
         if not state._path.exists():
             legacy_path = run_dir / LEGACY_MANIFEST_FILENAME
             if legacy_path.is_file():
@@ -258,11 +319,73 @@ class RunState:
         stored = _parse_manifest(state._path)
         _check_manifest(stored, state._path, lane=lane)
         state._data = stored
+        if guard is not None:
+            guard(state)
         if stored["inputs_fingerprint"] != data["inputs_fingerprint"]:
             # Changed run inputs invalidate every stage; reuse is never inferred.
             stored["inputs_fingerprint"] = data["inputs_fingerprint"]
             state._invalidate_from(0, reason="inputs_changed")
         return state
+
+    @classmethod
+    def peek(
+        cls,
+        run_dir: Path,
+        *,
+        lane: str,
+        roots: Mapping[str, Path] | None = None,
+    ) -> "RunState | None":
+        """Read-only view of the persisted state: never writes, never invalidates.
+
+        Returns ``None`` when no ``run_state.json`` exists. Lanes use it to decide a refusal
+        before ``load_or_create`` runs; lane and schema refusals raise as in ``load_or_create``.
+        """
+        run_dir = Path(run_dir)
+        path = run_dir / MANIFEST_FILENAME
+        if not path.exists():
+            return None
+        stored = _parse_manifest(path)
+        _check_manifest(stored, path, lane=lane)
+        return cls(run_dir, stored, roots=_checked_roots(roots))
+
+    @classmethod
+    def peek_legacy(cls, run_dir: Path, *, lane: str) -> dict[str, Any] | None:
+        """Read-only view of the pre-v2 ``manifest.json`` that ``load_or_create`` would migrate.
+
+        Returns the parsed legacy object after the same lane and shape checks, or ``None`` when
+        ``run_state.json`` already exists or there is no legacy manifest. Writes nothing and makes
+        no backup. A lane names its refusal here, before migration can write anything.
+        """
+        run_dir = Path(run_dir)
+        legacy_path = run_dir / LEGACY_MANIFEST_FILENAME
+        if (run_dir / MANIFEST_FILENAME).exists() or not legacy_path.is_file():
+            return None
+        _, legacy = _read_legacy(legacy_path)
+        _adapt_legacy(legacy, legacy_path, lane=lane)
+        return legacy
+
+    @property
+    def run_fingerprint(self) -> str:
+        """The stored run-wide inputs fingerprint (a hash; the inputs themselves are not kept)."""
+        return self._data["inputs_fingerprint"]
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        """Run-level, non-secret values a lane records (for example a brief hash). A copy."""
+        return copy.deepcopy(self._data.get("metadata", {}))
+
+    def set_metadata(self, key: str, value: Any) -> None:
+        """Persist one run-level value. It never invalidates a stage and is not a fingerprint.
+
+        Use it for facts a lane must still know when an artifact it depends on is corrupted.
+        Values must be JSON-serialisable and must never be secrets.
+        """
+        if not isinstance(key, str) or not key:
+            raise ValueError("metadata key must be a non-empty string")
+        new = copy.deepcopy(self._data)
+        new.setdefault("metadata", {})[key] = value
+        atomic_write_json(self._path, new)
+        self._data = new
 
     def begin_stage(self, name: str) -> None:
         if not isinstance(name, str) or not name.strip():
@@ -270,6 +393,9 @@ class RunState:
         new = copy.deepcopy(self._data)
         if name not in new["stages"]:
             new["stage_order"].append(name)
+        previous = self._data["stages"].get(name, {}).get("artifacts", [])
+        for entry in previous:
+            self._forget_digest(self._resolve_entry(entry))
         record = new["stages"].setdefault(
             name, {"state": "pending", "attempt": 0, "operation_id": None,
                    "error": None, "artifacts": []}
@@ -280,6 +406,7 @@ class RunState:
             operation_id=uuid.uuid4().hex,
             error=None,
             artifacts=[],
+            fingerprint=self._expected_stage_fingerprint(name),
         )
         # Regenerating a stage makes everything derived from it stale.
         before = self._data
@@ -303,7 +430,8 @@ class RunState:
     ) -> None:
         """Record ``artifacts`` (size + SHA-256) as the output of the running attempt.
 
-        Raises ``FileNotFoundError`` if an artifact is missing (the attempt stays running),
+        Raises ``FileNotFoundError`` if an artifact is missing, ``ArtifactOutsideRootError`` if
+        roots are configured and an artifact lies in none of them (the attempt stays running),
         and ``StaleOperationError`` if this instance no longer owns the running attempt.
         ``usage``/``cost_usd`` are optional and only appear in the emitted event.
         """
@@ -315,8 +443,7 @@ class RunState:
             path = Path(artifact)
             if not path.is_file():
                 raise FileNotFoundError(f"artifact missing for stage {name!r}: {path}")
-            size, digest = _file_size_and_sha256(path)
-            records.append({"path": self._relative(path), "size": size, "sha256": digest})
+            records.append(self._record_for(path))
         record.update(state="complete", artifacts=records)
         atomic_write_json(self._path, new)
         self._data = new
@@ -362,13 +489,18 @@ class RunState:
     def has_stage(self, name: str) -> bool:
         return name in self._data["stages"]
 
+    def stage_is_intact(self, name: str) -> bool:
+        """True when the stage is complete and every recorded artifact still matches. Read-only."""
+        self._require_stage(name)
+        return self._stage_intact(name)
+
     def artifact_paths(self, name: str) -> list[Path]:
         """Resolved artifact paths of a ``complete`` stage, in recorded order."""
         self._require_stage(name)
         record = self._data["stages"][name]
         if record["state"] != "complete":
             raise RunStateError(f"stage {name!r} has no completed artifacts")
-        paths = [self._resolve(entry["path"]) for entry in record["artifacts"]]
+        paths = [self._resolve_entry(entry) for entry in record["artifacts"]]
         return [path for path in paths if path is not None]
 
     def can_resume_stage(self, name: str) -> bool:
@@ -378,6 +510,9 @@ class RunState:
         for position, stage in enumerate(order[: index + 1]):
             if not self._stage_intact(stage):
                 self._invalidate_from(position)
+                return False
+            if not self._fingerprint_matches(stage):
+                self._invalidate_from(position, reason="stage_inputs_changed")
                 return False
         return True
 
@@ -396,6 +531,11 @@ class RunState:
                 raise RunStateIntegrityError(
                     f"stage {stage!r} is not intact; run cannot be marked complete"
                 )
+            if not self._fingerprint_matches(stage):
+                self._invalidate_from(position, reason="stage_inputs_changed")
+                raise RunStateIntegrityError(
+                    f"stage {stage!r} was recorded with different inputs; run cannot be marked complete"
+                )
         new = copy.deepcopy(self._data)
         new["status"] = "complete"
         atomic_write_json(self._path, new)
@@ -407,13 +547,25 @@ class RunState:
         if record["state"] != "complete":
             return False
         for entry in record["artifacts"]:
-            path = self._resolve(entry["path"])
+            path = self._resolve_entry(entry)
             if path is None or not path.is_file():
                 return False
-            size, digest = _file_size_and_sha256(path)
+            size, digest = self._digest(path)
             if size != entry["size"] or digest != entry["sha256"]:
                 return False
         return True
+
+    def _expected_stage_fingerprint(self, name: str) -> str:
+        return inputs_fingerprint(
+            {"run": self._data["inputs_fingerprint"], "stage": self._stage_inputs.get(name, {})}
+        )
+
+    def _fingerprint_matches(self, name: str) -> bool:
+        recorded = self._data["stages"][name].get("fingerprint")
+        if recorded is None:
+            # Written before per-stage fingerprints; the run-wide fingerprint already matched.
+            return True
+        return recorded == self._expected_stage_fingerprint(name)
 
     def _invalidate_from(self, position: int, reason: str = "integrity") -> None:
         before = self._data
@@ -462,12 +614,51 @@ class RunState:
         if name not in self._data["stages"]:
             raise ValueError(f"unknown stage: {name!r}")
 
+    def _record_for(self, path: Path) -> dict[str, Any]:
+        """Manifest entry for one artifact: location (root-relative or legacy) plus size and hash."""
+        size, digest = self._digest(path)
+        return {**self._locate(path), "size": size, "sha256": digest}
+
+    def _locate(self, path: Path) -> dict[str, str]:
+        resolved = Path(path).resolve()
+        if not self._roots:
+            return {"path": self._relative(resolved)}
+        best: tuple[str, str, int] | None = None
+        for name, root in self._roots.items():
+            root_resolved = root.resolve()
+            try:
+                relative = resolved.relative_to(root_resolved)
+            except ValueError:
+                continue
+            depth = len(root_resolved.parts)
+            if best is None or depth > best[2]:
+                best = (name, relative.as_posix(), depth)
+        if best is None:
+            raise ArtifactOutsideRootError(
+                f"artifact {resolved} lies outside every named root: {sorted(self._roots)}"
+            )
+        return {"root": best[0], "path": best[1]}
+
     def _relative(self, path: Path) -> str:
         resolved = Path(path).resolve()
         try:
             return resolved.relative_to(self._run_dir.resolve()).as_posix()
         except ValueError:
             return str(resolved)
+
+    def _resolve_entry(self, entry: Mapping[str, Any]) -> Path | None:
+        if "root" in entry:
+            root = self._roots.get(entry["root"])
+            relative = entry.get("path", "")
+            if root is None or Path(relative).is_absolute():
+                return None  # root not supplied on resume: cannot be verified
+            resolved = (root / relative).resolve()
+            try:
+                resolved.relative_to(root.resolve())
+            except ValueError:
+                return None
+            return resolved
+        return self._resolve(entry["path"])
 
     def _resolve(self, stored: str) -> Path | None:
         """Absolute entries are paths recorded outside run_dir; relative ones must stay inside."""
@@ -480,6 +671,49 @@ class RunState:
         except ValueError:
             return None  # escapes run_dir: never intact
         return resolved
+
+    def _digest(self, path: Path) -> tuple[int, str]:
+        resolved = Path(path).resolve()
+        status = resolved.stat()
+        key = (str(resolved), status.st_mtime_ns, status.st_size)
+        cached = self._digests.get(key)
+        if cached is None:
+            cached = _file_size_and_sha256(resolved)
+            self._digests[key] = cached
+        return cached
+
+    def _forget_digest(self, path: Path | None) -> None:
+        if path is None:
+            return
+        target = str(path)
+        for key in [key for key in self._digests if key[0] == target]:
+            del self._digests[key]
+
+
+def _checked_stage_inputs(stage_inputs: Mapping[str, Mapping[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    """Validate per-stage inputs now: names must be strings and every value must be JSON-able."""
+    if stage_inputs is None:
+        return {}
+    checked: dict[str, dict[str, Any]] = {}
+    for name, values in stage_inputs.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("stage input names must be non-empty strings")
+        if not isinstance(values, Mapping):
+            raise TypeError(f"stage inputs for {name!r} must be a mapping")
+        inputs_fingerprint(values)  # raises TypeError for keys or values that are not JSON
+        checked[name] = dict(values)
+    return checked
+
+
+def _checked_roots(roots: Mapping[str, Path] | None) -> dict[str, Path]:
+    if roots is None:
+        return {}
+    checked: dict[str, Path] = {}
+    for name, root in roots.items():
+        if not isinstance(name, str) or name in ("", ".", "..") or "/" in name or "\\" in name:
+            raise ValueError(f"invalid root name {name!r}")
+        checked[name] = Path(root)
+    return checked
 
 
 def _parse_manifest(path: Path) -> dict[str, Any]:
@@ -510,6 +744,8 @@ def _check_manifest(data: dict[str, Any], path: Path, lane: str | None) -> None:
     missing = [key for key in _MANIFEST_KEYS if key not in data]
     if missing:
         raise RunStateCorrupt(f"run_state at {path} is missing keys {missing}; left untouched")
+    if not isinstance(data.get("metadata", {}), dict):
+        raise RunStateCorrupt(f"run_state at {path} has malformed metadata; left untouched")
     stages = data["stages"]
     order = data["stage_order"]
     if data["status"] not in _RUN_STATUSES or not isinstance(order, list) or not isinstance(stages, dict):
@@ -542,13 +778,7 @@ def _migrate_legacy(
     Legacy outputs carry no size or hash, so every recorded stage starts ``invalidated`` and
     nothing is resumable; the legacy manifest itself is left in place for the legacy CLIs.
     """
-    raw = legacy_path.read_bytes()
-    try:
-        legacy = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RunStateCorrupt(f"legacy manifest at {legacy_path} is not valid JSON; left untouched") from exc
-    if not isinstance(legacy, dict):
-        raise RunStateCorrupt(f"legacy manifest at {legacy_path} is not a JSON object; left untouched")
+    raw, legacy = _read_legacy(legacy_path)
     stage_names = _adapt_legacy(legacy, legacy_path, lane=lane)
     migrated = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
@@ -560,6 +790,7 @@ def _migrate_legacy(
             name: {"state": "invalidated", "attempt": 0, "operation_id": None, "error": None, "artifacts": []}
             for name in stage_names
         },
+        "metadata": {},
         "migrated_from": {
             "file": LEGACY_MANIFEST_FILENAME,
             "backup": LEGACY_MANIFEST_FILENAME + LEGACY_BACKUP_SUFFIX,
@@ -569,6 +800,18 @@ def _migrate_legacy(
     _write_legacy_backup(legacy_path, raw)
     atomic_write_json(run_dir / MANIFEST_FILENAME, migrated)
     return migrated
+
+
+def _read_legacy(legacy_path: Path) -> tuple[bytes, dict[str, Any]]:
+    """Original bytes and parsed object of a legacy manifest; anything else is corrupt."""
+    raw = legacy_path.read_bytes()
+    try:
+        legacy = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RunStateCorrupt(f"legacy manifest at {legacy_path} is not valid JSON; left untouched") from exc
+    if not isinstance(legacy, dict):
+        raise RunStateCorrupt(f"legacy manifest at {legacy_path} is not a JSON object; left untouched")
+    return raw, legacy
 
 
 def _adapt_legacy(legacy: dict[str, Any], path: Path, *, lane: str) -> list[str]:

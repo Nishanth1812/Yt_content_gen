@@ -88,10 +88,11 @@ class ComposeCoverTests(unittest.TestCase):
 
     def test_install_cover_writes_one_cover_and_records_provenance(self):
         with tempfile.TemporaryDirectory() as folder:
-            run = Path(folder)
+            run = Path(folder) / "run"
+            run.mkdir()
             (run / "metadata.json").write_text(json.dumps({"content_id": "x", "cover": "cover.jpg"}), encoding="utf-8")
             (run / "cover.jpg").write_bytes(b"frame-extracted cover")
-            source = run.parent / "operator.png"
+            source = Path(folder) / "operator.png"
             Image.new("RGB", (1200, 1200), (10, 20, 30)).save(source, "PNG")
             cover = install_cover(run, source, note="artist supplied")
             self.assertTrue(cover.is_file())

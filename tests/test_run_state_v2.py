@@ -454,3 +454,244 @@ def test_complete_with_missing_artifact_raises_and_keeps_attempt_running(tmp_pat
     record = _read_manifest(tmp_path)["stages"]["voice"]
     assert record["state"] == "running"
     assert record["artifacts"] == []
+
+
+# --- Per-stage fingerprints, named roots, peek and hash-once (P2 Task 7 fix round 1) ---
+
+import shutil
+
+from pipeline.run_state import ArtifactOutsideRootError
+
+
+def _read_raw(run_dir):
+    return json.loads((run_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+
+
+def _three_stage_run(run_dir, stage_inputs, roots=None):
+    state = RunState.load_or_create(
+        run_dir, lane="sideplot", inputs=INPUTS, stage_inputs=stage_inputs, roots=roots
+    )
+    for name in ("first", "second", "third"):
+        state.begin_stage(name)
+        artifact = _artifact_path(run_dir, roots, name)
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_bytes(f"{name}-bytes".encode())
+        state.complete_stage(name, [artifact])
+    return state
+
+
+def _artifact_path(run_dir, roots, name):
+    if roots is None:
+        return run_dir / f"{name}.bin"
+    return roots["assets"] / f"{name}.bin"
+
+
+STAGE_INPUTS = {
+    "first": {"voice": "a"},
+    "second": {"render_fps": 30},
+    "third": {},
+}
+
+
+def test_changed_stage_input_reruns_that_stage_and_downstream_only(tmp_path):
+    _three_stage_run(tmp_path, STAGE_INPUTS)
+    changed = {**STAGE_INPUTS, "second": {"render_fps": 60}}
+
+    state = RunState.load_or_create(tmp_path, lane="sideplot", inputs=INPUTS, stage_inputs=changed)
+
+    assert state.can_resume_stage("first") is True
+    assert state.can_resume_stage("second") is False
+    assert state.can_resume_stage("third") is False
+    records = _read_raw(tmp_path)["stages"]
+    assert records["first"]["state"] == "complete"
+    assert records["second"]["state"] == "invalidated"
+    assert records["third"]["state"] == "invalidated"
+
+
+def test_unchanged_stage_inputs_reuse_every_stage(tmp_path):
+    _three_stage_run(tmp_path, STAGE_INPUTS)
+
+    state = RunState.load_or_create(tmp_path, lane="sideplot", inputs=INPUTS, stage_inputs=STAGE_INPUTS)
+
+    assert [state.can_resume_stage(name) for name in ("first", "second", "third")] == [True] * 3
+
+
+def test_legacy_stage_records_without_fingerprint_load_without_spurious_rerun(tmp_path):
+    _three_stage_run(tmp_path, STAGE_INPUTS)
+    raw = _read_raw(tmp_path)
+    for record in raw["stages"].values():
+        record.pop("fingerprint", None)  # shape written by P2-1..3 before per-stage fingerprints
+    (tmp_path / MANIFEST_FILENAME).write_text(json.dumps(raw), encoding="utf-8")
+
+    state = RunState.load_or_create(tmp_path, lane="sideplot", inputs=INPUTS, stage_inputs=STAGE_INPUTS)
+
+    assert [state.can_resume_stage(name) for name in ("first", "second", "third")] == [True] * 3
+
+
+def test_stage_inputs_are_fingerprinted_and_never_persisted(tmp_path):
+    marker = "voice-marker-7f3a"
+    _three_stage_run(tmp_path, {**STAGE_INPUTS, "first": {"voice": marker}})
+
+    assert marker not in (tmp_path / MANIFEST_FILENAME).read_text(encoding="utf-8")
+    fingerprint = _read_raw(tmp_path)["stages"]["first"]["fingerprint"]
+    assert len(fingerprint) == 64 and all(ch in "0123456789abcdef" for ch in fingerprint)
+
+
+def test_non_json_stage_inputs_are_rejected(tmp_path):
+    with pytest.raises(TypeError):
+        RunState.load_or_create(
+            tmp_path, lane="sideplot", inputs=INPUTS, stage_inputs={"first": {"x": object()}}
+        )
+
+
+def test_roots_record_relative_paths_and_survive_moving_the_content_root(tmp_path):
+    content = tmp_path / "content"
+
+    def roots_for(base):
+        return {"assets": base / "assets", "scripts": base / "scripts"}
+
+    run_dir = content / "final"
+    _three_stage_run(run_dir, STAGE_INPUTS, roots=roots_for(content))
+    raw = (run_dir / MANIFEST_FILENAME).read_text(encoding="utf-8")
+    assert str(content) not in raw
+    for record in _read_raw(run_dir)["stages"].values():
+        for entry in record["artifacts"]:
+            assert entry["root"] == "assets"
+            assert not Path(entry["path"]).is_absolute()
+
+    moved = tmp_path / "moved"
+    shutil.move(str(content), str(moved))
+
+    state = RunState.load_or_create(
+        moved / "final", lane="sideplot", inputs=INPUTS, stage_inputs=STAGE_INPUTS,
+        roots=roots_for(moved),
+    )
+    assert [state.can_resume_stage(name) for name in ("first", "second", "third")] == [True] * 3
+
+
+def test_roots_missing_from_resume_make_artifacts_unverifiable(tmp_path):
+    content = tmp_path / "content"
+    roots = {"assets": content / "assets"}
+    run_dir = content / "final"
+    _three_stage_run(run_dir, STAGE_INPUTS, roots=roots)
+
+    state = RunState.load_or_create(
+        run_dir, lane="sideplot", inputs=INPUTS, stage_inputs=STAGE_INPUTS, roots={}
+    )
+
+    assert state.can_resume_stage("first") is False
+
+
+def test_artifact_outside_every_root_is_rejected_and_attempt_stays_running(tmp_path):
+    content = tmp_path / "content"
+    roots = {"assets": content / "assets"}
+    state = RunState.load_or_create(content / "final", lane="sideplot", inputs=INPUTS, roots=roots)
+    stray = tmp_path / "elsewhere.bin"
+    stray.write_bytes(b"x")
+    state.begin_stage("first")
+
+    with pytest.raises(ArtifactOutsideRootError):
+        state.complete_stage("first", [stray])
+    (content / "assets").mkdir(parents=True, exist_ok=True)
+    (content / "elsewhere.bin").write_bytes(b"y")
+    escaping = content / "assets" / ".." / "elsewhere.bin"
+    with pytest.raises(ArtifactOutsideRootError):
+        state.complete_stage("first", [escaping])
+    assert _read_raw(content / "final")["stages"]["first"]["state"] == "running"
+
+
+def test_peek_reads_state_without_writing_or_invalidating(tmp_path):
+    _three_stage_run(tmp_path, STAGE_INPUTS)
+    before = (tmp_path / MANIFEST_FILENAME).read_bytes()
+    (tmp_path / "first.bin").write_bytes(b"short")  # different size: integrity fails
+
+    peeked = RunState.peek(tmp_path, lane="sideplot")
+
+    assert peeked is not None
+    assert peeked.stage_is_intact("first") is False
+    assert peeked.stage_is_intact("second") is True
+    assert (tmp_path / MANIFEST_FILENAME).read_bytes() == before
+    assert RunState.peek(tmp_path / "empty", lane="sideplot") is None
+
+
+def test_peek_legacy_is_read_only_and_refuses_the_wrong_lane(tmp_path):
+    legacy = {"schema_version": 1, "run_id": "r", "inputs": {"mode": "brief", "brief_hash": "h"}, "stages": {}}
+    raw = json.dumps(legacy).encode("utf-8")
+    (tmp_path / "manifest.json").write_bytes(raw)
+
+    assert RunState.peek_legacy(tmp_path, lane="brief") == legacy
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["manifest.json"]  # no backup, no state
+    with pytest.raises(run_state_module.RunStateError, match="belongs to lane 'brief'"):
+        RunState.peek_legacy(tmp_path, lane="clipnova")
+    assert (tmp_path / "manifest.json").read_bytes() == raw
+
+
+def test_peek_legacy_returns_none_once_v2_state_exists(tmp_path):
+    legacy = {"schema_version": 1, "run_id": "r", "inputs": {"mode": "brief"}, "stages": {}}
+    (tmp_path / "manifest.json").write_text(json.dumps(legacy), encoding="utf-8")
+    RunState.load_or_create(tmp_path, lane="brief", inputs=INPUTS)  # migrates: v2 state now exists
+    assert RunState.peek_legacy(tmp_path, lane="brief") is None
+
+
+def test_metadata_is_persisted_without_invalidating_and_defaults_to_empty(tmp_path):
+    state = RunState.load_or_create(tmp_path, lane="brief", inputs=INPUTS)
+    assert state.metadata == {}
+    state.set_metadata("brief_input_hash", "abc")
+
+    reloaded = RunState.load_or_create(tmp_path, lane="brief", inputs=INPUTS)
+    assert reloaded.metadata == {"brief_input_hash": "abc"}
+    data = json.loads((tmp_path / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    data.pop("metadata")  # a state written before metadata existed still loads
+    (tmp_path / MANIFEST_FILENAME).write_text(json.dumps(data), encoding="utf-8")
+    assert RunState.load_or_create(tmp_path, lane="brief", inputs=INPUTS).metadata == {}
+
+
+def test_each_artifact_is_hashed_at_most_once_per_instance(tmp_path, monkeypatch):
+    _three_stage_run(tmp_path, STAGE_INPUTS)
+    calls: dict[str, int] = {}
+    real = run_state_module._file_size_and_sha256
+
+    def counting(path):
+        calls[str(Path(path).resolve())] = calls.get(str(Path(path).resolve()), 0) + 1
+        return real(path)
+
+    monkeypatch.setattr(run_state_module, "_file_size_and_sha256", counting)
+    state = RunState.load_or_create(tmp_path, lane="sideplot", inputs=INPUTS, stage_inputs=STAGE_INPUTS)
+    assert [state.can_resume_stage(name) for name in ("first", "second", "third")] == [True] * 3
+    state.mark_complete()
+
+    assert calls and max(calls.values()) == 1
+
+
+def test_guard_refusal_happens_before_any_write(tmp_path):
+    _three_stage_run(tmp_path, STAGE_INPUTS)
+    before = (tmp_path / MANIFEST_FILENAME).read_bytes()
+
+    def refuse(stored):
+        assert stored.stage_is_intact("first") is True
+        raise RuntimeError("refused by guard")
+
+    with pytest.raises(RuntimeError, match="refused by guard"):
+        RunState.load_or_create(
+            tmp_path, lane="sideplot", inputs={**INPUTS, "seed": 99}, guard=refuse
+        )
+    assert (tmp_path / MANIFEST_FILENAME).read_bytes() == before
+
+
+def test_guard_runs_on_the_same_instance_so_each_artifact_is_hashed_once(tmp_path, monkeypatch):
+    _three_stage_run(tmp_path, STAGE_INPUTS)
+    calls: dict[str, int] = {}
+    real = run_state_module._file_size_and_sha256
+
+    def counting(path):
+        calls[str(Path(path).resolve())] = calls.get(str(Path(path).resolve()), 0) + 1
+        return real(path)
+
+    monkeypatch.setattr(run_state_module, "_file_size_and_sha256", counting)
+    state = RunState.load_or_create(
+        tmp_path, lane="sideplot", inputs=INPUTS, stage_inputs=STAGE_INPUTS,
+        guard=lambda stored: stored.stage_is_intact("first"),
+    )
+    assert state.can_resume_stage("second") is True
+
+    assert max(calls.values()) == 1
