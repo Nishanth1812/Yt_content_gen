@@ -210,13 +210,11 @@ def test_runner_export_failure_is_terminal_and_cli_fails(tmp_path, monkeypatch):
         stack.enter_context(patch('pipeline.clipnova.runner.extract_clip_thumbnail', return_value=False))
         result = run_clipnova_complete(listing, content_root=tmp_path)
     assert result.status == 'failed'
-    manifest = json.loads(result.manifest_path.read_text())
     # A missing cover is now refused at QA, before any export is attempted.
-    assert 'Missing deliverable: cover.jpg' in manifest['outputs']['qa']['reason']
     assert 'Missing deliverable: cover.jpg' in result.reason
     from pipeline.qa.gates import QaReport
     assert QaReport.load(result.final_videos_dir / 'qa_report.json').blocks_publish
-    assert manifest['outputs']['status'] == 'failed'
+    assert json.loads(result.manifest_path.read_text())['status'] == 'failed'
     with patch('pipeline.clipnova.runner.run_clipnova_complete', return_value=result):
         assert run_clipnova(listing, content_root=tmp_path) == 1
     parent = tmp_path / 'exports' / 'ClipNova'

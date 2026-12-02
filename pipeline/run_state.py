@@ -40,6 +40,12 @@ _STAGE_STATES = ("running", "complete", "failed", "invalidated")
 _RUN_STATUSES = ("running", "complete", "failed")
 _STAGE_KEYS = ("state", "attempt", "operation_id", "error", "artifacts")
 _MANIFEST_KEYS = ("schema_version", "lane", "inputs_fingerprint", "status", "stage_order", "stages")
+# Pipeline order of each lane's stages. A migrated legacy manifest keeps its keys sorted, so the order
+# comes from here. Each lane's own stage tuple must equal its entry (tests/test_run_state_migration.py).
+LANE_STAGE_ORDERS: dict[str, tuple[str, ...]] = {
+    "brief": ("brief", "scripts", "audio", "assets", "edit", "render", "package", "qa"),
+    "clipnova": ("fetch", "ingest", "highlights", "commentary", "render", "package", "qa"),
+}
 
 
 class RunStateError(ValueError):
@@ -285,8 +291,13 @@ class RunState:
         stage_inputs: Mapping[str, Mapping[str, Any]] | None = None,
         roots: Mapping[str, Path] | None = None,
         guard: Callable[["RunState"], None] | None = None,
+        stage_order: Sequence[str] | None = None,
     ) -> "RunState":
         """Open or create the state. ``guard`` runs on the stored state before any write.
+
+        ``stage_order`` is the lane's stage sequence, used only when a legacy manifest is migrated: the
+        legacy file sorts its keys, so its recorded order is not the pipeline order. It defaults to
+        ``LANE_STAGE_ORDERS[lane]``. Names the lane does not list follow in recorded order.
 
         A lane uses it to refuse a resume (raise from ``guard``) without the invalidation that a
         changed fingerprint would otherwise persist. The guard sees this same instance, so its
@@ -311,7 +322,8 @@ class RunState:
             if legacy_path.is_file():
                 # Pre-v2 state: back it up and start from untrusted stages (see _migrate_legacy).
                 state._data = _migrate_legacy(
-                    run_dir, legacy_path, lane=lane, inputs_fingerprint=data["inputs_fingerprint"]
+                    run_dir, legacy_path, lane=lane, inputs_fingerprint=data["inputs_fingerprint"],
+                    stage_order=stage_order,
                 )
                 return state
             atomic_write_json(state._path, data)
@@ -502,6 +514,11 @@ class RunState:
             raise RunStateError(f"stage {name!r} has no completed artifacts")
         paths = [self._resolve_entry(entry) for entry in record["artifacts"]]
         return [path for path in paths if path is not None]
+
+    def attempt_of(self, name: str) -> int:
+        """How many attempts of ``name`` have begun (0 before its first). Read-only."""
+        self._require_stage(name)
+        return int(self._data["stages"][name]["attempt"])
 
     def can_resume_stage(self, name: str) -> bool:
         self._require_stage(name)
@@ -769,7 +786,8 @@ def _invalidated(data: dict[str, Any], position: int) -> dict[str, Any]:
 
 
 def _migrate_legacy(
-    run_dir: Path, legacy_path: Path, *, lane: str, inputs_fingerprint: str
+    run_dir: Path, legacy_path: Path, *, lane: str, inputs_fingerprint: str,
+    stage_order: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Migrate a pre-v2 ``manifest.json`` into a v2 ``run_state.json`` for ``lane``.
 
@@ -779,7 +797,8 @@ def _migrate_legacy(
     nothing is resumable; the legacy manifest itself is left in place for the legacy CLIs.
     """
     raw, legacy = _read_legacy(legacy_path)
-    stage_names = _adapt_legacy(legacy, legacy_path, lane=lane)
+    preferred = stage_order if stage_order is not None else LANE_STAGE_ORDERS.get(lane)
+    stage_names = _ordered_like(_adapt_legacy(legacy, legacy_path, lane=lane), preferred)
     migrated = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "lane": lane,
@@ -800,6 +819,15 @@ def _migrate_legacy(
     _write_legacy_backup(legacy_path, raw)
     atomic_write_json(run_dir / MANIFEST_FILENAME, migrated)
     return migrated
+
+
+def _ordered_like(names: list[str], preferred: Sequence[str] | None) -> list[str]:
+    """Legacy stage names in the lane's order; names the lane does not list keep their recorded order at the end."""
+    if not preferred:
+        return names
+    rank = {name: index for index, name in enumerate(preferred)}
+    known = sorted((name for name in names if name in rank), key=rank.__getitem__)
+    return known + [name for name in names if name not in rank]
 
 
 def _read_legacy(legacy_path: Path) -> tuple[bytes, dict[str, Any]]:

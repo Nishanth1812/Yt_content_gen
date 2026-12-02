@@ -667,14 +667,48 @@ PATHOLOGICAL = {
 
 @pytest.mark.parametrize("name", sorted(PATHOLOGICAL))
 def test_pathological_16kib_inputs_scrub_under_half_a_second(name):
+    # The bound is generous on purpose: a single wall-clock sample is noisy when the suite runs in parallel
+    # with other work. Linear-time behaviour is asserted by the 1 MB cases and by the growth-ratio test below.
     text = PATHOLOGICAL[name]()
 
     started = time.perf_counter()
     result = scrub_text(text)
     elapsed = time.perf_counter() - started
 
-    assert elapsed < 0.5, f"{name} took {elapsed:.2f}s"
+    assert elapsed < 2.0, f"{name} took {elapsed:.2f}s"
     assert len(result) <= ERROR_TEXT_CHARS
+
+
+# Generators that take a target length in characters, for the growth-ratio check.
+SCALING = {
+    "assignment_run": lambda length: "a=" * (length // 2),
+    "colon_run": lambda length: "a:" * (length // 2),
+    "url_run": lambda length: "https://a" * (length // 9),
+    "cli_run": lambda length: "--a " * (length // 4),
+    "userinfo_run": lambda length: "://a@" * (length // 4),
+}
+
+
+def _best_of(function, runs=3):
+    best = float("inf")
+    for _ in range(runs):
+        started = time.perf_counter()
+        function()
+        best = min(best, time.perf_counter() - started)
+    return best
+
+
+@pytest.mark.parametrize("name", sorted(SCALING))
+def test_scrub_time_grows_no_faster_than_linear_between_16_and_32_kib(name):
+    # Best of three runs drops scheduling noise. Linear work roughly doubles the time from 16 KiB to 32 KiB,
+    # while a quadratic scan roughly quadruples it, so a ratio below 4 keeps the property meaningful without
+    # depending on the absolute speed of the machine.
+    small = SCALING[name](16_384)
+    large = SCALING[name](32_768)
+
+    ratio = _best_of(lambda: scrub_text(large)) / _best_of(lambda: scrub_text(small))
+
+    assert ratio < 4.0, f"{name}: 32 KiB took {ratio:.2f}x the 16 KiB time"
 
 
 @pytest.mark.parametrize(

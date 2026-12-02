@@ -408,3 +408,36 @@ def test_legacy_serializer_roundtrip(tmp_path):
     loaded = RunManifest.load(layout.manifest_path("run-001"))
     assert loaded.data == manifest.data
     assert loaded.is_complete("brief") is True
+
+
+BRIEF_PIPELINE = ("brief", "scripts", "audio", "assets", "edit", "render", "package", "qa")
+CLIPNOVA_PIPELINE = ("fetch", "ingest", "highlights", "commentary", "render", "package", "qa")
+
+
+@pytest.mark.parametrize(
+    "lane, mode, stages",
+    [("brief", "brief", BRIEF_PIPELINE), ("clipnova", "clipnova", CLIPNOVA_PIPELINE)],
+)
+def test_real_run_manifest_migrates_in_pipeline_order(tmp_path, lane, mode, stages):
+    """RunManifest writes sorted keys; a migrated run must keep the lane's pipeline order, not alphabetical."""
+    layout = ContentLayout(tmp_path)
+    manifest = RunManifest.create("run-001", layout, {"mode": mode}, stages=stages)
+    for name in stages:
+        manifest.finish_stage(name, None)
+    manifest.write()
+    run_dir = layout.manifest_path("run-001").parent
+
+    RunState.load_or_create(run_dir, lane=lane, inputs=INPUTS)
+
+    migrated = json.loads((run_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    assert migrated["stage_order"] == list(stages)
+
+
+def test_lane_stage_orders_match_the_lanes_own_stage_tuples():
+    import pipeline.run_state as run_state_module
+    from pipeline import brief_runner
+    from pipeline.clipnova.runner import CLIPNOVA_STAGES
+
+    orders = run_state_module.LANE_STAGE_ORDERS
+    assert tuple(orders["brief"]) == tuple(brief_runner.BRIEF_STAGES)
+    assert tuple(orders["clipnova"]) == tuple(CLIPNOVA_STAGES)

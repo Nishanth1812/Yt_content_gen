@@ -855,3 +855,32 @@ def test_openrouter_route_is_fingerprinted_and_resumes(world, monkeypatch):
     world.reset_calls()
     assert _run(world, resume=run_id) == 0
     assert world.calls == FULL_ORDER
+
+
+def test_legacy_manifest_written_by_run_manifest_resumes_to_completion(world):
+    """The real legacy writer (RunManifest, sorted keys) must migrate in pipeline order and resume."""
+    from pipeline.artifacts import RunManifest
+
+    assert _run(world) == 0
+    run_dir = world.run_dir()
+    run_id = run_dir.name
+    brief_hash = json.loads(
+        (world.layout.scripts_root / run_id / "brief.json").read_text(encoding="utf-8")
+    )["input_hash"]
+    _state_path(world).unlink()  # a pre-v2 run: only the legacy manifest remains
+    manifest = RunManifest.create(
+        run_id, world.layout, {"mode": "brief", "brief_hash": brief_hash, "tts_model": "elevenlabs"},
+        stages=brief_runner.BRIEF_STAGES,
+    )
+    for name in brief_runner.BRIEF_STAGES:
+        manifest.finish_stage(name, None)
+    manifest.write()
+    legacy_bytes = (run_dir / LEGACY_MANIFEST_FILENAME).read_bytes()
+
+    world.reset_calls()
+    assert _run(world, resume=run_id) == 0
+
+    assert (run_dir / "manifest.json.v1.bak").read_bytes() == legacy_bytes
+    migrated = _read_state(world)
+    assert migrated["stage_order"] == list(brief_runner.BRIEF_STAGES)
+    assert world.calls == FULL_ORDER
