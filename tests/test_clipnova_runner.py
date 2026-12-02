@@ -62,6 +62,13 @@ def _run_once(root, clips_list):
 
 
 class TestClipNovaRunner(unittest.TestCase):
+    def setUp(self):
+        export_root = tempfile.TemporaryDirectory()
+        self.addCleanup(export_root.cleanup)
+        environment = patch.dict("os.environ", {"YT_OUTPUT_ROOT": export_root.name})
+        environment.start()
+        self.addCleanup(environment.stop)
+
     def test_run_creates_resumable_manifest(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -77,6 +84,11 @@ class TestClipNovaRunner(unittest.TestCase):
             def _fake_voiceover(text, output_path, **kwargs):
                 output_path.write_bytes(b"audio")
                 return 1.0
+
+            def _fake_thumbnail(video_path, output_path, **kwargs):
+                from PIL import Image
+                Image.new("RGB", (4, 4), (255, 80, 0)).save(output_path, "JPEG")
+                return True
 
             from pipeline.clipnova.commentary import CommentaryScript
             from pipeline.clipnova.highlights import HighlightWindow
@@ -98,7 +110,7 @@ class TestClipNovaRunner(unittest.TestCase):
                 ),
                 patch("pipeline.clipnova.runner.synthesize_voiceover", _fake_voiceover),
                 patch("pipeline.clipnova.runner.create_viral_gaming_clip", _fake_render),
-                patch("pipeline.clipnova.runner.extract_clip_thumbnail", return_value=True),
+                patch("pipeline.clipnova.runner.extract_clip_thumbnail", _fake_thumbnail),
                 patch("pipeline.clipnova.runner.validate_clipnova_output", return_value={"passed": True, "reason": "ok"}),
                 patch("pipeline.clipnova.runner.record_used_clip"),
             ):

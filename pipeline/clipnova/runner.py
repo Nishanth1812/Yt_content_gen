@@ -7,12 +7,19 @@ metadata. It never uploads anything.
 
 import json
 import time
+import hashlib
+import os
+import shutil
+import tempfile
+import sys
+import ctypes
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
 from core.config import PipelineConfig
+from core.paths import channel_export_dir
 
 from pipeline.artifacts import ContentLayout, RunManifest, atomic_write_json
 
@@ -28,7 +35,81 @@ from .metadata import (
 )
 from .models import ClipSource
 from .providers.local import LocalClipProvider
-from .qa import validate_clipnova_output
+from .qa import validate_clipnova_output, clipnova_gate
+from pipeline.qa.gates import GateContext, GateResult, QaReport, Status, run_gates, finalize_qa_report
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class ExportError(OSError):
+    """Export could not be safely published."""
+
+
+def _rename_no_replace(source: Path, destination: Path) -> None:
+    if sys.platform == 'win32':
+        try:
+            os.rename(source, destination)
+        except OSError as exc:
+            raise ExportError(f'Atomic export rename failed: {exc}') from exc
+        return
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform.startswith('linux'):
+            rename = libc.renameat2
+            rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            args = (-100, os.fsencode(source), -100, os.fsencode(destination), 1)
+        elif sys.platform == 'darwin':
+            rename = libc.renamex_np
+            rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+            args = (os.fsencode(source), os.fsencode(destination), 4)
+        else:
+            raise ExportError(f'Atomic no-replace export unavailable on {sys.platform}')
+        rename.restype = ctypes.c_int
+        if rename(*args) != 0:
+            code = ctypes.get_errno()
+            raise ExportError(f'Atomic no-replace export failed: {os.strerror(code)}')
+    except (AttributeError, OSError) as exc:
+        if isinstance(exc, ExportError):
+            raise
+        raise ExportError(f'Atomic no-replace export unavailable: {exc}') from exc
+
+
+def _export_output(video: Path, qa_hash: str, folder: str | None = None) -> Path:
+    video = Path(video)
+    parent = channel_export_dir('ClipNova')
+    parent.mkdir(parents=True, exist_ok=True)
+    destination = parent / (folder or video.stem)
+    sources = {'master.mp4': video, 'cover.jpg': video.with_name(video.stem + '_thumbnail.jpg'),
+               'metadata.txt': video.with_name(video.stem + '_metadata.txt')}
+    for source in sources.values():
+        if not source.is_file():
+            raise ValueError(f'Missing export file: {source.name}')
+    hashes = {name: _sha256(source) for name, source in sources.items()}
+    if hashes['master.mp4'] != qa_hash:
+        raise ValueError(f'QA hash mismatch for {video}')
+    if destination.exists():
+        if (destination.is_dir() and {p.name for p in destination.iterdir()} == set(sources)
+                and all((destination / name).is_file() and _sha256(destination / name) == digest
+                        for name, digest in hashes.items())):
+            return destination
+        raise ValueError(f'Export destination differs or contains extra files: {destination}')
+    staged = Path(tempfile.mkdtemp(prefix=f'.{destination.name}.', dir=parent))
+    try:
+        for name, source in sources.items():
+            shutil.copyfile(source, staged / name)
+        if any(_sha256(staged / name) != digest for name, digest in hashes.items()):
+            raise ValueError(f'Export hash mismatch for {video}')
+        _rename_no_replace(staged, destination)
+        return destination
+    finally:
+        if staged.exists():
+            shutil.rmtree(staged)
 from .render import create_viral_gaming_clip
 from .retrieval import run_ingestion, write_report
 from .sources import ClipListError, load_clip_list
@@ -41,6 +122,7 @@ CLIPNOVA_STAGES = ("fetch", "ingest", "highlights", "commentary", "render", "pac
 
 @dataclass(frozen=True)
 class ClipNovaRunResult:
+    """A QA report covers media gates only; consumers must also require status complete."""
     run_id: str
     manifest_path: Path
     ingested: int
@@ -52,10 +134,12 @@ class ClipNovaRunResult:
     reports_dir: Path = None  # type: ignore[assignment]
     total_processing_time: float = 0.0
     passed_qa: bool = False
+    status: str = "failed"
+    reason: str = ""
 
     @property
     def success(self) -> bool:
-        return self.rendered > 0
+        return self.status == "complete"
 
 
 class ClipNovaRunner:
@@ -112,6 +196,25 @@ class ClipNovaRunner:
                 {"mode": "clipnova", "clip_list_path": str(clip_list_path) if clip_list_path else None},
                 stages=CLIPNOVA_STAGES,
             )
+        qa_path = run_paths["final"] / "qa_report.json"
+        try:
+            qa_was_resumable = manifest.is_resumable("qa")
+            try:
+                prior_qa = QaReport.load(qa_path)
+            except (OSError, ValueError, TypeError, KeyError):
+                prior_qa = None
+            qa_path.unlink(missing_ok=True)
+        except OSError as error:
+            reason = f"Cannot remove prior QA report: {error}"
+            try:
+                invalidation = QaReport(self.run_id, "clipnova", [
+                    GateResult("qa_invalidated", Status.ERROR, reason, {}, True)
+                ], datetime.utcnow().isoformat())
+                invalidation.write(qa_path)
+            except Exception as overwrite_error:
+                reason += f"; cannot write blocking invalidation report: {overwrite_error}"
+            manifest.fail_stage("qa", reason)
+            return self._empty_result(layout, manifest, started, reason=reason)
         clipnova_root = self.content_root / "ClipNova"
         clipnova_root.mkdir(parents=True, exist_ok=True)
         incoming_dir = clipnova_root / "Incoming"
@@ -283,6 +386,10 @@ class ClipNovaRunner:
 
         print(f"[5/7] Rendering vertical clips...")
         run_dir = run_paths["final"]
+        required_paths = [run_dir / f"{staged.clip.clip_id}_{index + 1:02d}.mp4"
+                          for staged in usable
+                          for index, _ in enumerate(highlight_windows[staged.clip.clip_id])]
+        failure_reason = None
 
         def _try_resume_render() -> int | None:
             if not manifest.is_resumable("render"):
@@ -292,7 +399,7 @@ class ClipNovaRunner:
                     out_path = run_dir / f"{staged.clip.clip_id}_{index + 1:02d}.mp4"
                     if not out_path.exists():
                         return None
-            return len(list(run_dir.glob("*.mp4")))
+            return len(required_paths)
 
         resumed = _try_resume_render()
         if resumed is not None:
@@ -323,13 +430,15 @@ class ClipNovaRunner:
                             target_resolution=tuple(getattr(self.config, "target_resolution", (1080, 1920))),
                         )
                         if final == staged.path:
-                            print(f"      Warning: Render failed for {out_path.name}")
-                            continue
+                            raise RuntimeError(f"Render failed for {out_path.name}")
+                        if Path(final) != out_path or not out_path.is_file():
+                            raise RuntimeError(f"Render incomplete for {out_path.name}")
                         rendered += 1
                         record_used_clip(self.content_root, source)
                 finish("render", {"rendered": rendered, "directory": str(run_dir)})
             except Exception as error:
                 fail("render", error)
+                failure_reason = f"render: {error}"
                 print(f"      [ERROR] {error}")
 
         print(f"[6/7] Packaging output...")
@@ -389,49 +498,104 @@ class ClipNovaRunner:
                 finish("package", {"count": metadata_saved, "directory": str(run_dir)})
             except Exception as error:
                 fail("package", error)
+                failure_reason = failure_reason or f"package: {error}"
                 print(f"      [ERROR] {error}")
 
         print(f"[7/7] Validating output...")
         qa_record = {"passed": False, "reason": "no rendered clips", "duration": None, "resolution": None, "fps": None, "audio": False}
 
-        def _try_resume_qa() -> dict | None:
-            if not manifest.is_resumable("qa"):
+        def _try_resume_qa() -> QaReport | None:
+            if not qa_was_resumable:
                 return None
             qa_path = run_dir / "qa_report.json"
-            if not qa_path.exists() or not list(run_dir.glob("*.mp4")):
-                return None
             try:
-                return json.loads(qa_path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, TypeError, ValueError, KeyError):
+                report = prior_qa
+                if report is None:
+                    return None
+                if report.blocks_publish or len(report.results) != len(required_paths):
+                    return None
+                for path, result in zip(required_paths, report.results):
+                    if result.status != Status.PASS or result.evidence.get("path") != str(path) or result.evidence.get("sha256") != _sha256(path):
+                        return None
+                return report
+            except (OSError, json.JSONDecodeError, TypeError, ValueError, KeyError):
                 return None
 
-        resumed = _try_resume_qa()
+        resumed = _try_resume_qa() if failure_reason is None else None
         if resumed is not None:
-            qa_record = resumed
-            print(f"      Reusing completed 'qa' stage")
+            try:
+                finalize_qa_report(resumed, run_dir)
+                qa_record = {"passed": True, "reason": "All validations passed"}
+                print(f"      Reusing completed 'qa' stage")
+            except Exception as error:
+                qa_path.unlink(missing_ok=True)
+                fail("qa", error)
+                qa_record = {"passed": False, "reason": f"QA error: {error}"}
         else:
             try:
                 begin("qa")
-                rendered_clips = sorted(run_dir.glob("*.mp4"))
-                if rendered_clips:
-                    qa_record = validate_clipnova_output(
-                        rendered_clips[0],
-                        max_duration=float(getattr(self.config, "clipnova_max_clip_seconds", 30.0)),
-                        target_resolution=tuple(getattr(self.config, "target_resolution", (1080, 1920))),
-                    )
-                atomic_write_json(run_dir / "qa_report.json", qa_record)
-                finish("qa", {"record": qa_record, "path": str(run_dir / "qa_report.json")})
+                results = []
+                for path in required_paths:
+                    def checked_gate(ctx):
+                        before = _sha256(path)
+                        result = clipnova_gate(ctx)
+                        after = _sha256(path)
+                        if before != after:
+                            raise RuntimeError(f"Video changed during QA: {path}")
+                        return GateResult(result.gate_id, result.status, result.message,
+                                          {**result.evidence, "path": str(path), "sha256": after}, result.blocks_publish)
+                    context = GateContext(self.run_id, "clipnova", run_dir, path, {
+                        "validator": validate_clipnova_output,
+                        "max_duration": float(getattr(self.config, "clipnova_max_clip_seconds", 30.0)),
+                        "target_resolution": tuple(getattr(self.config, "target_resolution", (1080, 1920))),
+                    })
+                    gate_result = run_gates([("clipnova", checked_gate)], context).results[0]
+                    if gate_result.status == Status.ERROR:
+                        try:
+                            digest = _sha256(path)
+                        except OSError:
+                            digest = None
+                        gate_result = GateResult(gate_result.gate_id, gate_result.status, gate_result.message,
+                                                 {**gate_result.evidence, "path": str(path), "sha256": digest}, True)
+                    results.append(gate_result)
+                if failure_reason or not required_paths or rendered != len(required_paths):
+                    results.append(GateResult("render", Status.FAIL, failure_reason or "Incomplete render", {}, True))
+                report = QaReport(self.run_id, "clipnova", results, datetime.utcnow().isoformat())
+                finalize_qa_report(report, run_dir)
+                qa_record = {"passed": bool(results) and all(r.status == Status.PASS for r in results),
+                             "reason": "; ".join(r.message for r in results if r.status != Status.PASS) or "All validations passed"}
+                if qa_record["passed"]:
+                    finish("qa", {"record": qa_record, "path": str(run_dir / "qa_report.json")})
+                else:
+                    fail("qa", qa_record["reason"])
             except Exception as error:
+                qa_path.unlink(missing_ok=True)
                 fail("qa", error)
-                print(f"      Warning: QA skipped: {error}")
+                qa_record = {"passed": False, "reason": f"QA error: {error}"}
+                print(f"      [ERROR] QA failed: {error}")
+
+        export_paths = []
+        if qa_record.get("passed"):
+            try:
+                report = QaReport.load(run_dir / "qa_report.json")
+                if len(report.results) != len(required_paths):
+                    raise ValueError("QA evidence does not match required outputs")
+                for path, result in zip(required_paths, report.results):
+                    if result.status != Status.PASS or result.evidence.get("path") != str(path):
+                        raise ValueError(f"Missing passing QA evidence for {path}")
+                    export_paths.append(str(_export_output(path, result.evidence["sha256"],
+                                                           f"{self.run_id}_{path.stem}")))
+            except Exception as error:
+                qa_record = {"passed": False, "reason": f"Export failed: {error}"}
+                print(f"      [ERROR] {qa_record['reason']}")
 
         total_time = time.time() - started
-        manifest.data["outputs"] = {"video_dir": str(run_dir), "qa": qa_record}
+        manifest.data["outputs"] = {"video_dir": str(run_dir), "qa": qa_record, "exports": export_paths, "status": "complete" if qa_record.get("passed") else "failed"}
         manifest.write()
 
         print()
         print("+" + "-" * 50 + "+")
-        print(f"  Complete in {total_time:.1f}s  |  {rendered} clip(s) rendered")
+        print(f"  {'Complete' if qa_record.get('passed') else 'Failed'} in {total_time:.1f}s  |  {rendered} clip(s) rendered")
         print("  Output: " + str(run_dir))
         print("+" + "-" * 50 + "+")
         print()
@@ -448,9 +612,11 @@ class ClipNovaRunner:
             final_videos_dir=run_dir,
             total_processing_time=total_time,
             passed_qa=bool(qa_record.get("passed")),
+            status="complete" if qa_record.get("passed") else "failed",
+            reason=qa_record.get("reason", ""),
         )
 
-    def _empty_result(self, layout, manifest, started) -> ClipNovaRunResult:
+    def _empty_result(self, layout, manifest, started, reason="") -> ClipNovaRunResult:
         run_paths = layout.ensure_run(self.run_id)
         manifest.write()
         return ClipNovaRunResult(
@@ -464,6 +630,7 @@ class ClipNovaRunner:
             reports_dir=run_paths["scripts"],
             final_videos_dir=run_paths["final"],
             total_processing_time=time.time() - started,
+            reason=reason,
         )
 
 
