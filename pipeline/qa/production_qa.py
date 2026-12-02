@@ -45,6 +45,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
+from pipeline.qa.gates import GateContext, GateResult as P1GateResult
 
 __all__ = [
     "BANNED_PHRASES",
@@ -788,7 +789,7 @@ def _not_measured(name: str, expected: str, detail: str) -> GateResult:
     keeps this advisory so a legacy report lacking a newer input is not
     silently turned into a hard failure by the scheduler.
     """
-    return GateResult(name, False, NOT_MEASURED, expected, detail, "warning")
+    return GateResult(name, False, NOT_MEASURED, expected, detail, "error" if name in {"video.black_frames", "video.final_black", "video.frozen_frames", "captions.safe_area"} else "warning")
 
 
 def _hard_unavailable(name: str, expected: str, detail: str) -> GateResult:
@@ -1560,30 +1561,34 @@ def _gate_safe_area(inputs: _QaInputs) -> GateResult:
             expected,
             "no caption style tokens; supply QaContext.caption_style (block centre + block height)",
         )
-    centre = _style_number(style, "block_centre_y", "block_centre", "center_y", "centre_y")
-    height = _style_number(style, "block_height", "caption_block_height")
-    limit = _style_number(style, "max_height", "block_max_height", "safe_max_y")
-    if centre is None:
-        return _not_measured(
-            name,
-            expected,
-            "the caption style is missing the block_centre_y token",
-        )
-    if height is None:
-        return _not_measured(
-            name,
-            expected,
-            "the caption style is missing the block_height token",
-        )
-    bottom = centre + height / 2.0
-    left = _style_number(style, "left_x", "block_left_x")
-    right = _style_number(style, "right_x", "block_right_x")
+    # Only rendered extents can establish where glyphs actually landed.
+    left = _style_number(style, "rendered_left_x")
+    right = _style_number(style, "rendered_right_x")
+    bottom = _style_number(style, "rendered_bottom_y")
+    limit = _style_number(style, "safe_max_y")
+    right_limit = _style_number(style, "safe_right_x")
+    if left is None and right is None and bottom is None:
+        left = _style_number(style, "left_x")
+        right = _style_number(style, "right_x")
+        centre = _style_number(style, "block_centre_y")
+        height = _style_number(style, "block_height")
+        if centre is not None and height is not None and height >= 0:
+            bottom = centre + height / 2
+        if limit is None:
+            limit = _style_number(style, "max_height")
+        if right_limit is None:
+            right_limit = CAPTION_SAFE_RIGHT_EDGE_X
+    if any(value is None or not math.isfinite(value) for value in (left, right, bottom, limit, right_limit)):
+        return _not_measured(name, expected, "rendered caption extents and explicit safe boundaries are required")
+    if (limit < 0 or limit > min(inputs.context.height, CAPTION_SAFE_BAND_MAX_Y)
+            or right_limit < 0 or right_limit > min(inputs.context.width, CAPTION_SAFE_RIGHT_EDGE_X)):
+        return _hard_unavailable(name, expected, "safe boundaries exceed frame or channel policy")
     breaches = []
     if limit is not None and bottom > limit + 0.5:
         breaches.append(f"band bottom y={bottom:.0f} passes y={limit:.0f}")
-    if right is not None and right > CAPTION_SAFE_RIGHT_EDGE_X + 0.5:
+    if right is not None and right > right_limit + 0.5:
         breaches.append(
-            f"band right edge x={right:.0f} crosses the right rail at x={CAPTION_SAFE_RIGHT_EDGE_X}"
+            f"band right edge x={right:.0f} crosses the right rail at x={right_limit}"
         )
     if left is not None and left < 0:
         breaches.append(f"band left edge x={left:.0f} is off frame")
@@ -1601,7 +1606,7 @@ def _gate_safe_area(inputs: _QaInputs) -> GateResult:
         measured,
         expected,
         "; ".join(breaches) if breaches else "inside the safe area",
-        "warning",
+        "error",
     )
 
 
@@ -1738,3 +1743,29 @@ def run_production_qa(context: QaContext, probe: dict | None = None) -> QaReport
     gates = tuple(gate(inputs) for gate in _GATES)
     passed = all(gate.passed for gate in gates if gate.severity == "error")
     return QaReport(passed=passed, gates=gates)
+
+
+def production_gate(ctx: GateContext) -> P1GateResult:
+    """Run production checks on the requested video and retain their evidence."""
+    import hashlib
+    from dataclasses import replace
+    from pipeline.qa.gates import GateResult as P1Result, Status
+    try:
+        path = Path(ctx.video_path)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        supplied = ctx.extra.get("production_context")
+        if supplied is None:
+            supplied = QaContext(video_path=str(path))
+        elif isinstance(supplied, dict):
+            supplied = QaContext(**{**supplied, "video_path": str(path)})
+        else:
+            supplied = replace(supplied, video_path=str(path))
+        report = run_production_qa(supplied)
+        critical = {"video.black_frames", "video.final_black", "video.frozen_frames", "captions.safe_area"}
+        unavailable = any(g.name in critical and g.status == "not_measured" for g in report.gates)
+        failed = not report.passed or any(g.name in critical and not g.passed for g in report.gates)
+        status = Status.ERROR if unavailable else Status.FAIL if failed else Status.PASS
+        return P1Result("production", status, "Production QA " + status.value.lower(),
+                        {"sha256": digest, "video_path": str(path), "measurements": report.to_dict()}, True)
+    except Exception as exc:
+        return P1Result("production", Status.ERROR, str(exc), {"exception": repr(exc)}, True)
