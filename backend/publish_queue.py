@@ -12,6 +12,8 @@ import hashlib
 import json
 import sqlite3
 import uuid
+import os
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -104,6 +106,7 @@ class PublishQueue:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS jobs (job_id TEXT PRIMARY KEY, channel TEXT NOT NULL, video_path TEXT NOT NULL, video_sha256 TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, tags TEXT NOT NULL, publish_at_utc TEXT NOT NULL, approval_hash TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, youtube_video_id TEXT, claim_token TEXT, lease_until TEXT, next_attempt TEXT);
                 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS legacy_records (id TEXT PRIMARY KEY, data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS receipts (job_id TEXT PRIMARY KEY, youtube_video_id TEXT NOT NULL, created_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS reconciliations (job_id TEXT NOT NULL, outcome TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS audit_events (id INTEGER PRIMARY KEY, job_id TEXT, event TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -118,7 +121,7 @@ class PublishQueue:
     def _audit(self, db, job_id, event):
         db.execute('INSERT INTO audit_events(job_id,event,created_at) VALUES(?,?,?)', (job_id, event, _utc(datetime.now(timezone.utc))))
 
-    def enqueue(self, job_spec, run_dir):
+    def enqueue(self, job_spec, run_dir, *, adapter_record=None):
         digest = _stream_sha256(job_spec.video_path)
         if digest != job_spec.video_sha256 or not job_spec.approval_hash:
             raise ValueError('media or approval binding digest mismatch; human approval authority is deferred')
@@ -133,6 +136,11 @@ class PublishQueue:
                     raise ValueError('existing identity differs from channel or media')
                 if existing['approval_hash'] != job_spec.approval_hash:
                     raise ValueError('approval binding digest changed; human approval authority is deferred')
+                if adapter_record is not None:
+                    record_id, payload = adapter_record
+                    record = json.loads(payload)
+                    record['job_id'] = key
+                    db.execute('INSERT INTO legacy_records(id,data) VALUES(?,?)', (record_id, json.dumps(record)))
                 db.commit(); return key
             report = require_publishable(run_dir)
             admitted = require_admission(run_dir, job_spec.video_path)
@@ -141,6 +149,11 @@ class PublishQueue:
             if job_spec.approval_hash != approval_digest(job_spec, report):
                 raise ValueError('approval digest mismatch: binding only, not human authentication; human approval authority is deferred')
             db.execute('INSERT INTO jobs(job_id,channel,video_path,video_sha256,title,description,tags,publish_at_utc,approval_hash,state) VALUES(?,?,?,?,?,?,?,?,?,?)', (key, job_spec.channel, str(job_spec.video_path), digest, job_spec.title, job_spec.description, json.dumps(job_spec.tags), instant, job_spec.approval_hash, UploadState.QUEUED.value))
+            if adapter_record is not None:
+                record_id, payload = adapter_record
+                record = json.loads(payload)
+                record['job_id'] = key
+                db.execute('INSERT INTO legacy_records(id,data) VALUES(?,?)', (record_id, json.dumps(record)))
             self._audit(db, key, 'enqueued'); db.commit()
         return key
 
@@ -185,6 +198,30 @@ class PublishQueue:
             if paused and paused[0] == '1': raise ValueError('queue paused')
         self._transition(job_id, claim_token, ('CLAIMED',), 'UPLOADING', 'upload_intent', check=check)
 
+    def is_paused(self):
+        """Read the durable queue pause flag from SQLite."""
+        with self._connect() as db:
+            row = db.execute("SELECT value FROM settings WHERE key='paused'").fetchone()
+        return bool(row and row[0] == '1')
+
+    def release_claim(self, job_id, claim_token):
+        """Return a claimed, not-yet-uploading job to the queue."""
+        self._transition(job_id, claim_token, ('CLAIMED',), 'QUEUED', 'claim_released')
+
+    def mark_pre_request_failure(self, job_id, error, claim_token):
+        """Retry only when the caller proves no upload request was started."""
+        from backend.retry_policy import next_backoff
+        job = self.get(job_id)
+        delay = next_backoff(job.attempts)
+        retry = delay is not None
+        retry_at = _utc(datetime.now(timezone.utc) + timedelta(seconds=delay)) if retry else None
+        self._transition(job_id, claim_token, ('UPLOADING',), 'QUEUED' if retry else 'FAILED',
+                         'pre_request_retry' if retry else 'pre_request_failed', retry_at=retry_at)
+
+    def mark_upload_rejected(self, job_id, claim_token):
+        """Record a definitive API rejection with no created upload."""
+        self._transition(job_id, claim_token, ('UPLOADING',), 'FAILED', 'upload_rejected')
+
     def record_receipt(self, job_id, youtube_video_id, claim_token):
         if not youtube_video_id or not claim_token: raise ValueError('remote ID and claim token required')
         with self._connect() as db:
@@ -221,10 +258,32 @@ class PublishQueue:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM jobs WHERE job_id=?', (job_id,)).fetchone()
             if not row or row['state'] != 'UNCERTAIN': raise ValueError('job is not uncertain')
+            if outcome == 'not_uploaded' and not row['approval_hash']:
+                raise ValueError('legacy job requires reapproval before it can be queued')
             if row['youtube_video_id'] and (outcome != 'uploaded' or row['youtube_video_id'] != youtube_video_id): raise ValueError('receipt conflicts with reconciliation')
             db.execute('UPDATE jobs SET state=?,youtube_video_id=?,claim_token=NULL,lease_until=NULL,next_attempt=NULL WHERE job_id=?', ('SCHEDULED' if outcome == 'uploaded' else 'QUEUED', youtube_video_id if outcome == 'uploaded' else None, job_id))
             db.execute('INSERT INTO reconciliations VALUES(?,?,?,?)', (job_id, outcome, note, _utc(datetime.now(timezone.utc))))
             self._audit(db, job_id, 'reconciled_' + outcome); db.commit()
+
+    def resolve_blocked(self, job_id, approval_digest, note):
+        if not isinstance(note, str) or not note.strip() or not approval_digest:
+            raise ValueError('approval digest and reconciliation note required')
+        with self._connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM jobs WHERE job_id=?', (job_id,)).fetchone()
+            if not row or not job_id.startswith('legacy:') or row['state'] != 'UNCERTAIN' or row['approval_hash'] or row['youtube_video_id']:
+                raise ValueError('job is not a blocked legacy job without a receipt')
+            path = Path(row['video_path'])
+            report = require_admission(path.parent, path)
+            digest = _stream_sha256(path)
+            if report.lane != row['channel'] or (row['video_sha256'] and row['video_sha256'] != digest):
+                raise ValueError('legacy media or channel mismatch')
+            spec = PublishJobSpec(row['channel'], path, digest, row['title'], row['description'], tuple(json.loads(row['tags'])), datetime.fromisoformat(row['publish_at_utc']), approval_digest)
+            if globals()['approval_digest'](spec, report) != approval_digest:
+                raise ValueError('approval digest mismatch')
+            db.execute("UPDATE jobs SET state='QUEUED', approval_hash=?, video_sha256=? WHERE job_id=?", (approval_digest, digest, job_id))
+            db.execute('INSERT INTO reconciliations VALUES(?,?,?,?)', (job_id, 'not_uploaded', note, _utc(datetime.now(timezone.utc))))
+            self._audit(db, job_id, 'legacy_resolved'); db.commit()
 
     def _set_paused(self, paused):
         with self._connect() as db:
@@ -234,3 +293,63 @@ class PublishQueue:
 
     def pause(self): self._set_paused(True)
     def resume(self): self._set_paused(False)
+
+
+def import_legacy_json_queue(json_path: Path, queue: PublishQueue) -> int:
+    """Validate fully before backing up and atomically importing legacy records."""
+    path = Path(json_path)
+    raw = path.read_bytes()
+    data = json.loads(raw.decode('utf-8'))
+    if not isinstance(data, dict) or not isinstance(data.get('shorts'), list):
+        raise ValueError('invalid legacy queue')
+    records = data['shorts']
+    ids = set()
+    for record in records:
+        if (not isinstance(record, dict) or not isinstance(record.get('id'), str)
+                or not record['id'] or not isinstance(record.get('status'), str)
+                or record['id'] in ids):
+            raise ValueError('invalid legacy record')
+        remote = record.get('youtube_video_id') or record.get('video_id')
+        if remote is not None and not isinstance(remote, str):
+            raise ValueError('invalid remote ID')
+        if record.get('publish_at_utc'):
+            _utc(datetime.fromisoformat(record['publish_at_utc']))
+        if not isinstance(record.get('tags', []), list):
+            raise ValueError('invalid tags')
+        ids.add(record['id'])
+    backup = path.with_name(path.name + '.bak')
+    if not backup.exists():
+        fd, temp_name = tempfile.mkstemp(prefix='.' + backup.name + '.', dir=path.parent)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if hashlib.sha256(Path(temp_name).read_bytes()).digest() != hashlib.sha256(raw).digest():
+                raise OSError('backup verification failed')
+            # Atomic no-clobber publication: unlike replace, link cannot overwrite
+            # a backup created concurrently by another importer.
+            try:
+                os.link(temp_name, backup)
+            except FileExistsError:
+                pass
+        finally:
+            os.unlink(temp_name)
+    with queue._connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        added = 0
+        for record in records:
+            serialized = json.dumps(record)
+            inserted = db.execute('INSERT OR IGNORE INTO legacy_records(id,data) VALUES(?,?)', (record['id'], serialized)).rowcount
+            if not inserted:
+                continue
+            added += 1
+            key = 'legacy:' + record['id']
+            remote = record.get('youtube_video_id') or record.get('video_id')
+            if remote is not None and not isinstance(remote, str):
+                raise ValueError('invalid remote ID')
+            db.execute('INSERT INTO jobs(job_id,channel,video_path,video_sha256,title,description,tags,publish_at_utc,approval_hash,state,youtube_video_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                       (key, str(record.get('channel') or 'legacy'), str(record.get('video_path') or ''), str(record.get('video_sha256') or ''), str(record.get('title') or ''), str(record.get('description') or ''), json.dumps(record.get('tags') or []), _utc(datetime.fromisoformat(record['publish_at_utc'])) if record.get('publish_at_utc') else _utc(datetime.now(timezone.utc)), '', 'UNCERTAIN', remote))
+            queue._audit(db, key, 'legacy_import_blocked')
+        db.commit()
+    return added

@@ -88,6 +88,8 @@ def get_youtube_credentials(token_path: Optional[str] = None) -> Optional[Creden
             if creds.valid or creds.expired and creds.refresh_token:
                 return creds
         except Exception as e:
+        if receipt_callback is not None:
+            raise
             print(f"Warning: Existing credentials invalid: {e}")
             # Continue with re-authentication
     
@@ -169,7 +171,7 @@ def _verify_scheduled_response(response, expected):
         raise UploadOutcomeUncertain('Upload outcome uncertain; reconcile with YouTube before retrying', video_id)
 
 
-def upload_to_youtube(short: dict, creds: Optional[Credentials] = None) -> bool:
+def upload_to_youtube(short: dict, creds: Optional[Credentials] = None, *, receipt_callback=None) -> bool:
     """
     Upload a video to YouTube using the Google YouTube Data API v3.
     
@@ -258,6 +260,9 @@ def upload_to_youtube(short: dict, creds: Optional[Credentials] = None) -> bool:
                 progress = int(status.progress() * 100)
                 print(f"      Upload progress: {progress}% ({status.total_size} bytes)")
         
+        video_id = response.get('id') if isinstance(response, dict) else None
+        if video_id and receipt_callback is not None:
+            receipt_callback(video_id)
         if publish_at:
             _verify_scheduled_response(response, publish_at)
         video_id = response['id']
@@ -304,6 +309,8 @@ def upload_to_youtube(short: dict, creds: Optional[Credentials] = None) -> bool:
     except UploadOutcomeUncertain:
         raise
     except HttpError as e:
+        if receipt_callback is not None:
+            raise
         error_message = f"[ERROR] YouTube API error: {e}"
         print(error_message)
         
