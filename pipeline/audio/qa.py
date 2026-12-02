@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import wave
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from pipeline.audio.timeline import AudioTimeline
+from pipeline.qa.gates import GateContext, GateResult, Status
 
 
 @dataclass(frozen=True)
@@ -143,3 +145,46 @@ def validate_timeline_bounds(
         previous_caption_end = end
 
     return AudioQAResult(True, "Audio timeline and captions are within bounds")
+
+
+def audio_timeline_gate(ctx: GateContext) -> GateResult:
+    """Check timeline bounds and require recognized, measured speech evidence.
+
+    Context extras: audio_timeline, captions, and alignment.
+    """
+    if ctx.video_path is None:
+        return GateResult("audio_timeline", Status.ERROR, "Missing final video path", {}, True)
+    for field in ("audio_timeline", "captions", "alignment"):
+        if field not in ctx.extra or ctx.extra[field] is None:
+            return GateResult("audio_timeline", Status.ERROR, f"Missing required context field: {field}", {}, True)
+    timeline = ctx.extra.get("audio_timeline")
+    captions = list(ctx.extra.get("captions") or ())
+    alignment = ctx.extra.get("alignment")
+    segments = getattr(timeline, "segments", ())
+    evidence = {"segment_count": len(segments), "caption_count": len(captions),
+                "duration_seconds": getattr(timeline, "duration_seconds", None),
+                "timing_provenance": getattr(alignment, "timing_provenance", None),
+                "recognized_word_count": len(getattr(alignment, "words", ())),
+                "script_ratio": getattr(alignment, "script_ratio", None)}
+    artifact = ctx.video_path
+    try:
+        if not artifact:
+            raise ValueError("missing artifact path")
+        digest = hashlib.sha256()
+        with Path(artifact).open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+        evidence["sha256"] = digest.hexdigest()
+    except (OSError, ValueError, TypeError) as error:
+        return GateResult("audio_timeline", Status.ERROR, "Cannot read final video for SHA-256", evidence, True)
+    if not segments or not captions:
+        return GateResult("audio_timeline", Status.FAIL, "Missing narration segments or captions", evidence, True)
+    if evidence["timing_provenance"] is None:
+        return GateResult("audio_timeline", Status.ERROR, "Missing alignment timing provenance", evidence, True)
+    if evidence["timing_provenance"] != "measured" or not evidence["recognized_word_count"]:
+        return GateResult("audio_timeline", Status.FAIL, "Missing measured recognized speech", evidence, True)
+    ratio = evidence["script_ratio"]
+    if not isinstance(ratio, (int, float)) or not math.isfinite(ratio) or ratio < 0.6:
+        return GateResult("audio_timeline", Status.FAIL, "Recognized speech does not match the script", evidence, True)
+    result = validate_timeline_bounds(timeline, captions)
+    return GateResult("audio_timeline", Status.PASS if result.passed else Status.FAIL, result.reason, evidence, True)

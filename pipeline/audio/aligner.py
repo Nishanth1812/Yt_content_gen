@@ -52,6 +52,10 @@ class WordAlignment:
     method: str
     audio_duration: float
 
+    @property
+    def timing_provenance(self) -> str:
+        return "measured" if self.method == "faster-whisper" and self.words else "estimated"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "words": [
@@ -65,6 +69,7 @@ class WordAlignment:
             ],
             "script_ratio": self.script_ratio,
             "method": self.method,
+            "timing_provenance": self.timing_provenance,
             "audio_duration": self.audio_duration,
         }
 
@@ -211,7 +216,9 @@ def align_narration(
     if cache_file is not None:
         cached = _load_alignment_cache(cache_file)
         if cached is not None:
-            return WordAlignment.from_dict(cached)
+            alignment = WordAlignment.from_dict(cached)
+            if alignment.timing_provenance == "measured":
+                return alignment
 
     try:
         heard, measured = _transcribe_words(audio, model_size)
