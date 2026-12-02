@@ -792,7 +792,7 @@ def verify_insert_response(response: Any, publish_at_rfc3339: str) -> str:
     status = response.get("status") if isinstance(response.get("status"), Mapping) else {}
 
     privacy = str(status.get("privacyStatus") or "").strip().lower()
-    if privacy and privacy != "private":
+    if privacy != "private":
         raise UploadUncertainError(
             f"upload returned privacyStatus={privacy!r}, expected 'private'. The video "
             "exists and may be public now. Check YouTube Studio immediately; do not retry."
@@ -806,12 +806,16 @@ def verify_insert_response(response: Any, publish_at_rfc3339: str) -> str:
             skew = abs((actual - expected).total_seconds())
         except ScheduleError:
             skew = None
-        if skew is not None and skew > PUBLISH_AT_SKEW_TOLERANCE_SECONDS:
+        if skew is None or skew != 0:
             raise UploadUncertainError(
                 f"upload reports publishAt={reported_publish_at!r}, expected "
                 f"{publish_at_rfc3339!r}; the video exists with a different schedule. "
                 "Fix it in YouTube Studio; do not retry."
             )
+    else:
+        raise UploadUncertainError(
+            "upload response omitted publishAt; check YouTube Studio before retrying."
+        )
     return video_id
 
 
