@@ -102,3 +102,11 @@ time.sleep(60)
         if handle:
             try: assert kernel.WaitForSingleObject(handle, 3000) == 0
             finally: kernel.CloseHandle(handle)
+
+
+def test_timeout_preserves_stderr_tail():
+    code = 'import sys,time; sys.stderr.write("x"*5000 + " diagnostic"); sys.stderr.flush(); time.sleep(10)'
+    with pytest.raises(SubprocessTimeout) as exc:
+        run_checked([sys.executable, '-c', code], timeout_s=.3, label='slow stderr')
+    assert len(exc.value.stderr_tail) == 4000
+    assert exc.value.stderr_tail.endswith(' diagnostic')

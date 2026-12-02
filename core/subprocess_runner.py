@@ -15,9 +15,10 @@ class RunResult:
     stderr_tail: str
 
 class SubprocessTimeout(Exception):
-    def __init__(self, label, timeout_s):
+    def __init__(self, label, timeout_s, stderr_tail=""):
         self.label, self.timeout_s = label, timeout_s
-        super().__init__(f'{label} timed out after {timeout_s}s')
+        self.stderr_tail = stderr_tail[-4000:]
+        super().__init__(f'{label} timed out after {timeout_s}s: {self.stderr_tail}')
 
 class SubprocessFailed(Exception):
     def __init__(self, label, returncode, stderr_tail):
@@ -114,7 +115,7 @@ def run_checked(cmd: Sequence[str], *, timeout_s: float, label: str, cwd: Path |
         _kill_tree(p, job)
         p.wait()
         for t in threads: t.join(timeout=1)
-        raise SubprocessTimeout(label, timeout_s)
+        raise SubprocessTimeout(label, timeout_s, b''.join(err).decode(errors='replace')[-4000:])
     if job is not None:
         try: _close_windows_job(job)
         except Exception: _fallback_windows(p)

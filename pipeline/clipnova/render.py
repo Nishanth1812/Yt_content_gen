@@ -6,7 +6,6 @@ are rendered with PIL to avoid a moviepy ImageMagick dependency.
 """
 
 import shutil
-import subprocess
 import tempfile
 
 import numpy as np
@@ -15,6 +14,22 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from pipeline.clipnova.highlights import HighlightWindow
+from core.subprocess_runner import run_checked, SubprocessFailed, SubprocessTimeout
+
+
+class RenderError(Exception):
+    """A media operation failed to produce a usable render."""
+
+
+def _run_media(command, output_path, label):
+    try:
+        output_path.unlink(missing_ok=True)
+        run_checked(command, timeout_s=300, label=label)
+    except (SubprocessFailed, SubprocessTimeout, OSError) as exc:
+        raise RenderError(f"{label}: {exc}") from exc
+    if not output_path.is_file() or output_path.stat().st_size == 0:
+        raise RenderError(f"{label}: missing or empty output: {output_path}")
+    return True
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
@@ -144,8 +159,8 @@ def _extract_audio_segment(
     """Cut the game audio for [start, end) to ``output_path`` via ffmpeg."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
-        return False
-    result = subprocess.run(
+        raise RenderError("audio extraction: ffmpeg not found")
+    return _run_media(
         [
             ffmpeg,
             "-nostdin",
@@ -167,10 +182,8 @@ def _extract_audio_segment(
             "2",
             str(output_path),
         ],
-        capture_output=True,
-        check=False,
+        output_path, "audio extraction",
     )
-    return result.returncode == 0 and output_path.exists()
 
 
 def _mux_video_audio(
@@ -181,7 +194,7 @@ def _mux_video_audio(
     """Mux a rendered video with an optional audio track via ffmpeg."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
-        return False
+        raise RenderError("video mux: ffmpeg not found")
     command = [ffmpeg, "-nostdin", "-loglevel", "error", "-y", "-i", str(video_path)]
     if audio_path is not None:
         command += ["-i", str(audio_path)]
@@ -194,8 +207,7 @@ def _mux_video_audio(
     if audio_path is not None:
         command += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
     command += [str(output_path)]
-    result = subprocess.run(command, capture_output=True, check=False)
-    return result.returncode == 0 and output_path.exists()
+    return _run_media(command, output_path, "video mux")
 
 
 def create_viral_gaming_clip(
@@ -227,8 +239,7 @@ clip_id: str,
         add_engagement_overlays: Whether to include subscribe/watermark bars.
 
     Returns:
-        Path to the rendered clip (``output_path``) or the source when the
-        render fails and no edit is required.
+        Path to the rendered clip (``output_path``).
     """
     from moviepy.editor import VideoFileClip
 
@@ -293,8 +304,7 @@ clip_id: str,
                         logger=None,
                     )
                 except Exception as exc:
-                    print(f"      Warning: Clip render failed for {clip_id}: {exc}")
-                    return Path(source_path)
+                    raise RenderError(f"Clip render failed for {clip_id}: {exc}") from exc
 
                 # Audio: duck the game audio under the voiceover (if any).
                 has_audio = False
@@ -320,8 +330,7 @@ clip_id: str,
                     temp_audio if has_audio else None,
                     output_path,
                 ):
-                    print(f"      Warning: Clip mux failed for {clip_id}")
-                    return Path(source_path)
+                    raise RenderError(f"Clip mux failed for {clip_id}")
         finally:
             try:
                 composite.close()
