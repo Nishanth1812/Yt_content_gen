@@ -1,3 +1,4 @@
+import pytest
 import json
 import os
 import tempfile
@@ -41,6 +42,7 @@ class NvidiaParakeetScribeTests(unittest.TestCase):
             pass
         return audio
 
+    @pytest.mark.ffmpeg
     def test_posts_multipart_offsets_and_normalizes_words(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -74,6 +76,7 @@ class NvidiaParakeetScribeTests(unittest.TestCase):
             self.assertEqual(captions, [("The strangest part", 0.08, 1.04)])
             self.assertEqual(similarity, 1.0)
 
+    @pytest.mark.ffmpeg
     def test_reuses_cache_for_identical_audio(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

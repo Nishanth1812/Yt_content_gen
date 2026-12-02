@@ -1,3 +1,4 @@
+import pytest
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +10,7 @@ from pipeline.sideplot_runner import _split_narration
 
 
 class SplitNarrationTest(unittest.TestCase):
+    @pytest.mark.ffmpeg
     def test_slices_sum_to_total_and_snap_to_silence(self):
         tone = lambda hz, ms: Sine(hz).to_audio_segment(duration=ms).apply_gain(-6)
         gap = AudioSegment.silent(duration=500)

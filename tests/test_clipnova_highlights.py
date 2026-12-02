@@ -1,3 +1,4 @@
+import pytest
 """Offline tests for ClipNova highlight detection."""
 
 import unittest
@@ -24,6 +25,7 @@ class TestWindowedEnergy(unittest.TestCase):
 
 
 class TestReadAudioMono(unittest.TestCase):
+    @pytest.mark.ffmpeg
     def test_decodes_with_ffmpeg(self):
         import subprocess
 

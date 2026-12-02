@@ -38,3 +38,15 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["core*", "pipeline*", "backend*"]
+
+[tool.pytest.ini_options]
+markers = [
+    "ffmpeg: requires the ffmpeg executable",
+    "slow: slow-running test",
+    "windows: requires Windows",
+    "network: requires network access",
+    "unit: unit test",
+    "contract: contract test",
+    "golden: golden-file test",
+    "media: media-related test",
+]

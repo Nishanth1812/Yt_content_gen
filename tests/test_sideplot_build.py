@@ -1,3 +1,4 @@
+import pytest
 import hashlib
 import json
 import re
@@ -98,6 +99,7 @@ class ScriptBuildTests(unittest.TestCase):
                 **kwargs,
             ), provider
 
+    @pytest.mark.ffmpeg
     def test_the_plan_carries_its_analytics_evidence_into_the_report(self):
         import json as json_module
         from datetime import date as date_type
@@ -144,6 +146,7 @@ class ScriptBuildTests(unittest.TestCase):
         self.assertTrue(any("hook window" in warning for warning in plan["warnings"]))
         self.assertTrue(plan["scenes"][0]["narration"].startswith("In nineteen eighty two"))
 
+    @pytest.mark.ffmpeg
     def test_a_plain_script_produces_a_valid_package_and_report(self):
         with tempfile.TemporaryDirectory() as raw:
             folder = Path(raw)
@@ -166,6 +169,7 @@ class ScriptBuildTests(unittest.TestCase):
             self.assertTrue(any(asset["role"] == "music" for asset in report["assets"]))
             self.assertTrue(provider.queries)
 
+    @pytest.mark.ffmpeg
     def test_narration_reaches_the_package_unchanged(self):
         with tempfile.TemporaryDirectory() as raw:
             result, _ = self._build(Path(raw))
@@ -174,6 +178,7 @@ class ScriptBuildTests(unittest.TestCase):
             self.assertIn("You can literally tune in and hear it.", spoken)
             self.assertEqual(package["scenes"][0]["narration"], SCRIPT.split("\n")[0].strip())
 
+    @pytest.mark.ffmpeg
     def test_new_packages_get_the_selected_lily_v3_narrator(self):
         with tempfile.TemporaryDirectory() as raw:
             result, _ = self._build(Path(raw))
@@ -193,6 +198,7 @@ class ScriptBuildTests(unittest.TestCase):
             for key in ("stability", "similarity_boost", "use_speaker_boost", "seed"):
                 self.assertNotIn(key, voice)
 
+    @pytest.mark.ffmpeg
     def test_explicit_voice_override_in_overrides_json_is_honoured(self):
         with tempfile.TemporaryDirectory() as raw:
             result, _ = self._build(
@@ -213,6 +219,7 @@ class ScriptBuildTests(unittest.TestCase):
             self.assertEqual(voice["tags"], ["emphasis"])
             self.assertIs(voice["use_speaker_boost"], False)
 
+    @pytest.mark.ffmpeg
     def test_sound_design_stays_under_the_narration(self):
         with tempfile.TemporaryDirectory() as raw:
             result, _ = self._build(Path(raw))
@@ -224,6 +231,7 @@ class ScriptBuildTests(unittest.TestCase):
                 self.assertGreater(event["offset_end"], event["offset_start"])
                 self.assertLessEqual(event["offset_end"], 3.0)
 
+    @pytest.mark.ffmpeg
     def test_captions_default_to_measured_word_timing(self):
         with tempfile.TemporaryDirectory() as raw:
             result, _ = self._build(Path(raw))
@@ -231,6 +239,7 @@ class ScriptBuildTests(unittest.TestCase):
             self.assertEqual(package["captions"]["timing"], "scribe")
             self.assertLessEqual(len(package["captions"]["emphasis_words"]), 8)
 
+    @pytest.mark.ffmpeg
     def test_caption_timing_override_is_honoured(self):
         with tempfile.TemporaryDirectory() as raw:
             result, _ = self._build(Path(raw), overrides={"caption_timing": "narration"})
@@ -242,6 +251,7 @@ class ScriptBuildTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "caption_timing"):
                 self._build(Path(raw), overrides={"caption_timing": "scribe_v2"})
 
+    @pytest.mark.ffmpeg
     def test_cover_keeps_the_story_line_unless_the_operator_sets_one(self):
         with tempfile.TemporaryDirectory() as raw:
             folder = Path(raw)
@@ -256,6 +266,7 @@ class ScriptBuildTests(unittest.TestCase):
             package = json.loads(result.package_path.read_text(encoding="utf-8"))
             self.assertEqual(package["cover"]["text"], "THE BUZZER")
 
+    @pytest.mark.ffmpeg
     def test_overrides_replace_one_scene_and_the_music_bed(self):
         with tempfile.TemporaryDirectory() as raw:
             folder = Path(raw)
@@ -784,6 +795,7 @@ class RendererCueForwardingTests(unittest.TestCase):
             )
         return result, runner
 
+    @pytest.mark.ffmpeg
     def test_exact_cues_object_is_forwarded_to_run_sideplot(self):
         from pipeline.sideplot_feedback import unavailable
 
@@ -798,6 +810,7 @@ class RendererCueForwardingTests(unittest.TestCase):
             "run_sideplot must receive the very same cues object, not a reloaded snapshot",
         )
 
+    @pytest.mark.ffmpeg
     def test_build_without_cues_still_reaches_the_renderer(self):
         """Callers that predate the cues argument keep working unchanged."""
         with tempfile.TemporaryDirectory() as raw:

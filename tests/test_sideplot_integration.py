@@ -1,3 +1,4 @@
+import pytest
 import json
 import os
 import re
@@ -53,6 +54,8 @@ def _bright_pixels(image: Image.Image, box: tuple[int, int, int, int], *, thresh
 
 
 class SideplotIntegrationTests(unittest.TestCase):
+    @pytest.mark.ffmpeg
+    @pytest.mark.slow
     def test_eight_scene_local_render_reaches_review_package(self):
         lines = [
             "This sound has been broadcasting from Russia for decades.",
