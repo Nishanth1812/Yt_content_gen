@@ -27,17 +27,10 @@ class TestWindowedEnergy(unittest.TestCase):
 class TestReadAudioMono(unittest.TestCase):
     @pytest.mark.ffmpeg
     def test_decodes_with_ffmpeg(self):
-        import subprocess
+        def fake_run(cmd, **kwargs):
+            np.arange(8, dtype=np.float32).tofile(cmd[-1])
 
-        with patch.object(
-            subprocess,
-            "run",
-            return_value=type(
-                "R",
-                (),
-                {"returncode": 0, "stdout": np.arange(8, dtype=np.float32).tobytes(), "stderr": b""},
-            )(),
-        ):
+        with patch("pipeline.clipnova.highlights.run_checked", side_effect=fake_run):
             samples = _read_audio_mono(Path("clip.mp4"))
         self.assertEqual(samples.shape, (8,))
 
@@ -46,14 +39,15 @@ class TestDetectHighlights(unittest.TestCase):
     def test_returns_empty_when_file_missing(self):
         self.assertEqual(detect_highlights_from_audio(Path("/missing.mp4"), "c1"), [])
 
-    def test_returns_empty_when_ffmpeg_fails(self):
+    def test_propagates_when_ffmpeg_fails(self):
         import tempfile
 
         with tempfile.TemporaryDirectory() as temp_dir:
             clip = Path(temp_dir) / "clip.mp4"
             clip.write_bytes(b"clip")
             with patch("pipeline.clipnova.highlights._read_audio_mono", side_effect=RuntimeError("boom")):
-                self.assertEqual(detect_highlights_from_audio(clip, "c1"), [])
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    detect_highlights_from_audio(clip, "c1")
 
     def test_returns_highlight_from_energy_peaks(self):
         import tempfile

@@ -81,10 +81,14 @@ class TestMixAudioFiles(unittest.TestCase):
             voice.write_bytes(b"voice")
             out = root / "mixed.mp3"
 
+            def fake_run(cmd, **kwargs):
+                if kwargs["label"] == "audio mix":
+                    out.write_bytes(b"mix")
+                return type("R", (), {"returncode": 0, "stderr": b"", "stdout": "0\n"})()
+
             with (
                 patch("shutil.which", return_value="ffmpeg"),
-                patch("subprocess.run", return_value=type("R", (), {"returncode": 0, "stderr": b""})()),
-                patch.object(Path, "exists", return_value=True),
+                patch("pipeline.clipnova.voiceover.run_checked", side_effect=fake_run),
             ):
                 ok = mix_audio_files(game, voice, out, game_volume=0.25, voice_volume=1.0)
                 exists = out.exists()

@@ -6,6 +6,9 @@ start/end times for each viral segment.
 """
 
 import json
+import tempfile
+
+from core.subprocess_runner import run_checked
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -107,12 +110,13 @@ def _expand_window(
 def _read_audio_mono(audio_path: Path, sample_rate: int = _FPS) -> np.ndarray:
     """Decode audio to a mono float array in [-1, 1] using ffmpeg."""
     import shutil
-    import subprocess
 
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg not found on PATH")
-    result = subprocess.run(
+    with tempfile.TemporaryDirectory() as temp_dir:
+        raw_path = Path(temp_dir) / "audio.f32"
+        run_checked(
         [
             ffmpeg,
             "-nostdin",
@@ -127,15 +131,11 @@ def _read_audio_mono(audio_path: Path, sample_rate: int = _FPS) -> np.ndarray:
             str(sample_rate),
             "-f",
             "f32le",
-            "-",
+            str(raw_path),
         ],
-        capture_output=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        message = result.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ffmpeg decode failed: {message}")
-    return np.frombuffer(result.stdout, dtype=np.float32).copy()
+        timeout_s=300, label="highlight audio decode",
+        )
+        return np.fromfile(raw_path, dtype=np.float32)
 
 
 def detect_highlights_from_audio(
@@ -165,11 +165,7 @@ def detect_highlights_from_audio(
         return []
 
     window_seconds = 0.25
-    try:
-        mono = _read_audio_mono(audio_path, sample_rate=_FPS)
-    except Exception as exc:
-        print(f"      Warning: Highlight detection failed for {audio_path}: {exc}")
-        return []
+    mono = _read_audio_mono(audio_path, sample_rate=_FPS)
 
     energy = _windowed_energy(mono, window_seconds)
     peaks = _detect_peaks(energy, window_seconds, energy_threshold, min_gap_seconds)

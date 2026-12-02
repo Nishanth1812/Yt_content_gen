@@ -32,7 +32,7 @@ class TestExtractClipThumbnail(unittest.TestCase):
 
             with (
                 patch("shutil.which", return_value="ffmpeg"),
-                patch("subprocess.run", side_effect=_fake_run),
+                patch("pipeline.clipnova.thumbnail.run_checked", side_effect=_fake_run),
             ):
                 self.assertTrue(extract_clip_thumbnail(Path("v.mp4"), out, timestamp=1.0))
             self.assertTrue(out.exists())
