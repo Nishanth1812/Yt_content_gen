@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from core.paths import output_root
 from core.config import (
     SIDEPLOT_DEFAULT_TTS_PROVIDER,
     PipelineConfig,
@@ -29,7 +30,7 @@ from pipeline.video_brief import VideoBrief, load_video_brief
 
 FISH_MODEL = "fish-audio/s2.1-pro-free:free"
 BRIEF_STAGES = ("brief", "scripts", "audio", "assets", "edit", "render", "package", "qa")
-DEFAULT_CONTENT_ROOT = r"H:\Personal\Yt videos\Content"
+DEFAULT_CONTENT_ROOT = str(output_root() / "Content")
 
 
 def _load_dotenv() -> None:

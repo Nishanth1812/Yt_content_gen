@@ -780,9 +780,17 @@ def build_argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def print_output_locations(config):
+    from core.paths import output_root
+    print(f"Workspace root: {config.content_root}")
+    print(f"Final videos directory: {config.final_videos_dir}")
+    print(f"Export root: {output_root()}")
+
+
 def main():
     parser = build_argument_parser()
     args = parser.parse_args()
+    print_output_locations(PipelineConfig)
 
     # Windows consoles still commonly expose cp1252. Keep the operator-facing
     # emoji/status output portable instead of failing before the first stage.

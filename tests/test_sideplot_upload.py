@@ -631,3 +631,8 @@ class MetadataEligibilityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_default_export_root(tmp_path, monkeypatch):
+    monkeypatch.setenv('YT_OUTPUT_ROOT', str(tmp_path / 'exports'))
+    run = _make_run_dir(tmp_path)
+    assert publish_upload(run) == tmp_path / 'exports' / 'Sideplot' / 'Video_1'

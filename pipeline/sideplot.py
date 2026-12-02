@@ -49,15 +49,19 @@ def main(argv: list[str] | None = None) -> int:
         "--publish",
         action="store_true",
         help="copy master.mp4, cover.jpg and a copy-ready metadata.txt into the next "
-        "Content/Sideplot/Videos/Video_N upload folder",
+        "Sideplot/Video_N upload folder",
     )
     parser.add_argument(
         "--videos-root",
         type=Path,
         default=None,
-        help="upload folder root for --publish (default: SIDEPLOT_ROOT/Videos)",
+        help="upload folder root for --publish (default: <output root>/Sideplot)",
     )
     args = parser.parse_args(argv)
+    from core.paths import output_root
+    print(f"Output root: {output_root()}")
+    if args.videos_root is not None:
+        print(f"Sideplot export directory: {args.videos_root}")
     try:
         if args.package:
             if args.fiction or args.factual:

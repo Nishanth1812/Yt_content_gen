@@ -503,12 +503,12 @@ def publish_upload(
     is supplied) ``metadata.json``. When ``asset_manifest.json`` is present its
     recorded asset credits are carried into ``metadata.txt``; when it is absent
     the upload keeps the research-source credits only. ``videos_root`` defaults
-    to the configured Sideplot videos directory (``Content/Sideplot/Videos``).
+    to the Sideplot channel export directory.
 
     Returns the created folder. On any failure the just-reserved folder is
     removed and the error is re-raised; no existing folder is ever touched.
     """
-    from pipeline.sideplot_build import sideplot_dirs
+    from core.paths import channel_export_dir
 
     run_path = Path(run_dir)
     master = run_path / "master.mp4"
@@ -526,7 +526,7 @@ def publish_upload(
 
     assets = _load_asset_manifest(run_path)
 
-    root = Path(videos_root) if videos_root is not None else sideplot_dirs()["videos"]
+    root = Path(videos_root) if videos_root is not None else channel_export_dir("Sideplot")
     upload = reserve_upload_dir(root, prefix=prefix)
     try:
         shutil.copy2(master, upload / "master.mp4")

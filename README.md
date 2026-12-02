@@ -14,8 +14,7 @@ All lines are **generate-only by default**: nothing is uploaded unless an
 explicit opt-in path is invoked (for example Sideplot's `--publish` copies files
 to a local upload folder; the backend scheduler is a separate, opt-in module).
 
-The default workspace is `H:\Personal\Yt videos\Content`; override it with the
-`CONTENT_ROOT` environment variable.
+The export root defaults to `C:/Yt_Videos` on Windows and `~/Yt_Videos` elsewhere; set `YT_OUTPUT_ROOT` to override it. The workspace defaults to `<output root>/Content` and can be overridden with `CONTENT_ROOT`.
 
 ---
 
