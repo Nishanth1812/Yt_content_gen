@@ -18,3 +18,5 @@ Replace the example inputs below with an owner-approved Sideplot script and lice
 ```
 
 Remove `--fiction` for a factual script or use `--factual` as appropriate. Sideplot `--publish` writes `<output_root>/Sideplot/Video_N/`; ClipNova exports under `<output_root>/ClipNova/`. Record the actual printed paths and the date, input identifiers, commands, counts, failures and evidence for each run.
+
+Windows subprocess kill: run `python -m pytest tests/test_subprocess_runner.py -q -k windows` and confirm a timed-out child that spawned a grandchild is fully terminated.
