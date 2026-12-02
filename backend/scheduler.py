@@ -1,4 +1,5 @@
 import json
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -6,6 +7,9 @@ from pathlib import Path
 class Scheduler:
     def __init__(self, queue_manager, config_file: str = None):
         self.queue_manager = queue_manager
+        self._pause_lock = threading.RLock()
+        self._processing_lock = threading.Lock()
+        self._in_flight = None
         if config_file is None:
             config_file = str(Path(__file__).parent / "scheduler_config.json")
         self.config_file = Path(config_file)
@@ -78,6 +82,18 @@ class Scheduler:
         return count
     
     def process_pending_uploads(self):
+        """Process once; return busy if another processor is running."""
+        if not self._processing_lock.acquire(blocking=False):
+            return "busy"
+        try:
+            return self._process_pending_uploads()
+        finally:
+            self._processing_lock.release()
+
+    def _process_pending_uploads(self):
+        with self._pause_lock:
+            if self.is_paused():
+                return "paused"
         scheduled_shorts = self.queue_manager.get_scheduled_shorts()
         now = datetime.now()
         
@@ -89,7 +105,15 @@ class Scheduler:
             
             upload_time = datetime.fromisoformat(short['scheduled_upload_time'])
             if upload_time <= now:
-                self._upload_short(short)
+                with self._pause_lock:
+                    if self.is_paused():
+                        return "paused"
+                    self._in_flight = short['id']
+                try:
+                    self._upload_short(short)
+                finally:
+                    with self._pause_lock:
+                        self._in_flight = None
     
     def _upload_short(self, short: dict):
         from backend.youtube_uploader import upload_to_youtube
@@ -116,12 +140,16 @@ class Scheduler:
             )
     
     def pause_uploads(self):
-        self.config['paused'] = True
-        self._save_config()
+        """Stop after the current claimed item; return whether one is in flight."""
+        with self._pause_lock:
+            self.config['paused'] = True
+            self._save_config()
+            return self._in_flight is not None
     
     def resume_uploads(self):
-        self.config['paused'] = False
-        self._save_config()
+        with self._pause_lock:
+            self.config['paused'] = False
+            self._save_config()
     
     def is_paused(self) -> bool:
         return self.config.get('paused', False)
