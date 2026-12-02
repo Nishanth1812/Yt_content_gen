@@ -25,6 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from core.run_lock import run_lock
 from core.paths import output_root
 from core.config import (
     SIDEPLOT_DEFAULT_TTS_PROVIDER,
@@ -413,300 +414,305 @@ def run_brief_pipeline(brief_path: str | Path, resume_run_id: str | None = None)
         run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         paths = layout.ensure_run(run_id)
     _refuse_changed_legacy_brief(paths["final"], brief)
-    state = RunState.load_or_create(
-        paths["final"],
-        lane=BRIEF_LANE,
-        inputs=_global_inputs(brief),
-        stage_inputs=_stage_inputs(brief, provider, tts_model),
-        roots=_run_roots(paths),
-        guard=lambda stored: _refuse_changed_brief(stored, paths, brief),
-    )
-    if state.metadata.get("brief_input_hash") != brief.input_hash:
-        # Recorded after the guard passed: the hash no longer depends on the snapshot file.
-        state.set_metadata("brief_input_hash", brief.input_hash)
+    previous = RunState.peek(paths["final"], lane=BRIEF_LANE, roots=_run_roots(paths))
+    if previous:
+        _refuse_changed_brief(previous, paths, brief)
+    with run_lock(paths["final"]):
+        _refuse_changed_legacy_brief(paths["final"], brief)
+        state = RunState.load_or_create(
+            paths["final"],
+            lane=BRIEF_LANE,
+            inputs=_global_inputs(brief),
+            stage_inputs=_stage_inputs(brief, provider, tts_model),
+            roots=_run_roots(paths),
+            guard=lambda stored: _refuse_changed_brief(stored, paths, brief),
+        )
+        if state.metadata.get("brief_input_hash") != brief.input_hash:
+            # Recorded after the guard passed: the hash no longer depends on the snapshot file.
+            state.set_metadata("brief_input_hash", brief.input_hash)
 
-    edit_dir = paths["assets"] / "edit"
-    edit_dir.mkdir(parents=True, exist_ok=True)
-    visuals_dir = paths["assets"] / "visuals"
-    final_dir = paths["final"]
-    final_video = final_dir / "final.mp4"
-    active_stage = "brief"
+        edit_dir = paths["assets"] / "edit"
+        edit_dir.mkdir(parents=True, exist_ok=True)
+        visuals_dir = paths["assets"] / "visuals"
+        final_dir = paths["final"]
+        final_video = final_dir / "final.mp4"
+        active_stage = "brief"
 
-    try:
-        from pipeline.advanced_visual_assembler import ClipSegment
+        try:
+            from pipeline.advanced_visual_assembler import ClipSegment
 
-        def brief_work() -> list[Path]:
-            snapshot = paths["scripts"] / "brief.json"
-            atomic_write_json(snapshot, brief.to_dict())
-            return [snapshot]
+            def brief_work() -> list[Path]:
+                snapshot = paths["scripts"] / "brief.json"
+                atomic_write_json(snapshot, brief.to_dict())
+                return [snapshot]
 
-        execute_stage(state, "brief", brief_work)
+            execute_stage(state, "brief", brief_work)
 
-        active_stage = "scripts"
-        story, archetype = build_brief_story(brief)
-        if not 0.0 < story.duration_seconds <= 30.0:
-            raise ValueError("The supplied script must fit a 30-second short")
+            active_stage = "scripts"
+            story, archetype = build_brief_story(brief)
+            if not 0.0 < story.duration_seconds <= 30.0:
+                raise ValueError("The supplied script must fit a 30-second short")
 
-        def scripts_work() -> list[Path]:
-            selected = paths["scripts"] / "selected_script.json"
-            plan = paths["scripts"] / "performance_plan.json"
-            atomic_write_json(selected, serialize_story(story))
-            atomic_write_json(plan, story.performance_plan.to_dict())
-            return [selected, plan]
+            def scripts_work() -> list[Path]:
+                selected = paths["scripts"] / "selected_script.json"
+                plan = paths["scripts"] / "performance_plan.json"
+                atomic_write_json(selected, serialize_story(story))
+                atomic_write_json(plan, story.performance_plan.to_dict())
+                return [selected, plan]
 
-        execute_stage(state, "scripts", scripts_work)
+            execute_stage(state, "scripts", scripts_work)
 
-        active_stage = "audio"
-        narration_meta = paths["assets"] / "narration.json"
+            active_stage = "audio"
+            narration_meta = paths["assets"] / "narration.json"
 
-        def audio_work() -> list[Path]:
-            from pipeline.audio.processor import process_audio
+            def audio_work() -> list[Path]:
+                from pipeline.audio.processor import process_audio
 
-            tts_config, audio_prompt = _narration_request(provider, brief)
-            audio_path_str, audio_duration, audio_stages = process_audio(
-                story.voice_script,
-                archetype.name,
-                story.duration_seconds,
-                config=PipelineConfig,
-                audio_prompt_path=audio_prompt,
-                music_mood=story.music_mood,
-                output_dir=str(paths["assets"]),
-                performance_plan=story.performance_plan,
-                required_tts_model=tts_model,
-                tts_config=tts_config,
-                tts_provider=provider,
-            )
-            if not audio_path_str or audio_stages.get("tts_model") != tts_model:
-                raise RuntimeError(f"{provider} did not produce the required narration")
-            timeline = AudioTimeline.from_dict(audio_stages.get("audio_timeline"))
-            if not timeline or not timeline.segments:
-                raise RuntimeError(f"{provider} narration did not produce measured segment timing")
-            # The 30 s limit is checked after this artifact is recorded (see below), so a
-            # resume reuses the narration instead of synthesising it again.
-            atomic_write_json(
-                narration_meta,
-                {
-                    "duration_seconds": audio_duration,
-                    "audio_timeline": timeline.to_dict(),
-                    "tts_provider": audio_stages.get("tts_provider") or provider,
-                    "tts_model": tts_model,
-                    "fallback_used": bool(audio_stages.get("fallback_used", False)),
-                },
-            )
-            return [Path(audio_path_str), narration_meta]
-
-        narration_paths = execute_stage(state, "audio", audio_work)
-        audio_path = Path(narration_paths[0])
-        narration = _read_json(narration_paths[1])
-        audio_duration = float(narration["duration_seconds"])
-        audio_timeline = AudioTimeline.from_dict(narration["audio_timeline"])
-        audio_provider = narration["tts_provider"]
-        story.duration_seconds = audio_duration
-        if audio_duration > 30.0:
-            raise ValueError(f"Measured narration is {audio_duration:.1f}s; maximum is 30s")
-
-        active_stage = "assets"
-        visuals_meta = paths["assets"] / "visuals.json"
-
-        def assets_work() -> list[Path]:
-            clips, sources = get_brief_visuals(brief, audio_duration, visuals_dir)
-            if not clips:
-                raise RuntimeError("No relevant visuals were available for this brief")
-            owned = [
-                _adopt_visual(clip, visuals_dir, index)
-                for index, clip in enumerate(clips, start=1)
-            ]
-            atomic_write_json(
-                visuals_meta,
-                {
-                    "clips": [
-                        {
-                            "path": _run_relative(clip.path, paths["assets"]),
-                            "start_time": clip.start_time,
-                            "duration": clip.duration,
-                            "theme": clip.theme,
-                            "intensity": clip.intensity,
-                        }
-                        for clip in owned
-                    ],
-                    "sources": sources,
-                },
-            )
-            return [visuals_meta, *(Path(clip.path) for clip in owned)]
-
-        visual_paths = execute_stage(state, "assets", assets_work)
-        visuals = _read_json(visual_paths[0])
-        clips = [
-            ClipSegment(**{**item, "path": _from_run_relative(item["path"], paths["assets"])})
-            for item in visuals["clips"]
-        ]
-        sources = visuals["sources"]
-
-        active_stage = "edit"
-
-        def edit_work() -> list[Path]:
-            transcript_dir = layout.asset_cache / "transcripts"
-            transcript = transcribe_audio(audio_path, transcript_dir)
-            captions, similarity = captions_from_transcript(transcript, brief.script)
-            if not captions:
-                raise RuntimeError("Parakeet produced no captions")
-            if similarity < 0.9:
-                raise RuntimeError(
-                    f"Narration differs too much from the supplied script ({similarity:.1%})"
+                tts_config, audio_prompt = _narration_request(provider, brief)
+                audio_path_str, audio_duration, audio_stages = process_audio(
+                    story.voice_script,
+                    archetype.name,
+                    story.duration_seconds,
+                    config=PipelineConfig,
+                    audio_prompt_path=audio_prompt,
+                    music_mood=story.music_mood,
+                    output_dir=str(paths["assets"]),
+                    performance_plan=story.performance_plan,
+                    required_tts_model=tts_model,
+                    tts_config=tts_config,
+                    tts_provider=provider,
                 )
+                if not audio_path_str or audio_stages.get("tts_model") != tts_model:
+                    raise RuntimeError(f"{provider} did not produce the required narration")
+                timeline = AudioTimeline.from_dict(audio_stages.get("audio_timeline"))
+                if not timeline or not timeline.segments:
+                    raise RuntimeError(f"{provider} narration did not produce measured segment timing")
+                # The 30 s limit is checked after this artifact is recorded (see below), so a
+                # resume reuses the narration instead of synthesising it again.
+                atomic_write_json(
+                    narration_meta,
+                    {
+                        "duration_seconds": audio_duration,
+                        "audio_timeline": timeline.to_dict(),
+                        "tts_provider": audio_stages.get("tts_provider") or provider,
+                        "tts_model": tts_model,
+                        "fallback_used": bool(audio_stages.get("fallback_used", False)),
+                    },
+                )
+                return [Path(audio_path_str), narration_meta]
+
+            narration_paths = execute_stage(state, "audio", audio_work)
+            audio_path = Path(narration_paths[0])
+            narration = _read_json(narration_paths[1])
+            audio_duration = float(narration["duration_seconds"])
+            audio_timeline = AudioTimeline.from_dict(narration["audio_timeline"])
+            audio_provider = narration["tts_provider"]
+            story.duration_seconds = audio_duration
+            if audio_duration > 30.0:
+                raise ValueError(f"Measured narration is {audio_duration:.1f}s; maximum is 30s")
+
+            active_stage = "assets"
+            visuals_meta = paths["assets"] / "visuals.json"
+
+            def assets_work() -> list[Path]:
+                clips, sources = get_brief_visuals(brief, audio_duration, visuals_dir)
+                if not clips:
+                    raise RuntimeError("No relevant visuals were available for this brief")
+                owned = [
+                    _adopt_visual(clip, visuals_dir, index)
+                    for index, clip in enumerate(clips, start=1)
+                ]
+                atomic_write_json(
+                    visuals_meta,
+                    {
+                        "clips": [
+                            {
+                                "path": _run_relative(clip.path, paths["assets"]),
+                                "start_time": clip.start_time,
+                                "duration": clip.duration,
+                                "theme": clip.theme,
+                                "intensity": clip.intensity,
+                            }
+                            for clip in owned
+                        ],
+                        "sources": sources,
+                    },
+                )
+                return [visuals_meta, *(Path(clip.path) for clip in owned)]
+
+            visual_paths = execute_stage(state, "assets", assets_work)
+            visuals = _read_json(visual_paths[0])
+            clips = [
+                ClipSegment(**{**item, "path": _from_run_relative(item["path"], paths["assets"])})
+                for item in visuals["clips"]
+            ]
+            sources = visuals["sources"]
+
+            active_stage = "edit"
+
+            def edit_work() -> list[Path]:
+                transcript_dir = layout.asset_cache / "transcripts"
+                transcript = transcribe_audio(audio_path, transcript_dir)
+                captions, similarity = captions_from_transcript(transcript, brief.script)
+                if not captions:
+                    raise RuntimeError("Parakeet produced no captions")
+                if similarity < 0.9:
+                    raise RuntimeError(
+                        f"Narration differs too much from the supplied script ({similarity:.1%})"
+                    )
+                story.subtitle_script = captions
+                story.precise_caption_timing = True
+                srt_path = edit_dir / "master.srt"
+                write_srt(captions, srt_path)
+                from pipeline.edit_timeline import build_edit_timeline
+
+                edit_timeline = build_edit_timeline(
+                    story,
+                    audio_timeline,
+                    [clip.path for clip in clips],
+                )
+                timeline_payload = edit_timeline.to_dict()
+                for beat in timeline_payload["beats"]:
+                    beat["asset_path"] = _run_relative(beat["asset_path"], paths["assets"])
+                edl_path = edit_dir / "edl.json"
+                atomic_write_json(
+                    edl_path,
+                    {
+                        "version": 1,
+                        "topic": brief.topic,
+                        "sources": sources,
+                        "captions": [list(item) for item in captions],
+                        "script_audio_similarity": similarity,
+                        "timeline": timeline_payload,
+                    },
+                )
+                project_path = edit_dir / "project.md"
+                atomic_write_text(
+                    project_path,
+                    f"# {brief.brand.name} — {brief.topic}\n\n"
+                    f"**Strategy:** Narrate the supplied script over topic-matched portrait stock.\n"
+                    f"**Sources:** {len(sources)} selected visual assets.\n"
+                    f"**Caption match:** {similarity:.1%}.\n",
+                )
+                return [srt_path, edl_path, project_path]
+
+            edit_paths = execute_stage(state, "edit", edit_work)
+            edit_payload = _read_json(edit_paths[1])
+            captions = [tuple(item) for item in edit_payload["captions"]]
+            similarity = float(edit_payload["script_audio_similarity"])
             story.subtitle_script = captions
             story.precise_caption_timing = True
-            srt_path = edit_dir / "master.srt"
-            write_srt(captions, srt_path)
-            from pipeline.edit_timeline import build_edit_timeline
+            from pipeline.edit_timeline import EditBeat, EditTimeline
 
-            edit_timeline = build_edit_timeline(
-                story,
-                audio_timeline,
-                [clip.path for clip in clips],
+            timeline_data = edit_payload["timeline"]
+            edit_timeline = EditTimeline(
+                duration_seconds=float(timeline_data["duration_seconds"]),
+                beats=tuple(
+                    EditBeat(**{**beat, "asset_path": _from_run_relative(beat["asset_path"], paths["assets"])})
+                    for beat in timeline_data["beats"]
+                ),
             )
-            timeline_payload = edit_timeline.to_dict()
-            for beat in timeline_payload["beats"]:
-                beat["asset_path"] = _run_relative(beat["asset_path"], paths["assets"])
-            edl_path = edit_dir / "edl.json"
-            atomic_write_json(
-                edl_path,
-                {
-                    "version": 1,
-                    "topic": brief.topic,
+
+            active_stage = "render"
+
+            def render_work() -> list[Path]:
+                from pipeline.advanced_visual_assembler import assemble_advanced_video
+
+                branding = {
+                    "handle": brief.brand.handle,
+                    "primary_color": brief.brand.primary_color,
+                    "accent_color": brief.brand.accent_color,
+                    "font": brief.brand.font,
+                    "logo": str(brief.brand.logo) if brief.brand.logo else "",
+                    "cta": brief.cta,
+                }
+                assemble_advanced_video(
+                    story,
+                    clips,
+                    str(final_video),
+                    str(audio_path),
+                    archetype.name,
+                    edit_timeline=edit_timeline,
+                    branding=branding,
+                )
+                return [final_video]
+
+            final_video = Path(execute_stage(state, "render", render_work)[0])
+
+            active_stage = "package"
+            thumbnail_path = final_dir / "thumbnail.jpg"
+
+            def package_work() -> list[Path]:
+                from run_pipeline import extract_thumbnail
+
+                if not extract_thumbnail(str(final_video), str(thumbnail_path), timestamp=0.5):
+                    raise RuntimeError("Could not extract a cover image from the rendered video")
+                _package_metadata(brief, sources, final_dir)
+                return [
+                    thumbnail_path,
+                    final_dir / "youtube.json",
+                    final_dir / "instagram.json",
+                    final_dir / "metadata.txt",
+                ]
+
+            execute_stage(state, "package", package_work)
+
+            active_stage = "qa"
+            qa_path = final_dir / "qa_report.json"
+
+            def qa_work() -> list[Path]:
+                probed = _probe_video(final_video)
+                dimensions_ok = (probed["width"], probed["height"]) == tuple(PipelineConfig.target_resolution)
+                expected_fps = float(
+                    getattr(PipelineConfig, "target_fps", PipelineConfig.get_video_preset().fps)
+                )
+                fps_ok = abs(probed["fps"] - expected_fps) <= 1.0
+                duration_ok = 0.0 < probed["duration_seconds"] <= 30.0
+                audio_ok = probed["audio_present"]
+                caption_bounds_ok = all(
+                    start >= 0.0 and end > start and end <= audio_duration + 0.25
+                    for _text, start, end in story.subtitle_script
+                )
+                cut_times = [beat.end for beat in edit_timeline.beats[:-1]]
+                frame_checks = _make_cut_review(final_video, edit_dir, [0.0, *cut_times, max(0.0, probed["duration_seconds"] - 0.1)])
+                qa_report = {
+                    "passed": dimensions_ok and fps_ok and duration_ok and audio_ok and caption_bounds_ok,
+                    "technical": {
+                        "passed": dimensions_ok and fps_ok and duration_ok and audio_ok,
+                        **probed,
+                        "expected_resolution": list(PipelineConfig.target_resolution),
+                        "expected_fps": expected_fps,
+                        "fps_tolerance": 1.0,
+                    },
+                    "audio": {
+                        "passed": audio_ok,
+                        "tts_provider": audio_provider,
+                        "tts_model": tts_model,
+                        "duration_seconds": audio_duration,
+                    },
+                    "captions": {
+                        "passed": caption_bounds_ok,
+                        "script_audio_similarity": similarity,
+                        "caption_count": len(story.subtitle_script),
+                    },
+                    "visual": {"samples": frame_checks, "cut_review": "cut_review.jpg"},
                     "sources": sources,
-                    "captions": [list(item) for item in captions],
-                    "script_audio_similarity": similarity,
-                    "timeline": timeline_payload,
-                },
-            )
-            project_path = edit_dir / "project.md"
-            atomic_write_text(
-                project_path,
-                f"# {brief.brand.name} — {brief.topic}\n\n"
-                f"**Strategy:** Narrate the supplied script over topic-matched portrait stock.\n"
-                f"**Sources:** {len(sources)} selected visual assets.\n"
-                f"**Caption match:** {similarity:.1%}.\n",
-            )
-            return [srt_path, edl_path, project_path]
+                }
+                atomic_write_json(qa_path, qa_report)
+                artifacts = [qa_path]
+                cut_sheet = edit_dir / "cut_review.jpg"
+                if cut_sheet.is_file():
+                    artifacts.append(cut_sheet)
+                return artifacts
 
-        edit_paths = execute_stage(state, "edit", edit_work)
-        edit_payload = _read_json(edit_paths[1])
-        captions = [tuple(item) for item in edit_payload["captions"]]
-        similarity = float(edit_payload["script_audio_similarity"])
-        story.subtitle_script = captions
-        story.precise_caption_timing = True
-        from pipeline.edit_timeline import EditBeat, EditTimeline
+            qa_paths = execute_stage(state, "qa", qa_work)
+            qa_report = _read_json(qa_paths[0])
 
-        timeline_data = edit_payload["timeline"]
-        edit_timeline = EditTimeline(
-            duration_seconds=float(timeline_data["duration_seconds"]),
-            beats=tuple(
-                EditBeat(**{**beat, "asset_path": _from_run_relative(beat["asset_path"], paths["assets"])})
-                for beat in timeline_data["beats"]
-            ),
-        )
-
-        active_stage = "render"
-
-        def render_work() -> list[Path]:
-            from pipeline.advanced_visual_assembler import assemble_advanced_video
-
-            branding = {
-                "handle": brief.brand.handle,
-                "primary_color": brief.brand.primary_color,
-                "accent_color": brief.brand.accent_color,
-                "font": brief.brand.font,
-                "logo": str(brief.brand.logo) if brief.brand.logo else "",
-                "cta": brief.cta,
-            }
-            assemble_advanced_video(
-                story,
-                clips,
-                str(final_video),
-                str(audio_path),
-                archetype.name,
-                edit_timeline=edit_timeline,
-                branding=branding,
-            )
-            return [final_video]
-
-        final_video = Path(execute_stage(state, "render", render_work)[0])
-
-        active_stage = "package"
-        thumbnail_path = final_dir / "thumbnail.jpg"
-
-        def package_work() -> list[Path]:
-            from run_pipeline import extract_thumbnail
-
-            if not extract_thumbnail(str(final_video), str(thumbnail_path), timestamp=0.5):
-                raise RuntimeError("Could not extract a cover image from the rendered video")
-            _package_metadata(brief, sources, final_dir)
-            return [
-                thumbnail_path,
-                final_dir / "youtube.json",
-                final_dir / "instagram.json",
-                final_dir / "metadata.txt",
-            ]
-
-        execute_stage(state, "package", package_work)
-
-        active_stage = "qa"
-        qa_path = final_dir / "qa_report.json"
-
-        def qa_work() -> list[Path]:
-            probed = _probe_video(final_video)
-            dimensions_ok = (probed["width"], probed["height"]) == tuple(PipelineConfig.target_resolution)
-            expected_fps = float(
-                getattr(PipelineConfig, "target_fps", PipelineConfig.get_video_preset().fps)
-            )
-            fps_ok = abs(probed["fps"] - expected_fps) <= 1.0
-            duration_ok = 0.0 < probed["duration_seconds"] <= 30.0
-            audio_ok = probed["audio_present"]
-            caption_bounds_ok = all(
-                start >= 0.0 and end > start and end <= audio_duration + 0.25
-                for _text, start, end in story.subtitle_script
-            )
-            cut_times = [beat.end for beat in edit_timeline.beats[:-1]]
-            frame_checks = _make_cut_review(final_video, edit_dir, [0.0, *cut_times, max(0.0, probed["duration_seconds"] - 0.1)])
-            qa_report = {
-                "passed": dimensions_ok and fps_ok and duration_ok and audio_ok and caption_bounds_ok,
-                "technical": {
-                    "passed": dimensions_ok and fps_ok and duration_ok and audio_ok,
-                    **probed,
-                    "expected_resolution": list(PipelineConfig.target_resolution),
-                    "expected_fps": expected_fps,
-                    "fps_tolerance": 1.0,
-                },
-                "audio": {
-                    "passed": audio_ok,
-                    "tts_provider": audio_provider,
-                    "tts_model": tts_model,
-                    "duration_seconds": audio_duration,
-                },
-                "captions": {
-                    "passed": caption_bounds_ok,
-                    "script_audio_similarity": similarity,
-                    "caption_count": len(story.subtitle_script),
-                },
-                "visual": {"samples": frame_checks, "cut_review": "cut_review.jpg"},
-                "sources": sources,
-            }
-            atomic_write_json(qa_path, qa_report)
-            artifacts = [qa_path]
-            cut_sheet = edit_dir / "cut_review.jpg"
-            if cut_sheet.is_file():
-                artifacts.append(cut_sheet)
-            return artifacts
-
-        qa_paths = execute_stage(state, "qa", qa_work)
-        qa_report = _read_json(qa_paths[0])
-
-        # Every stage has validated outputs, so the run is complete. The QA verdict is in
-        # qa_report.json and in the exit code, as before.
-        state.mark_complete()
-        print(f"Brief video complete: {final_video}")
-        return 0 if qa_report.get("passed") else 1
-    except Exception as error:
-        print(f"Brief video failed during {active_stage}: {error}")
-        return 1
+            # Every stage has validated outputs, so the run is complete. The QA verdict is in
+            # qa_report.json and in the exit code, as before.
+            state.mark_complete()
+            print(f"Brief video complete: {final_video}")
+            return 0 if qa_report.get("passed") else 1
+        except Exception as error:
+            print(f"Brief video failed during {active_stage}: {error}")
+            return 1

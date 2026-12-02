@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from core.run_lock import run_lock
 from core.config import PipelineConfig
 from core.paths import channel_export_dir
 
@@ -522,369 +523,378 @@ class ClipNovaRunner:
         resuming = (run_dir / MANIFEST_FILENAME).is_file() or (run_dir / LEGACY_MANIFEST_FILENAME).is_file()
         try:
             _refuse_changed_legacy_source(run_paths, RunState.peek_legacy(run_dir, lane=CLIPNOVA_LANE))
-            state = RunState.load_or_create(
-                run_dir,
-                lane=CLIPNOVA_LANE,
-                inputs=_global_inputs(),
-                stage_inputs=_stage_inputs(self.config, clip_list_path),
-                roots=_run_roots(run_paths),
-                guard=_refuse_changed_source,
-                stage_order=CLIPNOVA_STAGES,
-            )
+            previous = RunState.peek(run_dir, lane=CLIPNOVA_LANE, roots=_run_roots(run_paths))
+            if previous:
+                _refuse_changed_source(previous)
         except (ValueError, OSError) as error:
-            # Refused before any write: a future-version, wrong-lane or changed-source state is left as it is.
             print(f"      [ERROR] {error}")
             return self._empty_result(layout, started, reason=str(error))
-        if resuming:
-            print(f"      Resuming run {self.run_id}...")
-
-        # A passing QA report from an earlier attempt is only reusable if the QA stage is intact now.
-        # Keep its exact bytes, then remove the file so no stale verdict survives this attempt.
-        qa_raw = None
-        try:
-            if state.has_stage("qa") and state.stage_is_intact("qa"):
-                qa_raw = qa_path.read_bytes()
-        except OSError:
-            qa_raw = None
-        try:
-            qa_path.unlink(missing_ok=True)
-        except OSError as error:
-            reason = f"Cannot remove prior QA report: {error}"
+        with run_lock(run_dir):
             try:
-                invalidation = QaReport(self.run_id, "clipnova", [
-                    GateResult("qa_invalidated", Status.ERROR, reason, {}, True)
-                ], datetime.utcnow().isoformat())
-                invalidation.write(qa_path)
-            except Exception as overwrite_error:
-                reason += f"; cannot write blocking invalidation report: {overwrite_error}"
-            _record_stage_failure(state, "qa", reason)
-            return self._empty_result(layout, started, reason=reason)
-
-        clipnova_root = self.content_root / "ClipNova"
-        clipnova_root.mkdir(parents=True, exist_ok=True)
-        incoming_dir = clipnova_root / "Incoming"
-        working_dir = clipnova_root / "Working"
-        incoming_dir.mkdir(parents=True, exist_ok=True)
-        working_dir.mkdir(parents=True, exist_ok=True)
-        staged_dir = run_paths["assets"] / "staged"  # the run's own copies of the clips it uses
-
-        def run_stage(name, work):
-            """Run one stage through the shared executor; a validated checkpoint is reused instead."""
-            ran: list[str] = []
-
-            def tracked():
-                ran.append(name)
-                return work()
-
-            artifacts = list(execute_stage(state, name, tracked))
-            if not ran:
-                print(f"      Reusing completed '{name}' stage")
-            return artifacts
-
-        print(f"[1/7] Fetching clip sources...")
-        try:
-            def fetch_work():
-                if clip_list_path is not None:
-                    sources = load_clip_list(clip_list_path, allow_local_paths=True)
-                else:
-                    exclude = load_used_clip_keys(self.content_root)
-                    sources = fetch_trending_sources(
-                        max_clips=int(getattr(self.config, "clipnova_max_clips", 1)),
-                        max_source_minutes=int(getattr(self.config, "clipnova_max_source_minutes", 30)),
-                        region=str(getattr(self.config, "clipnova_region", "US")),
-                        exclude_keys=exclude,
-                    )
-                print(f"      Discovered {len(sources)} clip(s)")
-                snapshot = run_paths["scripts"] / SOURCES_FILENAME
-                atomic_write_json(snapshot, {"sources": [_source_record(s) for s in sources]})
-                return [snapshot]
-
-            fetch_paths = run_stage("fetch", fetch_work)
-        except (FetchError, ClipListError) as error:
-            print(f"      [ERROR] {error}")
-            return self._empty_result(layout, started)
-        sources = _load_sources(fetch_paths[0])
-
-        print(f"[2/7] Ingesting clips...")
-        try:
-            def ingest_work():
-                resolved, download_issues = self._resolve_downloads(sources, incoming_dir)
-                for issue in download_issues:
-                    print(f"      [WARN] Download failed: {issue['message']}")
-                provider = LocalClipProvider(resolved)
-                report = run_ingestion(provider, working_dir)
-                report = report.__class__(
-                    accepted=report.accepted,
-                    rejected=report.rejected + tuple(download_issues),
-                    skipped=report.skipped,
+                _refuse_changed_legacy_source(run_paths, RunState.peek_legacy(run_dir, lane=CLIPNOVA_LANE))
+                state = RunState.load_or_create(
+                    run_dir,
+                    lane=CLIPNOVA_LANE,
+                    inputs=_global_inputs(),
+                    stage_inputs=_stage_inputs(self.config, clip_list_path),
+                    roots=_run_roots(run_paths),
+                    guard=_refuse_changed_source,
+                    stage_order=CLIPNOVA_STAGES,
                 )
-                write_report(report, run_paths["scripts"] / "ingestion_report.json")
-                print(f"      Accepted: {len(report.accepted)}  Reused: {len(report.skipped)}  Rejected: {len(report.rejected)}")
-                staged_clips = list(report.accepted) + list(report.skipped)
-                if not staged_clips:
-                    raise RuntimeError("No usable clips were staged.")
-                owned = [_own_copy(item, staged_dir) for item in staged_clips]
-                _remember_source_hashes(state, staged_clips)
-                ingested = run_paths["scripts"] / INGESTED_FILENAME
-                atomic_write_json(ingested, {"clips": [_staged_record(item, run_paths["assets"]) for item in owned]})
-                return [ingested, *(item.path for item in owned)]
+            except (ValueError, OSError) as error:
+                # Refused before any write: a future-version, wrong-lane or changed-source state is left as it is.
+                print(f"      [ERROR] {error}")
+                return self._empty_result(layout, started, reason=str(error))
+            if resuming:
+                print(f"      Resuming run {self.run_id}...")
 
-            ingest_paths = run_stage("ingest", ingest_work)
-        except Exception as error:
-            print(f"      [ERROR] {error}")
-            return self._empty_result(layout, started)
-        usable = _load_staged(ingest_paths[0], run_paths["assets"])
+            # A passing QA report from an earlier attempt is only reusable if the QA stage is intact now.
+            # Keep its exact bytes, then remove the file so no stale verdict survives this attempt.
+            qa_raw = None
+            try:
+                if state.has_stage("qa") and state.stage_is_intact("qa"):
+                    qa_raw = qa_path.read_bytes()
+            except OSError:
+                qa_raw = None
+            try:
+                qa_path.unlink(missing_ok=True)
+            except OSError as error:
+                reason = f"Cannot remove prior QA report: {error}"
+                try:
+                    invalidation = QaReport(self.run_id, "clipnova", [
+                        GateResult("qa_invalidated", Status.ERROR, reason, {}, True)
+                    ], datetime.utcnow().isoformat())
+                    invalidation.write(qa_path)
+                except Exception as overwrite_error:
+                    reason += f"; cannot write blocking invalidation report: {overwrite_error}"
+                _record_stage_failure(state, "qa", reason)
+                return self._empty_result(layout, started, reason=reason)
 
-        print(f"[3/7] Detecting highlights...")
-        try:
-            def highlights_work():
-                saved = []
-                for staged in usable:
-                    source = staged.clip
-                    highlights = detect_highlights_from_audio(
-                        staged.path,
-                        source.clip_id,
-                        min_duration=float(_cfg(self.config, "clipnova_min_highlight_duration", 15.0)),
-                        max_duration=float(_cfg(self.config, "clipnova_max_highlight_duration", 30.0)),
-                        max_highlights=int(_cfg(self.config, "clipnova_max_highlights", 1)),
-                    )
-                    if not highlights:
-                        highlights = [HighlightWindow(clip_id=source.clip_id, start=0.0, end=0.0, energy_score=0.0)]
-                    target = run_paths["scripts"] / f"{source.clip_id}_highlights.json"
-                    save_highlight_windows(highlights, target)
-                    saved.append(target)
-                return saved
+            clipnova_root = self.content_root / "ClipNova"
+            clipnova_root.mkdir(parents=True, exist_ok=True)
+            incoming_dir = clipnova_root / "Incoming"
+            working_dir = clipnova_root / "Working"
+            incoming_dir.mkdir(parents=True, exist_ok=True)
+            working_dir.mkdir(parents=True, exist_ok=True)
+            staged_dir = run_paths["assets"] / "staged"  # the run's own copies of the clips it uses
 
-            highlight_paths = run_stage("highlights", highlights_work)
-        except Exception as error:
-            print(f"      [ERROR] {error}")
-            return self._empty_result(layout, started)
-        highlight_windows = {
-            staged.clip.clip_id: load_highlight_windows(path) for staged, path in zip(usable, highlight_paths)
-        }
-        total_highlights = sum(len(windows) for windows in highlight_windows.values())
+            def run_stage(name, work):
+                """Run one stage through the shared executor; a validated checkpoint is reused instead."""
+                ran: list[str] = []
 
-        print(f"[4/7] Generating commentary + voiceover...")
-        try:
-            def commentary_work():
-                if not bool(_cfg(self.config, "clipnova_enable_commentary", True)):
-                    return []
-                produced = []
-                for staged in usable:
-                    source = staged.clip
-                    for index, highlight in enumerate(highlight_windows[source.clip_id]):
-                        commentary = generate_commentary_script(
-                            source,
-                            highlight,
-                            energy_threshold=float(_cfg(self.config, "clipnova_highlight_energy_threshold", 1.5)),
-                            provider=str(_cfg(self.config, "clipnova_commentary_provider", "openrouter")),
-                        )
-                        commentary_path = run_paths["scripts"] / f"{source.clip_id}_{index + 1:02d}_commentary.json"
-                        save_commentary(commentary, commentary_path)
-                        voiceover_path = run_paths["scripts"] / f"{source.clip_id}_{index + 1:02d}_voiceover.mp3"
-                        print(f"      {source.clip_id}: synthesizing voiceover...")
-                        synthesize_voiceover(
-                            commentary.text,
-                            voiceover_path,
-                            voice=str(_cfg(self.config, "clipnova_commentary_voice", "en-US-ChristopherNeural")),
-                        )
-                        produced.append(commentary_path)
-                        if voiceover_path.is_file():
-                            produced.append(voiceover_path)
-                return produced
+                def tracked():
+                    ran.append(name)
+                    return work()
 
-            commentary_paths = run_stage("commentary", commentary_work)
-        except Exception as error:
-            print(f"      [ERROR] {error}")
-            return self._empty_result(layout, started)
-        total_commentary = sum(1 for path in commentary_paths if path.name.endswith("_commentary.json"))
-
-        print(f"[5/7] Rendering vertical clips...")
-        required_paths = [run_dir / f"{staged.clip.clip_id}_{index + 1:02d}.mp4"
-                          for staged in usable
-                          for index, _ in enumerate(highlight_windows[staged.clip.clip_id])]
-        rendered_now: list[Path] = []
-        failure_reason = None
-        try:
-            def render_work():
-                rendered_now.clear()
-                for staged in usable:
-                    source = staged.clip
-                    for index, highlight in enumerate(highlight_windows[source.clip_id]):
-                        print(f"      {source.clip_id}: rendering...")
-                        voiceover_path = run_paths["scripts"] / f"{source.clip_id}_{index + 1:02d}_voiceover.mp3"
-                        if not voiceover_path.exists():
-                            voiceover_path = None
-                        out_path = run_dir / f"{source.clip_id}_{index + 1:02d}.mp4"
-                        hook_text = source.title or f"{source.clip_id} - viral moment"
-                        final = create_viral_gaming_clip(
-                            staged.path,
-                            out_path,
-                            source.clip_id,
-                            highlight=highlight,
-                            hook_text=hook_text,
-                            voiceover_path=voiceover_path,
-                            game_audio_volume=float(_cfg(self.config, "clipnova_game_audio_volume", 0.25)),
-                            voice_volume=float(_cfg(self.config, "clipnova_commentary_volume", 1.0)),
-                            max_duration=float(_cfg(self.config, "clipnova_max_clip_seconds", 30.0)),
-                            target_resolution=tuple(_cfg(self.config, "target_resolution", (1080, 1920))),
-                        )
-                        if final == staged.path:
-                            raise RuntimeError(f"Render failed for {out_path.name}")
-                        if Path(final) != out_path or not out_path.is_file():
-                            raise RuntimeError(f"Render incomplete for {out_path.name}")
-                        rendered_now.append(out_path)
-                        record_used_clip(self.content_root, source)
-                return list(rendered_now)
-
-            rendered = len(run_stage("render", render_work))
-        except Exception as error:
-            rendered = len(rendered_now)
-            failure_reason = f"render: {error}"
-            print(f"      [ERROR] {error}")
-
-        print(f"[6/7] Packaging output...")
-        meta_generator = ViralMetadataGenerator()
-        try:
-            def package_work():
-                artifacts: list[Path] = []
-                wrote_post_metadata = False
-                for staged in usable:
-                    source = staged.clip
-                    for index, highlight in enumerate(highlight_windows[source.clip_id]):
-                        out_path = run_dir / f"{source.clip_id}_{index + 1:02d}.mp4"
-                        if not out_path.exists():
-                            continue
-                        metadata: ClipMetadata = meta_generator.generate_metadata(
-                            clip_id=out_path.stem,
-                            clip_source=source,
-                            highlights=[highlight],
-                        )
-                        metadata_json = run_paths["scripts"] / f"{out_path.stem}_metadata.json"
-                        save_metadata(metadata, metadata_json)
-                        metadata_txt = run_dir / f"{out_path.stem}_metadata.txt"
-                        save_metadata_text(metadata, metadata_txt)
-                        report_json = run_paths["scripts"] / f"{out_path.stem}_report.json"
-                        write_clip_report(report_json, source=source, clip_path=out_path, highlight=highlight, metadata=metadata)
-                        thumbnail = run_dir / f"{out_path.stem}_thumbnail.jpg"
-                        variants = []
-                        if extract_clip_thumbnail(out_path, thumbnail):
-                            variants = generate_thumbnail_variants(thumbnail, run_dir, out_path.stem)
-                        _write_post_metadata(run_dir, metadata, out_path, thumbnail)
-                        wrote_post_metadata = True
-                        artifacts += [metadata_json, metadata_txt, report_json, *variants]
-                        if thumbnail.is_file():
-                            artifacts.append(thumbnail)
-                if wrote_post_metadata:
-                    artifacts.append(run_dir / "post_metadata.json")
+                artifacts = list(execute_stage(state, name, tracked))
+                if not ran:
+                    print(f"      Reusing completed '{name}' stage")
                 return artifacts
 
-            run_stage("package", package_work)
-        except Exception as error:
-            failure_reason = failure_reason or f"package: {error}"
-            print(f"      [ERROR] {error}")
-
-        print(f"[7/7] Validating output...")
-        # A verified QA stage is restored from the bytes kept above; the stage check then reuses it.
-        if failure_reason is None and qa_raw is not None and state.can_resume_stage("package"):
-            qa_path.write_bytes(qa_raw)
-
-        def qa_work():
-            results = []
-            for path in required_paths:
-                def checked_gate(ctx):
-                    before = _sha256(path)
-                    result = clipnova_gate(ctx)
-                    after = _sha256(path)
-                    if before != after:
-                        raise RuntimeError(f"Video changed during QA: {path}")
-                    # Cover and metadata are part of the package: validated and recorded here, before finalize.
-                    deliverables = clipnova_deliverables(path)
-                    return GateResult(result.gate_id, result.status, result.message,
-                                      {**result.evidence, "path": str(path), "sha256": after,
-                                       "deliverables": deliverables}, result.blocks_publish)
-                context = GateContext(self.run_id, "clipnova", run_dir, path, {
-                    "validator": validate_clipnova_output,
-                    "max_duration": float(_cfg(self.config, "clipnova_max_clip_seconds", 30.0)),
-                    "target_resolution": tuple(_cfg(self.config, "target_resolution", (1080, 1920))),
-                })
-                gate_result = run_gates([("clipnova", checked_gate)], context).results[0]
-                if gate_result.status == Status.ERROR:
-                    try:
-                        digest = _sha256(path)
-                    except OSError:
-                        digest = None
-                    gate_result = GateResult(gate_result.gate_id, gate_result.status, gate_result.message,
-                                             {**gate_result.evidence, "path": str(path), "sha256": digest}, True)
-                results.append(gate_result)
-            if failure_reason or not required_paths or rendered != len(required_paths):
-                results.append(GateResult("render", Status.FAIL, failure_reason or "Incomplete render", {}, True))
-            report = QaReport(self.run_id, "clipnova", results, datetime.utcnow().isoformat())
-            finalize_qa_report(report, run_dir)
-            if not results or any(r.status != Status.PASS for r in results):
-                raise _QaFailed("; ".join(r.message for r in results if r.status != Status.PASS) or "QA produced no results")
-            return [qa_path]
-
-        try:
-            run_stage("qa", qa_work)
-            qa_record = {"passed": True, "reason": "All validations passed"}
-        except _QaFailed as error:
-            qa_record = {"passed": False, "reason": str(error)}
-        except Exception as error:
-            qa_path.unlink(missing_ok=True)
-            qa_record = {"passed": False, "reason": f"QA error: {error}"}
-            print(f"      [ERROR] QA failed: {error}")
-
-        export_paths: list[str] = []
-        if qa_record.get("passed"):
+            print(f"[1/7] Fetching clip sources...")
             try:
-                report = QaReport.load(qa_path)
-                if len(report.results) != len(required_paths):
-                    raise ValueError("QA evidence does not match required outputs")
-                qa_attempt = state.attempt_of("qa")
-                for path, result in zip(required_paths, report.results):
-                    if result.status != Status.PASS or result.evidence.get("path") != str(path):
-                        raise ValueError(f"Missing passing QA evidence for {path}")
-                    names = _export_folder_names(self.run_id, path.stem, qa_attempt)
-                    exported = _export_output(path, result.evidence.get("deliverables"), names)
-                    _record_export(state, path.stem, exported.name)
-                    export_paths.append(str(exported))
+                def fetch_work():
+                    if clip_list_path is not None:
+                        sources = load_clip_list(clip_list_path, allow_local_paths=True)
+                    else:
+                        exclude = load_used_clip_keys(self.content_root)
+                        sources = fetch_trending_sources(
+                            max_clips=int(getattr(self.config, "clipnova_max_clips", 1)),
+                            max_source_minutes=int(getattr(self.config, "clipnova_max_source_minutes", 30)),
+                            region=str(getattr(self.config, "clipnova_region", "US")),
+                            exclude_keys=exclude,
+                        )
+                    print(f"      Discovered {len(sources)} clip(s)")
+                    snapshot = run_paths["scripts"] / SOURCES_FILENAME
+                    atomic_write_json(snapshot, {"sources": [_source_record(s) for s in sources]})
+                    return [snapshot]
+
+                fetch_paths = run_stage("fetch", fetch_work)
+            except (FetchError, ClipListError) as error:
+                print(f"      [ERROR] {error}")
+                return self._empty_result(layout, started)
+            sources = _load_sources(fetch_paths[0])
+
+            print(f"[2/7] Ingesting clips...")
+            try:
+                def ingest_work():
+                    resolved, download_issues = self._resolve_downloads(sources, incoming_dir)
+                    for issue in download_issues:
+                        print(f"      [WARN] Download failed: {issue['message']}")
+                    provider = LocalClipProvider(resolved)
+                    report = run_ingestion(provider, working_dir)
+                    report = report.__class__(
+                        accepted=report.accepted,
+                        rejected=report.rejected + tuple(download_issues),
+                        skipped=report.skipped,
+                    )
+                    write_report(report, run_paths["scripts"] / "ingestion_report.json")
+                    print(f"      Accepted: {len(report.accepted)}  Reused: {len(report.skipped)}  Rejected: {len(report.rejected)}")
+                    staged_clips = list(report.accepted) + list(report.skipped)
+                    if not staged_clips:
+                        raise RuntimeError("No usable clips were staged.")
+                    owned = [_own_copy(item, staged_dir) for item in staged_clips]
+                    _remember_source_hashes(state, staged_clips)
+                    ingested = run_paths["scripts"] / INGESTED_FILENAME
+                    atomic_write_json(ingested, {"clips": [_staged_record(item, run_paths["assets"]) for item in owned]})
+                    return [ingested, *(item.path for item in owned)]
+
+                ingest_paths = run_stage("ingest", ingest_work)
             except Exception as error:
-                qa_record = {"passed": False, "reason": f"Export failed: {error}"}
-                print(f"      [ERROR] {qa_record['reason']}")
-                # The verdict is no longer backed by a delivered export: the next resume re-verifies QA and exports again.
-                _record_stage_failure(state, "qa", qa_record["reason"])
-        if qa_record.get("passed"):
-            # Terminal status is complete only once every stage and every export has been verified.
+                print(f"      [ERROR] {error}")
+                return self._empty_result(layout, started)
+            usable = _load_staged(ingest_paths[0], run_paths["assets"])
+
+            print(f"[3/7] Detecting highlights...")
             try:
-                state.mark_complete()
-            except RunStateError as error:
-                qa_record = {"passed": False, "reason": f"Run state is not complete: {error}"}
-                print(f"      [ERROR] {qa_record['reason']}")
+                def highlights_work():
+                    saved = []
+                    for staged in usable:
+                        source = staged.clip
+                        highlights = detect_highlights_from_audio(
+                            staged.path,
+                            source.clip_id,
+                            min_duration=float(_cfg(self.config, "clipnova_min_highlight_duration", 15.0)),
+                            max_duration=float(_cfg(self.config, "clipnova_max_highlight_duration", 30.0)),
+                            max_highlights=int(_cfg(self.config, "clipnova_max_highlights", 1)),
+                        )
+                        if not highlights:
+                            highlights = [HighlightWindow(clip_id=source.clip_id, start=0.0, end=0.0, energy_score=0.0)]
+                        target = run_paths["scripts"] / f"{source.clip_id}_highlights.json"
+                        save_highlight_windows(highlights, target)
+                        saved.append(target)
+                    return saved
 
-        total_time = time.time() - started
-        print()
-        print("+" + "-" * 50 + "+")
-        print(f"  {'Complete' if qa_record.get('passed') else 'Failed'} in {total_time:.1f}s  |  {rendered} clip(s) rendered")
-        print("  Output: " + str(run_dir))
-        print("+" + "-" * 50 + "+")
-        print()
+                highlight_paths = run_stage("highlights", highlights_work)
+            except Exception as error:
+                print(f"      [ERROR] {error}")
+                return self._empty_result(layout, started)
+            highlight_windows = {
+                staged.clip.clip_id: load_highlight_windows(path) for staged, path in zip(usable, highlight_paths)
+            }
+            total_highlights = sum(len(windows) for windows in highlight_windows.values())
 
-        return ClipNovaRunResult(
-            run_id=self.run_id,
-            manifest_path=run_dir / MANIFEST_FILENAME,
-            ingested=len(usable),
-            downloaded=sum(1 for s in sources if s.needs_download),
-            highlights=total_highlights,
-            commentary=total_commentary,
-            rendered=rendered,
-            reports_dir=run_paths["scripts"],
-            final_videos_dir=run_dir,
-            total_processing_time=total_time,
-            passed_qa=bool(qa_record.get("passed")),
-            status="complete" if qa_record.get("passed") else "failed",
-            reason=qa_record.get("reason", ""),
-        )
+            print(f"[4/7] Generating commentary + voiceover...")
+            try:
+                def commentary_work():
+                    if not bool(_cfg(self.config, "clipnova_enable_commentary", True)):
+                        return []
+                    produced = []
+                    for staged in usable:
+                        source = staged.clip
+                        for index, highlight in enumerate(highlight_windows[source.clip_id]):
+                            commentary = generate_commentary_script(
+                                source,
+                                highlight,
+                                energy_threshold=float(_cfg(self.config, "clipnova_highlight_energy_threshold", 1.5)),
+                                provider=str(_cfg(self.config, "clipnova_commentary_provider", "openrouter")),
+                            )
+                            commentary_path = run_paths["scripts"] / f"{source.clip_id}_{index + 1:02d}_commentary.json"
+                            save_commentary(commentary, commentary_path)
+                            voiceover_path = run_paths["scripts"] / f"{source.clip_id}_{index + 1:02d}_voiceover.mp3"
+                            print(f"      {source.clip_id}: synthesizing voiceover...")
+                            synthesize_voiceover(
+                                commentary.text,
+                                voiceover_path,
+                                voice=str(_cfg(self.config, "clipnova_commentary_voice", "en-US-ChristopherNeural")),
+                            )
+                            produced.append(commentary_path)
+                            if voiceover_path.is_file():
+                                produced.append(voiceover_path)
+                    return produced
+
+                commentary_paths = run_stage("commentary", commentary_work)
+            except Exception as error:
+                print(f"      [ERROR] {error}")
+                return self._empty_result(layout, started)
+            total_commentary = sum(1 for path in commentary_paths if path.name.endswith("_commentary.json"))
+
+            print(f"[5/7] Rendering vertical clips...")
+            required_paths = [run_dir / f"{staged.clip.clip_id}_{index + 1:02d}.mp4"
+                              for staged in usable
+                              for index, _ in enumerate(highlight_windows[staged.clip.clip_id])]
+            rendered_now: list[Path] = []
+            failure_reason = None
+            try:
+                def render_work():
+                    rendered_now.clear()
+                    for staged in usable:
+                        source = staged.clip
+                        for index, highlight in enumerate(highlight_windows[source.clip_id]):
+                            print(f"      {source.clip_id}: rendering...")
+                            voiceover_path = run_paths["scripts"] / f"{source.clip_id}_{index + 1:02d}_voiceover.mp3"
+                            if not voiceover_path.exists():
+                                voiceover_path = None
+                            out_path = run_dir / f"{source.clip_id}_{index + 1:02d}.mp4"
+                            hook_text = source.title or f"{source.clip_id} - viral moment"
+                            final = create_viral_gaming_clip(
+                                staged.path,
+                                out_path,
+                                source.clip_id,
+                                highlight=highlight,
+                                hook_text=hook_text,
+                                voiceover_path=voiceover_path,
+                                game_audio_volume=float(_cfg(self.config, "clipnova_game_audio_volume", 0.25)),
+                                voice_volume=float(_cfg(self.config, "clipnova_commentary_volume", 1.0)),
+                                max_duration=float(_cfg(self.config, "clipnova_max_clip_seconds", 30.0)),
+                                target_resolution=tuple(_cfg(self.config, "target_resolution", (1080, 1920))),
+                            )
+                            if final == staged.path:
+                                raise RuntimeError(f"Render failed for {out_path.name}")
+                            if Path(final) != out_path or not out_path.is_file():
+                                raise RuntimeError(f"Render incomplete for {out_path.name}")
+                            rendered_now.append(out_path)
+                            record_used_clip(self.content_root, source)
+                    return list(rendered_now)
+
+                rendered = len(run_stage("render", render_work))
+            except Exception as error:
+                rendered = len(rendered_now)
+                failure_reason = f"render: {error}"
+                print(f"      [ERROR] {error}")
+
+            print(f"[6/7] Packaging output...")
+            meta_generator = ViralMetadataGenerator()
+            try:
+                def package_work():
+                    artifacts: list[Path] = []
+                    wrote_post_metadata = False
+                    for staged in usable:
+                        source = staged.clip
+                        for index, highlight in enumerate(highlight_windows[source.clip_id]):
+                            out_path = run_dir / f"{source.clip_id}_{index + 1:02d}.mp4"
+                            if not out_path.exists():
+                                continue
+                            metadata: ClipMetadata = meta_generator.generate_metadata(
+                                clip_id=out_path.stem,
+                                clip_source=source,
+                                highlights=[highlight],
+                            )
+                            metadata_json = run_paths["scripts"] / f"{out_path.stem}_metadata.json"
+                            save_metadata(metadata, metadata_json)
+                            metadata_txt = run_dir / f"{out_path.stem}_metadata.txt"
+                            save_metadata_text(metadata, metadata_txt)
+                            report_json = run_paths["scripts"] / f"{out_path.stem}_report.json"
+                            write_clip_report(report_json, source=source, clip_path=out_path, highlight=highlight, metadata=metadata)
+                            thumbnail = run_dir / f"{out_path.stem}_thumbnail.jpg"
+                            variants = []
+                            if extract_clip_thumbnail(out_path, thumbnail):
+                                variants = generate_thumbnail_variants(thumbnail, run_dir, out_path.stem)
+                            _write_post_metadata(run_dir, metadata, out_path, thumbnail)
+                            wrote_post_metadata = True
+                            artifacts += [metadata_json, metadata_txt, report_json, *variants]
+                            if thumbnail.is_file():
+                                artifacts.append(thumbnail)
+                    if wrote_post_metadata:
+                        artifacts.append(run_dir / "post_metadata.json")
+                    return artifacts
+
+                run_stage("package", package_work)
+            except Exception as error:
+                failure_reason = failure_reason or f"package: {error}"
+                print(f"      [ERROR] {error}")
+
+            print(f"[7/7] Validating output...")
+            # A verified QA stage is restored from the bytes kept above; the stage check then reuses it.
+            if failure_reason is None and qa_raw is not None and state.can_resume_stage("package"):
+                qa_path.write_bytes(qa_raw)
+
+            def qa_work():
+                results = []
+                for path in required_paths:
+                    def checked_gate(ctx):
+                        before = _sha256(path)
+                        result = clipnova_gate(ctx)
+                        after = _sha256(path)
+                        if before != after:
+                            raise RuntimeError(f"Video changed during QA: {path}")
+                        # Cover and metadata are part of the package: validated and recorded here, before finalize.
+                        deliverables = clipnova_deliverables(path)
+                        return GateResult(result.gate_id, result.status, result.message,
+                                          {**result.evidence, "path": str(path), "sha256": after,
+                                           "deliverables": deliverables}, result.blocks_publish)
+                    context = GateContext(self.run_id, "clipnova", run_dir, path, {
+                        "validator": validate_clipnova_output,
+                        "max_duration": float(_cfg(self.config, "clipnova_max_clip_seconds", 30.0)),
+                        "target_resolution": tuple(_cfg(self.config, "target_resolution", (1080, 1920))),
+                    })
+                    gate_result = run_gates([("clipnova", checked_gate)], context).results[0]
+                    if gate_result.status == Status.ERROR:
+                        try:
+                            digest = _sha256(path)
+                        except OSError:
+                            digest = None
+                        gate_result = GateResult(gate_result.gate_id, gate_result.status, gate_result.message,
+                                                 {**gate_result.evidence, "path": str(path), "sha256": digest}, True)
+                    results.append(gate_result)
+                if failure_reason or not required_paths or rendered != len(required_paths):
+                    results.append(GateResult("render", Status.FAIL, failure_reason or "Incomplete render", {}, True))
+                report = QaReport(self.run_id, "clipnova", results, datetime.utcnow().isoformat())
+                finalize_qa_report(report, run_dir)
+                if not results or any(r.status != Status.PASS for r in results):
+                    raise _QaFailed("; ".join(r.message for r in results if r.status != Status.PASS) or "QA produced no results")
+                return [qa_path]
+
+            try:
+                run_stage("qa", qa_work)
+                qa_record = {"passed": True, "reason": "All validations passed"}
+            except _QaFailed as error:
+                qa_record = {"passed": False, "reason": str(error)}
+            except Exception as error:
+                qa_path.unlink(missing_ok=True)
+                qa_record = {"passed": False, "reason": f"QA error: {error}"}
+                print(f"      [ERROR] QA failed: {error}")
+
+            export_paths: list[str] = []
+            if qa_record.get("passed"):
+                try:
+                    report = QaReport.load(qa_path)
+                    if len(report.results) != len(required_paths):
+                        raise ValueError("QA evidence does not match required outputs")
+                    qa_attempt = state.attempt_of("qa")
+                    for path, result in zip(required_paths, report.results):
+                        if result.status != Status.PASS or result.evidence.get("path") != str(path):
+                            raise ValueError(f"Missing passing QA evidence for {path}")
+                        names = _export_folder_names(self.run_id, path.stem, qa_attempt)
+                        exported = _export_output(path, result.evidence.get("deliverables"), names)
+                        _record_export(state, path.stem, exported.name)
+                        export_paths.append(str(exported))
+                except Exception as error:
+                    qa_record = {"passed": False, "reason": f"Export failed: {error}"}
+                    print(f"      [ERROR] {qa_record['reason']}")
+                    # The verdict is no longer backed by a delivered export: the next resume re-verifies QA and exports again.
+                    _record_stage_failure(state, "qa", qa_record["reason"])
+            if qa_record.get("passed"):
+                # Terminal status is complete only once every stage and every export has been verified.
+                try:
+                    state.mark_complete()
+                except RunStateError as error:
+                    qa_record = {"passed": False, "reason": f"Run state is not complete: {error}"}
+                    print(f"      [ERROR] {qa_record['reason']}")
+
+            total_time = time.time() - started
+            print()
+            print("+" + "-" * 50 + "+")
+            print(f"  {'Complete' if qa_record.get('passed') else 'Failed'} in {total_time:.1f}s  |  {rendered} clip(s) rendered")
+            print("  Output: " + str(run_dir))
+            print("+" + "-" * 50 + "+")
+            print()
+
+            return ClipNovaRunResult(
+                run_id=self.run_id,
+                manifest_path=run_dir / MANIFEST_FILENAME,
+                ingested=len(usable),
+                downloaded=sum(1 for s in sources if s.needs_download),
+                highlights=total_highlights,
+                commentary=total_commentary,
+                rendered=rendered,
+                reports_dir=run_paths["scripts"],
+                final_videos_dir=run_dir,
+                total_processing_time=total_time,
+                passed_qa=bool(qa_record.get("passed")),
+                status="complete" if qa_record.get("passed") else "failed",
+                reason=qa_record.get("reason", ""),
+            )
 
     def _empty_result(self, layout, started, reason="") -> ClipNovaRunResult:
         run_paths = layout.ensure_run(self.run_id)

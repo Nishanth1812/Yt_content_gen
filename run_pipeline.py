@@ -17,6 +17,7 @@ from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 
+from core.run_lock import RunLocked, run_lock
 from core.constraints import CONSTRAINTS
 from core.archetypes import ARCHETYPES
 from core.config import PipelineConfig
@@ -705,11 +706,15 @@ def run_clipnova(
     """
     from pipeline.clipnova.runner import run_clipnova_complete
 
-    result = run_clipnova_complete(
-        clip_list_path=clip_list_path,
-        content_root=content_root or PipelineConfig.content_root,
-        resume_run_id=resume_run_id,
-    )
+    try:
+        result = run_clipnova_complete(
+            clip_list_path=clip_list_path,
+            content_root=content_root or PipelineConfig.content_root,
+            resume_run_id=resume_run_id,
+        )
+    except RunLocked as error:
+        print(f"[ERROR] {error}", file=sys.stderr)
+        return 1
     if result.success:
         print(f"      Output: {result.final_videos_dir}")
         return 0
@@ -1274,1468 +1279,1542 @@ def main():
         archetype_request = args.archetype or ""
     stage_started: dict[str, float] = {}
 
-    if args.resume:
-        run_paths = layout.ensure_run(run_id)
-    libraries = {"music": _library_listing(FRUIT_MUSIC_DIR), "sfx": _library_listing(FRUIT_SFX_DIR)}
-    previous_libraries = persisted_inputs.get("libraries")
-    if args.resume and isinstance(previous_libraries, dict):
-        for name in ("music", "sfx"):
-            previous = previous_libraries.get(name, {})
-            if previous.get("status") != libraries[name]["status"]:
-                print(f"      {name.upper()} library availability changed; audio will rerun")
-
-    run_label = requested_archetype or content_lane
-    run_started = time.perf_counter()
-
     try:
-        state = RunState.load_or_create(
-            run_paths["final"],
-            lane=FRUIT_LANE,
-            inputs=_fruit_global_inputs(),
-            stage_inputs=_fruit_stage_inputs(
-                content_lane=content_lane,
-                candidate_count=story_candidate_count,
-                legacy_render=legacy_render,
-                qa_strict=qa_strict,
-                archetype_request=archetype_request,
-            ),
-            roots=_fruit_roots(run_paths),
-            stage_order=FRUIT_STAGE_ORDER,
-        )
-    except RunStateError as error:
-        print(f"❌ ERROR: {error}")
-        sys.exit(1)
-    # Values a resume reads back. Written once for a new run, and carried over from a migrated one.
-    for key, value in (
-        ("content_lane", content_lane),
-        ("candidate_count", story_candidate_count),
-        ("archetype_request", archetype_request),
-        ("libraries", libraries),
-    ):
-        if key not in state.metadata:
-            state.set_metadata(key, value)
-    if state.metadata.get("libraries") != libraries:
-        state.set_metadata("libraries", libraries)
-    if persisted_archetype and not state.metadata.get("archetype_name"):
-        state.set_metadata("archetype_name", persisted_archetype)
-    running_stage: list[str] = []  # the one stage attempt this run has begun and not yet closed
-
-    def status(message: str) -> None:
-        # One greppable line per event so parallel runs can be told apart.
-        elapsed = int(time.perf_counter() - run_started)
-        print(f"[{datetime.now():%H:%M:%S}] [{run_label}] +{elapsed // 60}m{elapsed % 60:02d}s {message}")
-
-    def begin_stage(name: str) -> None:
-        stage_started[name] = time.perf_counter()
-        state.begin_stage(name)
-        running_stage[:] = [name]
-        status(f"▶ {name} started")
-
-    def finish_stage(name: str, artifacts=()) -> None:
-        duration = time.perf_counter() - stage_started.get(name, time.perf_counter())
-        status(f"✔ {name} done in {duration:.1f}s")
-        state.complete_stage(name, [Path(item) for item in artifacts])
-        running_stage.clear()
-
-    def fail_stage(name: str, error: Exception) -> None:
-        duration = time.perf_counter() - stage_started.get(name, time.perf_counter())
-        status(f"✘ {name} FAILED after {duration:.1f}s: {error}")
-        if running_stage[:1] == [name]:
-            state.fail_stage(name, f"{type(error).__name__}: {error}", error_type=type(error).__name__)
-            running_stage.clear()
-
-    def run_stage(name: str, work) -> list[Path]:
-        """Run one stage through the shared executor, with the same progress lines as the others."""
-        started = time.perf_counter()
-        status(f"▶ {name} started")
-        try:
-            artifacts = execute_stage(state, name, work)
-        except BaseException as error:
-            status(f"✘ {name} FAILED after {time.perf_counter() - started:.1f}s: {error}")
-            raise
-        status(f"✔ {name} done in {time.perf_counter() - started:.1f}s")
-        return artifacts
-
-    print_banner()
-    
-    # Step 1: Load configuration
-    print("[1/8] 📋 Loading configuration...")
-    print("      Mode: SHORTS")
-    print(f"      Content lane: {content_lane}")
-    print(f"      Max words: {constraints.max_word_count}")
-    print(f"      AI Provider: {config.ai_provider}")
-    print(f"      Story candidates: {story_candidate_count}")
-    configured_tts_provider = str(
-        getattr(config, "tts_provider", "openrouter") or "openrouter"
-    ).strip().lower()
-    configured_tts_label = {
-        "openrouter": "Fish Audio via OpenRouter",
-        "chatterbox": "Chatterbox (explicit)",
-        "edge-tts": "Edge-TTS",
-    }.get(configured_tts_provider, configured_tts_provider)
-    print(f"      TTS Provider: {configured_tts_label}")
-    print(f"      Multi-asset editing: {'Enabled' if config.use_multi_asset_editing else 'Disabled'}")
-    print(
-        "      Video encoding: "
-        + ("Hardware auto-detect" if config.use_hardware_encoder else "CPU libx264")
-    )
-    try:
-        from core.api_keys import provider_key_status
-        from core.model_config import (
-            GEMINI_FALLBACK_MODEL,
-            OPENROUTER_FALLBACK_MODEL,
-            OPENROUTER_FALLBACK_MODEL_2,
-            OPENROUTER_MODEL,
-        )
-
-        key_status = provider_key_status()
-        print(
-            "      Text route: "
-            f"OpenRouter/{OPENROUTER_MODEL} → "
-            f"OpenRouter/{OPENROUTER_FALLBACK_MODEL} → "
-            f"OpenRouter/{OPENROUTER_FALLBACK_MODEL_2} → "
-            f"Google/{GEMINI_FALLBACK_MODEL}"
-        )
-        print(
-            "      AI keys: "
-            f"OpenRouter={'yes' if key_status['openrouter']['configured'] else 'no'} "
-            f"({key_status['openrouter']['count']}), "
-            f"Gemini fallback={'yes' if key_status['gemini']['configured'] else 'no'} "
-            f"({key_status['gemini']['count']}), "
-            f"Groq={'yes' if key_status['groq']['configured'] else 'no'} "
-            f"({key_status['groq']['count']})"
-        )
-        if not key_status['openrouter']['configured'] and key_status['gemini']['configured']:
-            print("      OpenRouter key missing — direct Gemini fallback will be used")
-        elif not key_status['openrouter']['configured'] and not key_status['gemini']['configured']:
-            print("      Warning: Neither OpenRouter nor Gemini key is configured")
-    except Exception as error:
-        print(f"      Warning: Could not inspect AI key configuration: {error}")
-    print(f"      Run ID: {run_id}")
-    
-    # Step 2: Search trending topics across ALL YouTube Shorts — this drives content direction.
-    # Steps 2 and 3 are one durable stage: the topics and the archetype they lead to are recorded
-    # together, so a resume reuses the same archetype without repeating the search.
-    trends_path = run_paths["scripts"] / "trends.json"
-    print("\n[2/8] 🔥 Scanning trending topics across YouTube Shorts...")
-    selected_trend = None
-    trending_topics = []
-    archetype = None
-    trends_reused = _stage_is_reusable(state, "trends")
-    if trends_reused:
-        from pipeline.trending_searcher import TrendingTopic
-
-        trend_record = json.loads(trends_path.read_text(encoding="utf-8"))
-        recorded_archetype = str(trend_record.get("archetype_name", ""))
-        if archetype_was_explicit and args.archetype.casefold() != recorded_archetype.casefold():
-            # Refused before the reuse is recorded, so a refused resume writes nothing.
-            print(
-                f"❌ ERROR: Resume archetype '{recorded_archetype}' conflicts with "
-                f"explicit --archetype '{args.archetype}'"
-            )
-            raise SystemExit(2)
-        _reuse_stage(state, "trends")
-        trending_topics = [TrendingTopic(**item) for item in trend_record.get("topics", [])]
-        if trending_topics:
-            selected_trend = trending_topics[0]
-        print(f"      Reused {len(trending_topics)} persisted trend topics")
-        archetype = _archetype_named(recorded_archetype)
-        if archetype is None:
-            print(f"      ❌ ERROR: Recorded archetype '{recorded_archetype}' is not configured")
-            sys.exit(1)
-        print(f"      Reused archetype: {archetype.name}")
-    else:
-        def _trends_work() -> list[Path]:
-            nonlocal selected_trend, trending_topics, archetype
-            if content_lane == "surreal" and not args.resume:
-                print("      Surreal lane: skipping mandatory trend lock; using original fictional concepts")
-            else:
-                try:
-                    from pipeline.trending_searcher import search_trending_topics
-                    trending_topics = search_trending_topics(provider="gemini")
-                    if trending_topics:
-                        print(f"      Top trending topics right now:")
-                        for i, t in enumerate(trending_topics, 1):
-                            print(f"        #{i} [{t.suggested_category}] {t.topic}")
-                            if t.reason:
-                                print(f"           ↳ {t.reason}")
-                        selected_trend = trending_topics[0]
-                        print(f"      → Selected: \"{selected_trend.topic}\" ({selected_trend.suggested_category})")
-                    else:
-                        print("      No trending data available — using random selection.")
-                except Exception as e:
-                    print(f"      Trending search unavailable: {e}")
-            # Step 3: Select archetype — driven by trending topic's suggested category
-            print("\n[3/8] 🎭 Selecting story archetype...")
-            if requested_archetype:
-                matches = [item for item in ARCHETYPES if item.name.lower() == requested_archetype.lower()]
-                if not matches:
-                    print(f"      ❌ ERROR: Unknown archetype '{requested_archetype}'")
-                    print(f"      Available: {', '.join(item.name for item in ARCHETYPES)}")
-                    sys.exit(1)
-                archetype = matches[0]
-            elif args.resume and persisted_archetype:
-                matches = [
-                    item
-                    for item in ARCHETYPES
-                    if item.name.lower() == persisted_archetype.lower()
-                ]
-                archetype = matches[0] if matches else random.choice(ARCHETYPES)
-                print(f"      Reused archetype: {archetype.name}")
-            elif content_lane == "surreal":
-                surreal_matches = [a for a in ARCHETYPES if a.content_category in {"surreal", "fruit_animated"}]
-                if not surreal_matches:
-                    print("      ❌ ERROR: Surreal content lane is not configured")
-                    sys.exit(1)
-                archetype = surreal_matches[0]
-                print(f"      Content lane \"surreal\" → archetype: {archetype.name}")
-            elif selected_trend:
-                category = selected_trend.suggested_category
-                matches = [a for a in ARCHETYPES if a.content_category == category]
-                if matches:
-                    archetype = matches[0]
-                    print(f"      Trending category \"{category}\" → archetype: {archetype.name}")
-                else:
-                    archetype = random.choice(ARCHETYPES)
-                    print(f"      No archetype for \"{category}\", random: {archetype.name}")
-            else:
-                archetype = random.choice(ARCHETYPES)
-                print(f"      Random: {archetype.name}")
-            print(f"      Theme: {archetype.description}")
-            trend_mode = "optional_spark_only" if content_lane == "surreal" and not args.resume else "search"
-            atomic_write_json(
-                trends_path,
-                {
-                    "mode": trend_mode,
-                    "topic_count": len(trending_topics),
-                    "topics": [
-                        {
-                            "topic": item.topic,
-                            "reason": item.reason,
-                            "suggested_category": item.suggested_category,
-                        }
-                        for item in trending_topics
-                    ],
-                    "archetype_name": archetype.name,
-                    "content_lane": content_lane,
-                },
-            )
-            return [trends_path]
-
-        run_stage("trends", _trends_work)
-        state.set_metadata("archetype_name", archetype.name)
-    primary_trend = selected_trend.topic if selected_trend else None
-    # The new surreal lane uses trends only as optional research context. A
-    # mandatory trend lock would pull the generator back toward generic
-    # commentary and make the fictional animated world inconsistent.
-    if content_lane == "surreal":
-        primary_trend = None
-    if primary_trend:
-        print(f"      Trend lock: every candidate must center on \"{primary_trend}\"")
-
-    if archetype.content_category in {"surreal", "fruit_animated"}:
-        primary_trend = None
-        trending_topics = []
-    
-    # Step 4: Generate story candidates, score them, and keep the strongest.
-    print("\n[4/8] 📝 Generating and scoring story candidates...")
-    selected_script_path = run_paths["scripts"] / "selected_script.json"
-    scripts_reusable = _stage_is_reusable(state, "scripts")
-    resume_scripts = bool(scripts_reusable and selected_script_path.exists())
-    if resume_scripts:
-        try:
-            resume_script_data = json.loads(
-                selected_script_path.read_text(encoding="utf-8")
-            )
-            story_candidates = [
-                deserialize_story(resume_script_data["selected"])
-            ]
-            _reuse_stage(state, "scripts")
-            print("      Reused validated script artifact; skipping story API calls")
-        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
-            print(f"      Script artifact invalid; regenerating: {error}")
-            resume_scripts = False
-            story_candidates = []
-    else:
-        story_candidates = []
-    if not resume_scripts:
-        begin_stage("scripts")
-
-    concept_store_paths = used_concept_paths(run_paths["scripts"], layout)
-    used_concepts = load_used_concepts(concept_store_paths)
-    story_engine_mode = "legacy-contract"
-    if resume_scripts:
-        story_engine_mode = str(
-            resume_script_data.get("story_engine", story_engine_mode)
-            or story_engine_mode
-        )
-    rejected_candidates: list[dict] = []
-
-    formatted_topics = [
-        f"{t.topic} — {t.reason}" for t in trending_topics
-    ] if trending_topics else None
-    if content_lane == "surreal":
-        # Preserve the research artifact, but do not pass live trend topics as
-        # mandatory candidate assignments to the fictional story lane.
-        formatted_topics = None
-    from pipeline.ai_story_generator import build_candidate_trend_plan
-
-    candidate_trends = build_candidate_trend_plan(
-        formatted_topics,
-        primary_trend,
-        story_candidate_count,
-    )
-    if candidate_trends:
-        print(
-            "      Trend idea assignments: "
-            + "; ".join(
-                f"#{index + 1} {trend}"
-                for index, trend in enumerate(candidate_trends)
-            )
-        )
-
-    if config.use_ai_stories and not resume_scripts:
-        print(f"      Using AI generation ({config.ai_provider.upper()})...")
-        # The research engine is the primary writer: one LLM call per candidate,
-        # hard-gated, then converted to the pipeline's StoryOutput contract.
-        try:
-            engine_stories, engine_rejected = generate_story_engine_candidates(
-                archetype,
-                constraints,
-                candidate_trends or ([primary_trend] if primary_trend else []),
-                story_candidate_count,
-                config.ai_provider,
-                used_concepts=used_concepts,
-            )
-        except Exception as engine_error:  # noqa: BLE001 - fallback must stay reachable
-            engine_stories, engine_rejected = [], []
-            print(f"      Warning: Story engine unavailable: {engine_error}")
-
-        rejected_candidates.extend(engine_rejected)
-        if engine_stories:
-            story_candidates = engine_stories
-            story_engine_mode = "research-engine"
-            print(
-                f"      Research engine: {len(engine_stories)} contract candidate(s) "
-                f"passed the hard gates"
-            )
-            if engine_rejected:
-                print(f"      Research engine rejected {len(engine_rejected)} candidate(s)")
-        else:
-            reason = (
-                engine_rejected[0]["reason"]
-                if engine_rejected
-                else "no parseable contract returned"
-            )
-            print(f"      Research engine produced no usable story ({reason}); using legacy writer")
-            from pipeline.ai_story_generator import batch_generate_stories
-
-            story_candidates = batch_generate_stories(
-                archetype, constraints,
-                provider=config.ai_provider,
-                trending_topics=formatted_topics,
-                count=story_candidate_count,
-                primary_trend=primary_trend,
-                candidate_trends=candidate_trends,
-            )
-
-            if not story_candidates and not config.ai_fallback_to_templates:
-                print("      ❌ ERROR: Story generation failed")
+        with run_lock(run_paths["final"]):
+            if args.resume and not ((run_paths["final"] / MANIFEST_FILENAME).is_file() or (run_paths["final"] / LEGACY_MANIFEST_FILENAME).is_file()):
+                print(f"❌ ERROR: Manifest not found for run '{args.resume}'")
+                raise SystemExit(1)
+            try:
+                persisted_inputs = _persisted_fruit_inputs(run_paths["final"]) if args.resume else {}
+            except RunStateError as error:
+                print(f"❌ ERROR: {error}")
                 sys.exit(1)
-
-    if not story_candidates:
-        print("      Falling back to template candidates...")
-        from pipeline.dynamic_story_generator import generate_dynamic_story
-        for index in range(story_candidate_count):
-            story_candidates.append(
-                generate_dynamic_story(
-                    archetype,
-                    constraints,
-                    trend_topic=(
-                        candidate_trends[index % len(candidate_trends)]
-                        if candidate_trends
-                        else primary_trend
-                    ),
-                )
-            )
-
-    generated_candidates = list(story_candidates)
-    candidate_quality: list[tuple[object, object]] = [
-        (
-            candidate,
-            validate_story_content(
-                candidate,
-                constraints,
-                required_trend=_story_trend_topic(candidate, primary_trend),
-            ),
-        )
-        for candidate in generated_candidates
-    ]
-    quality_by_id = {id(candidate): result for candidate, result in candidate_quality}
-    valid_candidates = [candidate for candidate, result in candidate_quality if result.passed]
-    rejected_candidates.extend(
-        {
-            "rank": len(rejected_candidates) + index,
-            "hook": candidate.hook_line,
-            "reason": result.reason,
-        }
-        for index, (candidate, result) in enumerate(candidate_quality, start=1)
-        if not result.passed
-    )
-
-    if valid_candidates:
-        story_candidates = valid_candidates
-    elif getattr(config, "strict_content_validation", True):
-        # A provider can return a polished-looking but unsafe contract. Try
-        # deterministic templates once before stopping the run, so a transient
-        # model failure does not waste the whole production cycle.
-        from pipeline.dynamic_story_generator import generate_dynamic_story
-        fallback_candidates = [
-            generate_dynamic_story(
-                archetype,
-                constraints,
-                trend_topic=(
-                    candidate_trends[index % len(candidate_trends)]
-                    if candidate_trends
-                    else primary_trend
-                ),
-            )
-            for index in range(story_candidate_count)
-        ]
-        fallback_quality = [
-            (
-                candidate,
-                validate_story_content(
-                    candidate,
-                    constraints,
-                    required_trend=_story_trend_topic(candidate, primary_trend),
-                ),
-            )
-            for candidate in fallback_candidates
-        ]
-        quality_by_id.update({id(candidate): result for candidate, result in fallback_quality})
-        valid_candidates = [candidate for candidate, result in fallback_quality if result.passed]
-        rejected_candidates.extend(
-            {
-                "rank": len(generated_candidates) + index,
-                "hook": candidate.hook_line,
-                "reason": result.reason,
-            }
-            for index, (candidate, result) in enumerate(fallback_quality, start=1)
-            if not result.passed
-        )
-        if not valid_candidates:
-            reason = rejected_candidates[0]["reason"] if rejected_candidates else "no valid candidates"
-            error = RuntimeError(f"No candidate passed content quality gates: {reason}")
-            fail_stage("scripts", error)
-            print(f"      ❌ ERROR: {error}")
-            sys.exit(1)
-        story_candidates = valid_candidates
-        print("      AI candidates failed content gates; using validated templates.")
-    else:
-        print("      Warning: No candidate passed content gates; continuing because strict validation is disabled.")
-
-    if rejected_candidates:
-        print(f"      Rejected {len(rejected_candidates)} candidate(s) before scoring.")
-
-    story, viral_audit, scored_candidates = select_best_story(
-        story_candidates,
-        constraints,
-        required_trend=primary_trend,
-    )
-    story, viral_audit, scored_candidates = _reselect_with_craft_tiebreak(
-        scored_candidates
-    )
-    from pipeline.performance_plan import ensure_performance_plan
-    ensure_performance_plan(story)
-    selected_story_trend = _story_trend_topic(story, primary_trend)
-    print("      Candidate scores:")
-    for index, (_, audit) in enumerate(scored_candidates, start=1):
-        print(f"        #{index}: {audit.score:.1f}/100 ({audit.grade})")
-
-    minimum_score = max(
-        float(getattr(config, "minimum_viral_score", 0.0)),
-        float(getattr(constraints, "minimum_viral_score", 0.0)),
-    )
-    if viral_audit.score < minimum_score:
-        print(
-            f"      Warning: Best candidate scored {viral_audit.score:.1f}, "
-            f"below target {minimum_score:.1f}. Continuing with best available."
-        )
-    else:
-        print(f"      ✓ Selected best candidate ({viral_audit.score:.1f}/100, grade {viral_audit.grade})")
-
-    print(f"      Hook: \"{story.hook_line}\"")
-    print(f"      Category: {story.content_category}")
-    print(f"      Mood: {story.mood}")
-    print(f"      Duration: {story.duration_seconds:.1f}s")
-    print(f"      Word count: {len(story.voice_script.split())}")
-    print(f"      Subtitle segments: {len(story.subtitle_script)}")
-    if viral_audit.risks:
-        print(f"      Top risk: {viral_audit.risks[0]}")
-
-    content_quality = validate_story_content(
-        story,
-        constraints,
-        required_trend=selected_story_trend,
-    )
-    if content_quality.passed:
-        print(f"      Content quality: PASSED ✓")
-    elif getattr(config, "strict_content_validation", True):
-        error = RuntimeError(f"Content quality gate failed: {content_quality.reason}")
-        fail_stage("scripts", error)
-        print(f"      ❌ ERROR: {error}")
-        sys.exit(1)
-    else:
-        print(f"      Content quality: WARNING - {content_quality.reason}")
-    
-    # Display six-stage blueprint
-    blueprint = getattr(story, "blueprint", None)
-    if blueprint and blueprint.is_complete():
-        print(f"\n      📋 Six-Stage Blueprint:")
-        stage_icons = {"declare": "🎯", "assess": "🔍", "isolate": "❗", "process": "⚙️", "build": "🔥", "reveal": "💡"}
-        for stage_name, text in blueprint.to_stage_list():
-            icon = stage_icons.get(stage_name, "•")
-            display = text[:70] + "..." if len(text) > 70 else text
-            print(f"        {icon} {stage_name.upper()}: {display}")
-        if blueprint.comment_bait:
-            print(f"        💬 Comment bait: {blueprint.comment_bait[:70]}")
-        if blueprint.loop_trigger:
-            print(f"        🔄 Loop trigger: {blueprint.loop_trigger[:70]}")
-
-    # Persist the content contract before any expensive media work starts.
-    if not resume_scripts:
-        remember_used_concepts(
-            [getattr(story, "concept", "")], concept_store_paths
-        )
-    script_payload = {
-        "run_id": run_id,
-        "selected": serialize_story(story),
-        "viral_audit": viral_audit.to_dict(),
-        "content_quality": {
-            "passed": content_quality.passed,
-            "reason": content_quality.reason,
-        },
-        "rejected_candidates": rejected_candidates,
-        "candidate_count": len(story_candidates),
-        "trend_topic": selected_story_trend,
-        "trend_idea_bank": candidate_trends,
-        "story_engine": story_engine_mode,
-    }
-    performance_plan = getattr(story, "performance_plan", None)
-    if not resume_scripts:
-        atomic_write_json(run_paths["scripts"] / "selected_script.json", script_payload)
-        if performance_plan is not None:
-            atomic_write_json(
-                run_paths["scripts"] / "performance_plan.json",
-                performance_plan.to_dict(),
-            )
-        atomic_write_json(
-            run_paths["scripts"] / "candidates.json",
-            {
-                "candidates": [
-                    {
-                        "rank": index,
-                        "trend_topic": _story_trend_topic(candidate, primary_trend),
-                        "hook": candidate.hook_line,
-                        "script": candidate.voice_script,
-                        "audit": audit.to_dict(),
-                        "content_quality": {
-                            "passed": quality_by_id[id(candidate)].passed,
-                            "reason": quality_by_id[id(candidate)].reason,
-                        },
-                    }
-                    for index, (candidate, audit) in enumerate(scored_candidates, start=1)
-                ],
-                "trend_idea_bank": candidate_trends,
-            },
-        )
-        try:
-            from pipeline.ai_story_generator import (
-                BATCH_PROMPT_SUFFIX,
-                VIRAL_SHORTS_SYSTEM_PROMPT,
-                _build_generation_prompt,
-            )
-            prompt_snapshot = (
-                "SYSTEM PROMPT\n===============\n"
-                f"{VIRAL_SHORTS_SYSTEM_PROMPT}\n\n"
-                "USER PROMPT\n============\n"
-                f"{_build_generation_prompt(archetype, constraints, formatted_topics, primary_trend=primary_trend, candidate_trends=candidate_trends)}\n\n"
-                "BATCH INSTRUCTIONS\n===================\n"
-                f"{BATCH_PROMPT_SUFFIX}\n"
-            )
-        except Exception as prompt_error:
-            prompt_snapshot = f"Prompt snapshot unavailable: {prompt_error}\n"
-        atomic_write_text(run_paths["scripts"] / "prompt_snapshot.txt", prompt_snapshot)
-    if blueprint.emotional_hook_type:
-        print(f"        🧠 Emotional hook: {blueprint.emotional_hook_type}")
-    if not resume_scripts:
-        finish_stage(
-            "scripts",
-            [
-                selected_script_path,
-                run_paths["scripts"] / "candidates.json",
-                run_paths["scripts"] / "prompt_snapshot.txt",
-                *([run_paths["scripts"] / "performance_plan.json"] if performance_plan is not None else []),
-            ],
-        )
-    # Kick off visual asset download in the background while metadata and audio render. It starts
-    # only when the assets stage will not be reused; step 7 runs the fetch itself when it is absent.
-    is_surreal_lane = getattr(story, "visual_mode", "stock") in {"surreal_dreamscape", "animated_fruit"}
-    assets_intact = state.has_stage("assets") and state.stage_is_intact("assets")
-    visual_future: Future = None
-    if config.use_multi_asset_editing and not is_surreal_lane and not assets_intact:
-        from concurrent.futures import ThreadPoolExecutor
-        visual_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="visual-fetch")
-        visual_future = visual_pool.submit(
-            get_visual_clips,
-            archetype.name,
-            story.voice_script,
-            story.duration_seconds,
-            config.use_multi_asset_editing,
-            story,
-            selected_story_trend,
-            run_paths["assets"],
-            run_id=run_id,
-            bake_captions=legacy_render,
-        )
-        print("      Visual asset download started in background...")
-
-    # Steps 5 and 6: metadata and narration are one durable stage. Metadata is written before the
-    # narration starts, as before; the stage's artifacts are the narration, its measured record and
-    # the metadata cache. The shared executor records a failure from any step, metadata included.
-    from pipeline.metadata_generator import get_metadata
-    from pipeline.audio.timeline import AudioTimeline
-    audio_sidecar = run_paths["assets"] / "audio.json"
-    metadata_cache_path = run_paths["scripts"] / "metadata.json"
-    audio_record = _reusable_audio(state, run_paths, audio_sidecar, metadata_cache_path)
-    if audio_record is not None:
-        _reuse_stage(state, "audio")
-        audio_artifact = audio_record["artifact"]
-        metadata = audio_record["metadata"]
-        audio_path = audio_record["audio_path"]
-        audio_duration = float(audio_artifact.get("duration_seconds", story.duration_seconds))
-        audio_stages = dict(audio_artifact)
-        audio_stages.update({"cache_hit": True, "resumed": True})
-        audio_timeline = AudioTimeline.from_dict(audio_artifact.get("audio_timeline"))
-        print("      Reused persisted metadata")
-        print(f"      Reused rendered audio: {audio_path.name}")
-        _apply_audio_timing(story, audio_duration, audio_timeline)
-    else:
-        if _stage_is_reusable(state, "audio"):
-            # Recorded, but its metadata cache or narration no longer loads: the stage starts again.
-            state.begin_stage("audio")
-        metadata = audio_path = audio_duration = audio_timeline = None
-        audio_stages = {}
-
-        def _audio_work() -> list[Path]:
-            nonlocal metadata, audio_path, audio_duration, audio_stages, audio_timeline
-            print("\n[5/8] 🏷️ Generating viral metadata...")
-            metadata = get_metadata(story, archetype.name, use_llm=config.use_ai_stories)
-
-            # Optional title-only retry if template metadata won and AI is available.
-            if config.use_ai_stories and not metadata.title:
+            if args.resume and args.candidates is None:
                 try:
-                    from pipeline.ai_story_generator import AIMetadataGenerator, AIConfig
-                    ai_meta = AIMetadataGenerator(AIConfig(provider=config.ai_provider))
-                    ai_title = ai_meta.generate_title(story.voice_script, archetype.name)
-                    if ai_title:
-                        metadata.title = ai_title
-                        print(f"      ✓ AI-enhanced title")
-                except Exception:
+                    story_candidate_count = max(
+                        1,
+                        int(persisted_inputs.get("candidate_count", story_candidate_count)),
+                    )
+                except (TypeError, ValueError):
                     pass
-
-            atomic_write_json(
-                metadata_cache_path,
-                {
-                    "title": metadata.title,
-                    "description": metadata.description,
-                    "tags": metadata.tags,
-                    "category": metadata.category,
-                },
-            )
-
-            print(f"      Title: \"{metadata.title}\"")
-            print(f"      Tags: {len(metadata.tags)} tags generated")
-
-            print("\n[6/8] 🎙️ Generating premium audio...")
-            from pipeline.audio.processor import process_audio
-            print(f"      Using unified audio pipeline ({configured_tts_label})...")
-            audio_path_str, audio_duration, audio_stages = process_audio(
-                story.voice_script,
-                archetype.name,
-                story.duration_seconds,
-                config=config,
-                music_mood=getattr(story, "music_mood", getattr(archetype, "music_mood", "tense")),
-                output_dir=str(run_paths["assets"]),
-                performance_plan=getattr(story, "performance_plan", None),
-            )
-            audio_timeline = AudioTimeline.from_dict(audio_stages.get("audio_timeline"))
-            if not audio_path_str:
-                raise RuntimeError("Audio generation produced no output file")
-            audio_path = Path(audio_path_str)
-            _apply_audio_timing(story, audio_duration, audio_timeline)
-            atomic_write_json(
-                audio_sidecar,
-                {
-                    "path": _stored_audio_path(audio_path, run_paths["assets"]),
-                    "duration_seconds": audio_duration,
-                    **audio_stages,
-                },
-            )
-            return [audio_path, audio_sidecar, metadata_cache_path]
-
-        try:
-            run_stage("audio", _audio_work)
-        except Exception as e:
-            print(f"      ❌ ERROR: Failed to generate audio: {e}")
-            import traceback
-            traceback.print_exc()
-            sys.exit(1)
-
-    tts_provider_used = str(
-        audio_stages.get("tts_provider") or configured_tts_provider
-    ).strip().lower()
-    print(f"      Audio: {audio_path.name} ({audio_duration:.1f}s)")
-    print(
-        "      Stages: " + ", ".join(
-            f"{k}={'on' if v else 'off'}" for k, v in audio_stages.items()
-        )
-    )
-
-    # Step 6b: measured captions. The legacy renderers bake their own captions,
-    # so this stage only runs for the shot-plan lane.
-    caption_artifact = None
-    ass_path = run_paths["assets"] / "captions.ass"
-    caption_sidecar = run_paths["assets"] / "captions.json"
-    if not legacy_render:
-        if _stage_is_reusable(state, "captions") and caption_sidecar.is_file():
-            _reuse_stage(state, "captions")
-            caption_artifact = json.loads(caption_sidecar.read_text(encoding="utf-8"))
-            caption_artifact["captions"] = [tuple(item) for item in caption_artifact["captions"]]
-            print(f"      Reused measured captions: {ass_path.name}")
-        else:
-            begin_stage("captions")
-            try:
-                caption_artifact = build_caption_artifact(
-                    story,
-                    audio_stages.get("alignment"),
-                    theme,
-                    ass_path,
-                )
-                if not caption_artifact["measured"]:
-                    print(
-                        "      Warning: no measured word alignment; caption timings "
-                        "estimated from the subtitle script"
-                    )
-                print(
-                    f"      Captions: {caption_artifact['caption_count']} card(s) "
-                    f"→ {ass_path.name} (hook ends {caption_artifact['hook_end']:.2f}s)"
-                )
-                # The cards are only needed to write the ASS track; the record keeps the rest.
-                atomic_write_json(
-                    caption_sidecar,
-                    {key: value for key, value in caption_artifact.items() if key != "cards"},
-                )
-                finish_stage("captions", [ass_path, caption_sidecar])
-            except Exception as caption_error:
-                fail_stage("captions", caption_error)
-                print(f"      ❌ ERROR: Caption build failed: {caption_error}")
-                sys.exit(1)
-
-    if audio_duration > constraints.max_duration:
-        print(f"      ❌ ERROR: Narration is {audio_duration:.1f}s; maximum is {constraints.max_duration}s")
-        sys.exit(1)
-
-    if legacy_render and not _stage_is_reusable(state, "captions"):
-        state.begin_stage("captions")
-        state.complete_stage("captions", [])
-
-    # Step 7: Assemble video (with advanced multi-asset editing)
-    print("\n[7/8] 🎬 Assembling cinematic video...")
-    shot_plan = None
-    width, height = tuple(getattr(config, "target_resolution", (1080, 1920)))
-    fps = int(getattr(config, "target_fps", 30))
-    try:
-        assets_sidecar = run_paths["assets"] / "assets.json"
-        if _stage_is_reusable(state, "assets") and assets_sidecar.is_file():
-            _reuse_stage(state, "assets")
-            if visual_future is not None:  # cannot normally happen: the prefetch is skipped when reusable
-                visual_future.cancel()
-                visual_pool.shutdown(wait=False)
-            visual_result, is_multi_asset = deserialize_visual_result(
-                json.loads(assets_sidecar.read_text(encoding="utf-8"))
-            )
-            print("      Reusing persisted visual asset selection")
-        else:
-            begin_stage("assets")
-            # Get visual assets (join the background fetch if it was started)
-            if visual_future is not None:
-                visual_result, is_multi_asset = visual_future.result()
-                visual_pool.shutdown(wait=True)
-            else:
-                visual_result, is_multi_asset = get_visual_clips(
-                    archetype.name,
-                    story.voice_script,
-                    story.duration_seconds,
-                    use_multi_asset=config.use_multi_asset_editing,
-                    story=story,
-                    trend_topic=selected_story_trend,
-                    output_dir=run_paths["assets"],
-                    audio_timeline=audio_timeline,
-                    run_id=run_id,
-                    bake_captions=legacy_render,
-                )
-            # Shared library clips are copied into the run, so every recorded visual is run-owned.
-            visual_result = _run_owned_visuals(
-                visual_result, is_multi_asset, run_paths["assets"], _fruit_roots(run_paths)
-            )
-            atomic_write_json(assets_sidecar, serialize_visual_result(visual_result, is_multi_asset))
-            finish_stage(
-                "assets",
-                [*asset_paths_from_visual_result(visual_result, is_multi_asset), assets_sidecar],
-            )
-
-        edit_timeline = None
-        if is_multi_asset and audio_timeline is not None:
-            try:
-                from pipeline.edit_timeline import build_edit_timeline
-
-                asset_paths = [
-                    getattr(asset, "path", asset)
-                    for asset in (visual_result or [])
-                ]
-                edit_timeline = build_edit_timeline(
-                    story,
-                    audio_timeline,
-                    asset_paths,
-                )
-                print(f"      Edit timeline: {len(edit_timeline.beats)} measured beats")
-            except (TypeError, ValueError) as timeline_error:
-                print(f"      Warning: Beat edit timeline skipped: {timeline_error}")
-
-        # Create output paths
-        safe_title = "".join(c for c in metadata.title if c.isalnum() or c in (' ', '-', '_')).strip()
-        safe_title = slugify(safe_title, 50)
-        short_dir = run_paths["final"]
-        output_path = short_dir / f"{safe_title}.mp4"
-        short_id = run_id
-        render_reused = _stage_is_reusable(state, "render")
-        if render_reused:
-            output_path = _reuse_stage(state, "render")[0]  # the video is recorded first
-            print(f"      Reused rendered video: {output_path.name}")
-            persisted_plan = short_dir / "shot_plan.json"
-            if persisted_plan.exists():
+            persisted_lane = str(persisted_inputs.get("content_lane", "")).strip().lower()
+            persisted_archetype = str(persisted_inputs.get("archetype_name", "")).strip()
+            # Older v2 runs may have only a readable trends artifact. Legacy runs rely solely on
+            # their manifest: absent evidence cannot authorize an explicit archetype on resume.
+            if args.resume and not persisted_archetype and (run_paths["final"] / MANIFEST_FILENAME).is_file():
                 try:
-                    from pipeline.render.shot_plan import ShotPlan
+                    peeked = RunState.peek(run_paths["final"], lane=FRUIT_LANE, roots=_fruit_roots(run_paths))
+                    if (peeked and peeked.has_stage("trends") and peeked._stage_intact("trends")
+                            and (run_paths["scripts"] / "trends.json").resolve() in
+                            [path.resolve() for path in peeked.artifact_paths("trends")]):
+                        trend_data = json.loads((run_paths["scripts"] / "trends.json").read_text(encoding="utf-8"))
+                        persisted_archetype = str(trend_data.get("archetype_name", "")).strip()
+                except (OSError, ValueError, TypeError, AttributeError, RunStateError):
+                    pass
+            lane_was_explicit = bool(getattr(args, "_content_lane_explicit", False))
+            archetype_was_explicit = bool(getattr(args, "_archetype_explicit", False))
 
-                    shot_plan = ShotPlan.from_dict(
-                        json.loads(persisted_plan.read_text(encoding="utf-8"))
-                    )
-                except (OSError, TypeError, ValueError, json.JSONDecodeError):
-                    shot_plan = None
-        else:
-            begin_stage("render")
-            ass_path = (caption_artifact or {}).get("ass_path")
-            if legacy_render:
-                if is_surreal_lane:
-                    print("      Using legacy surreal assembly (captions baked into the bed)...")
-                    from pipeline.surreal_visuals import assemble_surreal_video
-
-                    assemble_surreal_video(
-                        story,
-                        visual_result,
-                        audio_path,
-                        output_path,
-                        target_resolution=(width, height),
-                        target_fps=fps,
-                    )
-                elif is_multi_asset:
-                    # Use advanced assembler for shorts
-                    print(f"      Using multi-asset editing ({len(visual_result)} clips)...")
-                    from pipeline.advanced_visual_assembler import assemble_advanced_video
-                    assemble_advanced_video(
-                        story, visual_result, str(output_path),
-                        str(audio_path), archetype.name,
-                        edit_timeline=edit_timeline,
-                    )
-                else:
-                    # Use standard assembler
-                    print(f"      Visual: {Path(visual_result).name}...")
-                    from pipeline.visual_assembler import assemble_video
-                    assemble_video(
-                        story,
-                        visual_result,
-                        str(output_path),
-                        str(audio_path),
-                        target_resolution=(width, height),
-                        target_fps=fps,
-                    )
-            elif is_surreal_lane:
-                print("      Using direct FFmpeg surreal assembly (visual + measured audio + captions)...")
-                from pipeline.surreal_visuals import assemble_surreal_video
-
-                assemble_surreal_video(
-                    story,
-                    visual_result,
-                    audio_path,
-                    output_path,
-                    target_resolution=(width, height),
-                    target_fps=fps,
-                    ass_path=ass_path,
+            if args.resume and persisted_lane and lane_was_explicit and args.content_lane != persisted_lane:
+                print(
+                    f"❌ ERROR: Resume lane '{persisted_lane}' conflicts with "
+                    f"explicit --content-lane '{args.content_lane}'"
                 )
-                shot_plan = build_production_shot_plan(
-                    story,
-                    audio_stages.get("alignment"),
-                    [visual_result],
-                    story.duration_seconds,
-                    width=width,
-                    height=height,
-                    fps=fps,
-                    theme=theme,
-                    sequential_asset=True,
+                raise SystemExit(2)
+            if args.resume and archetype_was_explicit and not persisted_archetype:
+                print("❌ ERROR: Archetype cannot be verified; start a new run")
+                raise SystemExit(2)
+            if args.resume and persisted_archetype and archetype_was_explicit:
+                if args.archetype.casefold() != persisted_archetype.casefold():
+                    print(
+                        f"❌ ERROR: Resume archetype '{persisted_archetype}' conflicts with "
+                        f"explicit --archetype '{args.archetype}'"
+                    )
+                    raise SystemExit(2)
+
+            requested_archetype = persisted_archetype if args.resume and persisted_archetype else args.archetype
+            content_lane = persisted_lane if args.resume and persisted_lane else args.content_lane
+            if requested_archetype and not lane_was_explicit and not persisted_lane:
+                matches = [item for item in ARCHETYPES if item.name.casefold() == requested_archetype.casefold()]
+                if matches:
+                    content_lane = "surreal" if matches[0].content_category in {"surreal", "fruit_animated"} else "legacy"
+            if content_lane not in {"surreal", "legacy"}:
+                print(f"❌ ERROR: Unsupported content lane '{content_lane}'")
+                raise SystemExit(2)
+            # The archetype the run was asked for. A resume uses the recorded request, so the request is
+            # part of the trends and scripts inputs and a changed request reruns them.
+            if args.resume and "archetype_request" in persisted_inputs:
+                archetype_request = str(persisted_inputs["archetype_request"])
+            elif args.resume:
+                archetype_request = persisted_archetype
+            else:
+                archetype_request = args.archetype or ""
+            stage_started: dict[str, float] = {}
+
+            if args.resume:
+                run_paths = layout.ensure_run(run_id)
+            libraries = {"music": _library_listing(FRUIT_MUSIC_DIR), "sfx": _library_listing(FRUIT_SFX_DIR)}
+            previous_libraries = persisted_inputs.get("libraries")
+            if args.resume and isinstance(previous_libraries, dict):
+                for name in ("music", "sfx"):
+                    previous = previous_libraries.get(name, {})
+                    if previous.get("status") != libraries[name]["status"]:
+                        print(f"      {name.upper()} library availability changed; audio will rerun")
+
+            run_label = requested_archetype or content_lane
+            run_started = time.perf_counter()
+
+            try:
+                state = RunState.load_or_create(
+                    run_paths["final"],
+                    lane=FRUIT_LANE,
+                    inputs=_fruit_global_inputs(),
+                    stage_inputs=_fruit_stage_inputs(
+                        content_lane=content_lane,
+                        candidate_count=story_candidate_count,
+                        legacy_render=legacy_render,
+                        qa_strict=qa_strict,
+                        archetype_request=archetype_request,
+                    ),
+                    roots=_fruit_roots(run_paths),
+                    stage_order=FRUIT_STAGE_ORDER,
+                )
+            except RunStateError as error:
+                print(f"❌ ERROR: {error}")
+                sys.exit(1)
+            # Values a resume reads back. Written once for a new run, and carried over from a migrated one.
+            for key, value in (
+                ("content_lane", content_lane),
+                ("candidate_count", story_candidate_count),
+                ("archetype_request", archetype_request),
+                ("libraries", libraries),
+            ):
+                if key not in state.metadata:
+                    state.set_metadata(key, value)
+            if state.metadata.get("libraries") != libraries:
+                state.set_metadata("libraries", libraries)
+            if persisted_archetype and not state.metadata.get("archetype_name"):
+                state.set_metadata("archetype_name", persisted_archetype)
+            running_stage: list[str] = []  # the one stage attempt this run has begun and not yet closed
+
+            def status(message: str) -> None:
+                # One greppable line per event so parallel runs can be told apart.
+                elapsed = int(time.perf_counter() - run_started)
+                print(f"[{datetime.now():%H:%M:%S}] [{run_label}] +{elapsed // 60}m{elapsed % 60:02d}s {message}")
+
+            def begin_stage(name: str) -> None:
+                stage_started[name] = time.perf_counter()
+                state.begin_stage(name)
+                running_stage[:] = [name]
+                status(f"▶ {name} started")
+
+            def finish_stage(name: str, artifacts=()) -> None:
+                duration = time.perf_counter() - stage_started.get(name, time.perf_counter())
+                status(f"✔ {name} done in {duration:.1f}s")
+                state.complete_stage(name, [Path(item) for item in artifacts])
+                running_stage.clear()
+
+            def fail_stage(name: str, error: Exception) -> None:
+                duration = time.perf_counter() - stage_started.get(name, time.perf_counter())
+                status(f"✘ {name} FAILED after {duration:.1f}s: {error}")
+                if running_stage[:1] == [name]:
+                    state.fail_stage(name, f"{type(error).__name__}: {error}", error_type=type(error).__name__)
+                    running_stage.clear()
+
+            def run_stage(name: str, work) -> list[Path]:
+                """Run one stage through the shared executor, with the same progress lines as the others."""
+                started = time.perf_counter()
+                status(f"▶ {name} started")
+                try:
+                    artifacts = execute_stage(state, name, work)
+                except BaseException as error:
+                    status(f"✘ {name} FAILED after {time.perf_counter() - started:.1f}s: {error}")
+                    raise
+                status(f"✔ {name} done in {time.perf_counter() - started:.1f}s")
+                return artifacts
+
+            print_banner()
+    
+            # Step 1: Load configuration
+            print("[1/8] 📋 Loading configuration...")
+            print("      Mode: SHORTS")
+            print(f"      Content lane: {content_lane}")
+            print(f"      Max words: {constraints.max_word_count}")
+            print(f"      AI Provider: {config.ai_provider}")
+            print(f"      Story candidates: {story_candidate_count}")
+            configured_tts_provider = str(
+                getattr(config, "tts_provider", "openrouter") or "openrouter"
+            ).strip().lower()
+            configured_tts_label = {
+                "openrouter": "Fish Audio via OpenRouter",
+                "chatterbox": "Chatterbox (explicit)",
+                "edge-tts": "Edge-TTS",
+            }.get(configured_tts_provider, configured_tts_provider)
+            print(f"      TTS Provider: {configured_tts_label}")
+            print(f"      Multi-asset editing: {'Enabled' if config.use_multi_asset_editing else 'Disabled'}")
+            print(
+                "      Video encoding: "
+                + ("Hardware auto-detect" if config.use_hardware_encoder else "CPU libx264")
+            )
+            try:
+                from core.api_keys import provider_key_status
+                from core.model_config import (
+                    GEMINI_FALLBACK_MODEL,
+                    OPENROUTER_FALLBACK_MODEL,
+                    OPENROUTER_FALLBACK_MODEL_2,
+                    OPENROUTER_MODEL,
+                )
+
+                key_status = provider_key_status()
+                print(
+                    "      Text route: "
+                    f"OpenRouter/{OPENROUTER_MODEL} → "
+                    f"OpenRouter/{OPENROUTER_FALLBACK_MODEL} → "
+                    f"OpenRouter/{OPENROUTER_FALLBACK_MODEL_2} → "
+                    f"Google/{GEMINI_FALLBACK_MODEL}"
+                )
+                print(
+                    "      AI keys: "
+                    f"OpenRouter={'yes' if key_status['openrouter']['configured'] else 'no'} "
+                    f"({key_status['openrouter']['count']}), "
+                    f"Gemini fallback={'yes' if key_status['gemini']['configured'] else 'no'} "
+                    f"({key_status['gemini']['count']}), "
+                    f"Groq={'yes' if key_status['groq']['configured'] else 'no'} "
+                    f"({key_status['groq']['count']})"
+                )
+                if not key_status['openrouter']['configured'] and key_status['gemini']['configured']:
+                    print("      OpenRouter key missing — direct Gemini fallback will be used")
+                elif not key_status['openrouter']['configured'] and not key_status['gemini']['configured']:
+                    print("      Warning: Neither OpenRouter nor Gemini key is configured")
+            except Exception as error:
+                print(f"      Warning: Could not inspect AI key configuration: {error}")
+            print(f"      Run ID: {run_id}")
+    
+            # Step 2: Search trending topics across ALL YouTube Shorts — this drives content direction.
+            # Steps 2 and 3 are one durable stage: the topics and the archetype they lead to are recorded
+            # together, so a resume reuses the same archetype without repeating the search.
+            trends_path = run_paths["scripts"] / "trends.json"
+            print("\n[2/8] 🔥 Scanning trending topics across YouTube Shorts...")
+            selected_trend = None
+            trending_topics = []
+            archetype = None
+            trends_reused = _stage_is_reusable(state, "trends")
+            if trends_reused:
+                from pipeline.trending_searcher import TrendingTopic
+
+                trend_record = json.loads(trends_path.read_text(encoding="utf-8"))
+                recorded_archetype = str(trend_record.get("archetype_name", ""))
+                if archetype_was_explicit and args.archetype.casefold() != recorded_archetype.casefold():
+                    # Refused before the reuse is recorded, so a refused resume writes nothing.
+                    print(
+                        f"❌ ERROR: Resume archetype '{recorded_archetype}' conflicts with "
+                        f"explicit --archetype '{args.archetype}'"
+                    )
+                    raise SystemExit(2)
+                _reuse_stage(state, "trends")
+                trending_topics = [TrendingTopic(**item) for item in trend_record.get("topics", [])]
+                if trending_topics:
+                    selected_trend = trending_topics[0]
+                print(f"      Reused {len(trending_topics)} persisted trend topics")
+                archetype = _archetype_named(recorded_archetype)
+                if archetype is None:
+                    print(f"      ❌ ERROR: Recorded archetype '{recorded_archetype}' is not configured")
+                    sys.exit(1)
+                print(f"      Reused archetype: {archetype.name}")
+            else:
+                def _trends_work() -> list[Path]:
+                    nonlocal selected_trend, trending_topics, archetype
+                    if content_lane == "surreal" and not args.resume:
+                        print("      Surreal lane: skipping mandatory trend lock; using original fictional concepts")
+                    else:
+                        try:
+                            from pipeline.trending_searcher import search_trending_topics
+                            trending_topics = search_trending_topics(provider="gemini")
+                            if trending_topics:
+                                print(f"      Top trending topics right now:")
+                                for i, t in enumerate(trending_topics, 1):
+                                    print(f"        #{i} [{t.suggested_category}] {t.topic}")
+                                    if t.reason:
+                                        print(f"           ↳ {t.reason}")
+                                selected_trend = trending_topics[0]
+                                print(f"      → Selected: \"{selected_trend.topic}\" ({selected_trend.suggested_category})")
+                            else:
+                                print("      No trending data available — using random selection.")
+                        except Exception as e:
+                            print(f"      Trending search unavailable: {e}")
+                    # Step 3: Select archetype — driven by trending topic's suggested category
+                    print("\n[3/8] 🎭 Selecting story archetype...")
+                    if requested_archetype:
+                        matches = [item for item in ARCHETYPES if item.name.lower() == requested_archetype.lower()]
+                        if not matches:
+                            print(f"      ❌ ERROR: Unknown archetype '{requested_archetype}'")
+                            print(f"      Available: {', '.join(item.name for item in ARCHETYPES)}")
+                            sys.exit(1)
+                        archetype = matches[0]
+                    elif args.resume and persisted_archetype:
+                        matches = [
+                            item
+                            for item in ARCHETYPES
+                            if item.name.lower() == persisted_archetype.lower()
+                        ]
+                        archetype = matches[0] if matches else random.choice(ARCHETYPES)
+                        print(f"      Reused archetype: {archetype.name}")
+                    elif content_lane == "surreal":
+                        surreal_matches = [a for a in ARCHETYPES if a.content_category in {"surreal", "fruit_animated"}]
+                        if not surreal_matches:
+                            print("      ❌ ERROR: Surreal content lane is not configured")
+                            sys.exit(1)
+                        archetype = surreal_matches[0]
+                        print(f"      Content lane \"surreal\" → archetype: {archetype.name}")
+                    elif selected_trend:
+                        category = selected_trend.suggested_category
+                        matches = [a for a in ARCHETYPES if a.content_category == category]
+                        if matches:
+                            archetype = matches[0]
+                            print(f"      Trending category \"{category}\" → archetype: {archetype.name}")
+                        else:
+                            archetype = random.choice(ARCHETYPES)
+                            print(f"      No archetype for \"{category}\", random: {archetype.name}")
+                    else:
+                        archetype = random.choice(ARCHETYPES)
+                        print(f"      Random: {archetype.name}")
+                    print(f"      Theme: {archetype.description}")
+                    trend_mode = "optional_spark_only" if content_lane == "surreal" and not args.resume else "search"
+                    atomic_write_json(
+                        trends_path,
+                        {
+                            "mode": trend_mode,
+                            "topic_count": len(trending_topics),
+                            "topics": [
+                                {
+                                    "topic": item.topic,
+                                    "reason": item.reason,
+                                    "suggested_category": item.suggested_category,
+                                }
+                                for item in trending_topics
+                            ],
+                            "archetype_name": archetype.name,
+                            "content_lane": content_lane,
+                        },
+                    )
+                    return [trends_path]
+
+                run_stage("trends", _trends_work)
+                state.set_metadata("archetype_name", archetype.name)
+            primary_trend = selected_trend.topic if selected_trend else None
+            # The new surreal lane uses trends only as optional research context. A
+            # mandatory trend lock would pull the generator back toward generic
+            # commentary and make the fictional animated world inconsistent.
+            if content_lane == "surreal":
+                primary_trend = None
+            if primary_trend:
+                print(f"      Trend lock: every candidate must center on \"{primary_trend}\"")
+
+            if archetype.content_category in {"surreal", "fruit_animated"}:
+                primary_trend = None
+                trending_topics = []
+    
+            # Step 4: Generate story candidates, score them, and keep the strongest.
+            print("\n[4/8] 📝 Generating and scoring story candidates...")
+            selected_script_path = run_paths["scripts"] / "selected_script.json"
+            scripts_reusable = _stage_is_reusable(state, "scripts")
+            resume_scripts = bool(scripts_reusable and selected_script_path.exists())
+            if resume_scripts:
+                try:
+                    resume_script_data = json.loads(
+                        selected_script_path.read_text(encoding="utf-8")
+                    )
+                    story_candidates = [
+                        deserialize_story(resume_script_data["selected"])
+                    ]
+                    _reuse_stage(state, "scripts")
+                    print("      Reused validated script artifact; skipping story API calls")
+                except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+                    print(f"      Script artifact invalid; regenerating: {error}")
+                    resume_scripts = False
+                    story_candidates = []
+            else:
+                story_candidates = []
+            if not resume_scripts:
+                begin_stage("scripts")
+
+            concept_store_paths = used_concept_paths(run_paths["scripts"], layout)
+            used_concepts = load_used_concepts(concept_store_paths)
+            story_engine_mode = "legacy-contract"
+            if resume_scripts:
+                story_engine_mode = str(
+                    resume_script_data.get("story_engine", story_engine_mode)
+                    or story_engine_mode
+                )
+            rejected_candidates: list[dict] = []
+
+            formatted_topics = [
+                f"{t.topic} — {t.reason}" for t in trending_topics
+            ] if trending_topics else None
+            if content_lane == "surreal":
+                # Preserve the research artifact, but do not pass live trend topics as
+                # mandatory candidate assignments to the fictional story lane.
+                formatted_topics = None
+            from pipeline.ai_story_generator import build_candidate_trend_plan
+
+            candidate_trends = build_candidate_trend_plan(
+                formatted_topics,
+                primary_trend,
+                story_candidate_count,
+            )
+            if candidate_trends:
+                print(
+                    "      Trend idea assignments: "
+                    + "; ".join(
+                        f"#{index + 1} {trend}"
+                        for index, trend in enumerate(candidate_trends)
+                    )
+                )
+
+            if config.use_ai_stories and not resume_scripts:
+                print(f"      Using AI generation ({config.ai_provider.upper()})...")
+                # The research engine is the primary writer: one LLM call per candidate,
+                # hard-gated, then converted to the pipeline's StoryOutput contract.
+                try:
+                    engine_stories, engine_rejected = generate_story_engine_candidates(
+                        archetype,
+                        constraints,
+                        candidate_trends or ([primary_trend] if primary_trend else []),
+                        story_candidate_count,
+                        config.ai_provider,
+                        used_concepts=used_concepts,
+                    )
+                except Exception as engine_error:  # noqa: BLE001 - fallback must stay reachable
+                    engine_stories, engine_rejected = [], []
+                    print(f"      Warning: Story engine unavailable: {engine_error}")
+
+                rejected_candidates.extend(engine_rejected)
+                if engine_stories:
+                    story_candidates = engine_stories
+                    story_engine_mode = "research-engine"
+                    print(
+                        f"      Research engine: {len(engine_stories)} contract candidate(s) "
+                        f"passed the hard gates"
+                    )
+                    if engine_rejected:
+                        print(f"      Research engine rejected {len(engine_rejected)} candidate(s)")
+                else:
+                    reason = (
+                        engine_rejected[0]["reason"]
+                        if engine_rejected
+                        else "no parseable contract returned"
+                    )
+                    print(f"      Research engine produced no usable story ({reason}); using legacy writer")
+                    from pipeline.ai_story_generator import batch_generate_stories
+
+                    story_candidates = batch_generate_stories(
+                        archetype, constraints,
+                        provider=config.ai_provider,
+                        trending_topics=formatted_topics,
+                        count=story_candidate_count,
+                        primary_trend=primary_trend,
+                        candidate_trends=candidate_trends,
+                    )
+
+                    if not story_candidates and not config.ai_fallback_to_templates:
+                        print("      ❌ ERROR: Story generation failed")
+                        sys.exit(1)
+
+            if not story_candidates:
+                print("      Falling back to template candidates...")
+                from pipeline.dynamic_story_generator import generate_dynamic_story
+                for index in range(story_candidate_count):
+                    story_candidates.append(
+                        generate_dynamic_story(
+                            archetype,
+                            constraints,
+                            trend_topic=(
+                                candidate_trends[index % len(candidate_trends)]
+                                if candidate_trends
+                                else primary_trend
+                            ),
+                        )
+                    )
+
+            generated_candidates = list(story_candidates)
+            candidate_quality: list[tuple[object, object]] = [
+                (
+                    candidate,
+                    validate_story_content(
+                        candidate,
+                        constraints,
+                        required_trend=_story_trend_topic(candidate, primary_trend),
+                    ),
+                )
+                for candidate in generated_candidates
+            ]
+            quality_by_id = {id(candidate): result for candidate, result in candidate_quality}
+            valid_candidates = [candidate for candidate, result in candidate_quality if result.passed]
+            rejected_candidates.extend(
+                {
+                    "rank": len(rejected_candidates) + index,
+                    "hook": candidate.hook_line,
+                    "reason": result.reason,
+                }
+                for index, (candidate, result) in enumerate(candidate_quality, start=1)
+                if not result.passed
+            )
+
+            if valid_candidates:
+                story_candidates = valid_candidates
+            elif getattr(config, "strict_content_validation", True):
+                # A provider can return a polished-looking but unsafe contract. Try
+                # deterministic templates once before stopping the run, so a transient
+                # model failure does not waste the whole production cycle.
+                from pipeline.dynamic_story_generator import generate_dynamic_story
+                fallback_candidates = [
+                    generate_dynamic_story(
+                        archetype,
+                        constraints,
+                        trend_topic=(
+                            candidate_trends[index % len(candidate_trends)]
+                            if candidate_trends
+                            else primary_trend
+                        ),
+                    )
+                    for index in range(story_candidate_count)
+                ]
+                fallback_quality = [
+                    (
+                        candidate,
+                        validate_story_content(
+                            candidate,
+                            constraints,
+                            required_trend=_story_trend_topic(candidate, primary_trend),
+                        ),
+                    )
+                    for candidate in fallback_candidates
+                ]
+                quality_by_id.update({id(candidate): result for candidate, result in fallback_quality})
+                valid_candidates = [candidate for candidate, result in fallback_quality if result.passed]
+                rejected_candidates.extend(
+                    {
+                        "rank": len(generated_candidates) + index,
+                        "hook": candidate.hook_line,
+                        "reason": result.reason,
+                    }
+                    for index, (candidate, result) in enumerate(fallback_quality, start=1)
+                    if not result.passed
+                )
+                if not valid_candidates:
+                    reason = rejected_candidates[0]["reason"] if rejected_candidates else "no valid candidates"
+                    error = RuntimeError(f"No candidate passed content quality gates: {reason}")
+                    fail_stage("scripts", error)
+                    print(f"      ❌ ERROR: {error}")
+                    sys.exit(1)
+                story_candidates = valid_candidates
+                print("      AI candidates failed content gates; using validated templates.")
+            else:
+                print("      Warning: No candidate passed content gates; continuing because strict validation is disabled.")
+
+            if rejected_candidates:
+                print(f"      Rejected {len(rejected_candidates)} candidate(s) before scoring.")
+
+            story, viral_audit, scored_candidates = select_best_story(
+                story_candidates,
+                constraints,
+                required_trend=primary_trend,
+            )
+            story, viral_audit, scored_candidates = _reselect_with_craft_tiebreak(
+                scored_candidates
+            )
+            from pipeline.performance_plan import ensure_performance_plan
+            ensure_performance_plan(story)
+            selected_story_trend = _story_trend_topic(story, primary_trend)
+            print("      Candidate scores:")
+            for index, (_, audit) in enumerate(scored_candidates, start=1):
+                print(f"        #{index}: {audit.score:.1f}/100 ({audit.grade})")
+
+            minimum_score = max(
+                float(getattr(config, "minimum_viral_score", 0.0)),
+                float(getattr(constraints, "minimum_viral_score", 0.0)),
+            )
+            if viral_audit.score < minimum_score:
+                print(
+                    f"      Warning: Best candidate scored {viral_audit.score:.1f}, "
+                    f"below target {minimum_score:.1f}. Continuing with best available."
                 )
             else:
-                # Default stock lane: one measured plan drives every cut, and
-                # FFmpeg burns the same ASS track the QA gates inspect.
-                print(
-                    f"      Using measured shot plan over "
-                    f"{len(asset_paths_from_visual_result(visual_result, is_multi_asset))} asset(s)..."
-                )
-                from pipeline.render.ffmpeg_renderer import RenderOptions, render_short
+                print(f"      ✓ Selected best candidate ({viral_audit.score:.1f}/100, grade {viral_audit.grade})")
 
-                shot_plan = build_production_shot_plan(
-                    story,
-                    audio_stages.get("alignment"),
-                    visual_result if is_multi_asset else [visual_result],
-                    story.duration_seconds,
-                    width=width,
-                    height=height,
-                    fps=fps,
-                    theme=theme,
-                )
-                render_result = render_short(
-                    shot_plan,
-                    audio_path,
-                    output_path,
-                    ass_path=ass_path,
-                    options=RenderOptions(
-                        width=width,
-                        height=height,
-                        fps=fps,
-                        workdir=str(run_paths["assets"] / "render_work"),
-                    ),
-                    progress=lambda message: print(f"      {message}"),
-                )
-                for warning in render_result.warnings:
-                    print(f"      Warning: {warning}")
+            print(f"      Hook: \"{story.hook_line}\"")
+            print(f"      Category: {story.content_category}")
+            print(f"      Mood: {story.mood}")
+            print(f"      Duration: {story.duration_seconds:.1f}s")
+            print(f"      Word count: {len(story.voice_script.split())}")
+            print(f"      Subtitle segments: {len(story.subtitle_script)}")
+            if viral_audit.risks:
+                print(f"      Top risk: {viral_audit.risks[0]}")
 
-            if shot_plan is not None:
-                atomic_write_json(short_dir / "shot_plan.json", shot_plan.to_dict())
-
-            print(f"      Output: {output_path.name}")
-            finish_stage(
-                "render",
-                [output_path, *([short_dir / "shot_plan.json"] if shot_plan is not None else [])],
+            content_quality = validate_story_content(
+                story,
+                constraints,
+                required_trend=selected_story_trend,
             )
-        
-        # Extract thumbnail from first frame with hook text overlay
-        begin_stage("package")
-        thumbnail_path = short_dir / f"{safe_title}_thumbnail.jpg"
-        if legacy_render:
-            thumb_result = extract_thumbnail(
-                str(output_path),
-                str(thumbnail_path),
-                timestamp=getattr(config, "thumbnail_timestamp", 0.0),
-            )
-        else:
-            from pipeline.render.ffmpeg_renderer import extract_cover
-
-            try:
-                thumb_result = extract_cover(
-                    str(output_path),
-                    str(thumbnail_path),
-                    timestamp=getattr(config, "thumbnail_timestamp", 0.0),
-                    width=width,
-                    height=height,
-                )
-            except Exception as cover_error:
-                print(f"      Warning: FFmpeg cover failed ({cover_error}); using MoviePy")
-                thumb_result = extract_thumbnail(
-                    str(output_path),
-                    str(thumbnail_path),
-                    timestamp=getattr(config, "thumbnail_timestamp", 0.0),
-                )
-        if thumb_result:
-            print(f"      Thumbnail: {thumbnail_path.name}")
-        
-        # Generate A/B thumbnail variants for testing (red vs orange accent)
-        if thumb_result:
-            try:
-                from pipeline.advanced_visual_assembler import generate_thumbnail_variants
-                variants = generate_thumbnail_variants(
-                    story,
-                    archetype.name,
-                    getattr(config, "target_resolution", (1080, 1920)),
-                )
-                from PIL import Image
-                for variant_name, overlay in variants.items():
-                    if overlay is None:
-                        continue
-                    variant_path = short_dir / f"{safe_title}_thumbnail_{variant_name}.jpg"
-                    base_img = Image.open(thumbnail_path).convert("RGBA")
-                    overlay_img = Image.fromarray(overlay).resize(base_img.size)
-                    combined = Image.alpha_composite(base_img, overlay_img)
-                    combined.convert("RGB").save(variant_path, "JPEG", quality=95)
-                    print(f"      Thumbnail variant {variant_name}: {variant_path.name}")
-            except Exception as ab_error:
-                print(f"      Warning: Thumbnail A/B variants skipped: {ab_error}")
-        
-        # Save metadata text file
-        metadata_path = short_dir / "metadata.txt"
-        with open(metadata_path, "w", encoding="utf-8") as f:
-            f.write(f"═══════════════════════════════════════════════════\n")
-            f.write(f"PLOTFLICKS VIDEO METADATA\n")
-            f.write(f"═══════════════════════════════════════════════════\n\n")
-            f.write(f"📌 TITLE:\n{metadata.title}\n\n")
-            f.write(f"📝 DESCRIPTION:\n{metadata.description}\n\n")
-            f.write(f"🏷️ TAGS:\n{', '.join(metadata.tags)}\n\n")
-            f.write(f"═══════════════════════════════════════════════════\n")
-            f.write(f"PRODUCTION DETAILS\n")
-            f.write(f"═══════════════════════════════════════════════════\n\n")
-            f.write(f"🎭 Archetype: {archetype.name}\n")
-            f.write(f"📂 Category: {getattr(story, 'content_category', getattr(archetype, 'content_category', 'mystery'))}\n")
-            f.write(f"🖼️ Visual mode: {getattr(story, 'visual_mode', getattr(archetype, 'visual_mode', 'stock'))}\n")
-            f.write(f"🎵 Music Mood: {getattr(story, 'music_mood', getattr(archetype, 'music_mood', 'tense'))}\n")
-            f.write(f"📈 Trend Topic: {selected_story_trend or 'none'}\n")
-            f.write(f"⏱️ Duration: {story.duration_seconds:.1f}s\n")
-            f.write(f"🤖 AI Provider: {config.ai_provider if config.use_ai_stories else 'Template'}\n")
-            f.write(f"🎙️ TTS: {tts_provider_used}\n")
-            f.write(f"🎬 Multi-asset: {'Yes' if is_multi_asset else 'No'}\n")
-            f.write(f"📈 Viral Score: {viral_audit.score:.1f}/100 ({viral_audit.grade})\n")
-            f.write(f"✅ Content Quality: {content_quality.passed} — {content_quality.reason}\n")
+            if content_quality.passed:
+                print(f"      Content quality: PASSED ✓")
+            elif getattr(config, "strict_content_validation", True):
+                error = RuntimeError(f"Content quality gate failed: {content_quality.reason}")
+                fail_stage("scripts", error)
+                print(f"      ❌ ERROR: {error}")
+                sys.exit(1)
+            else:
+                print(f"      Content quality: WARNING - {content_quality.reason}")
+    
+            # Display six-stage blueprint
+            blueprint = getattr(story, "blueprint", None)
             if blueprint and blueprint.is_complete():
-                f.write(f"📋 Blueprint: 6-stage narrative\n")
+                print(f"\n      📋 Six-Stage Blueprint:")
+                stage_icons = {"declare": "🎯", "assess": "🔍", "isolate": "❗", "process": "⚙️", "build": "🔥", "reveal": "💡"}
                 for stage_name, text in blueprint.to_stage_list():
-                    f.write(f"   [{stage_name.upper()}] {text}\n")
-                if blueprint.emotional_hook_type:
-                    f.write(f"   Emotional hook: {blueprint.emotional_hook_type}\n")
+                    icon = stage_icons.get(stage_name, "•")
+                    display = text[:70] + "..." if len(text) > 70 else text
+                    print(f"        {icon} {stage_name.upper()}: {display}")
                 if blueprint.comment_bait:
-                    f.write(f"   Comment bait: {blueprint.comment_bait}\n")
-            f.write(f"📅 Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-            f.write(f"═══════════════════════════════════════════════════\n")
-            f.write(f"VIRAL STRATEGY AUDIT\n")
-            f.write(f"═══════════════════════════════════════════════════\n\n")
-            f.write(format_audit(viral_audit))
-            f.write(f"\n\n")
-            f.write(f"📜 FULL SCRIPT:\n{story.voice_script}\n")
-        print(f"      Metadata: {metadata_path.name}")
+                    print(f"        💬 Comment bait: {blueprint.comment_bait[:70]}")
+                if blueprint.loop_trigger:
+                    print(f"        🔄 Loop trigger: {blueprint.loop_trigger[:70]}")
 
-        # Save structured post_metadata.json for upload automation
-        post_meta_path = short_dir / "post_metadata.json"
-        atomic_write_json(
-            post_meta_path,
-            {
-                    "title": metadata.title,
-                    "description": metadata.description,
-                    "tags": metadata.tags,
-                    "category": metadata.category,
-                    "video_file": output_path.name,
-                    "thumbnail_file": f"{safe_title}_thumbnail.jpg" if thumb_result else None,
-                    "archetype": archetype.name,
-                    "content_category": getattr(story, "content_category", getattr(archetype, "content_category", "mystery")),
-                    "visual_mode": getattr(story, "visual_mode", getattr(archetype, "visual_mode", "stock")),
-                    "mood": getattr(story, "mood", getattr(archetype, "mood", "dark_cinematic")),
-                    "music_mood": getattr(story, "music_mood", getattr(archetype, "music_mood", "tense")),
-                    "duration_seconds": story.duration_seconds,
-                    "trend_topic": selected_story_trend,
-                    "hook_line": story.hook_line,
-                    "viral_score": viral_audit.score,
-                    "viral_grade": viral_audit.grade,
-                    "tts_engine": tts_provider_used,
-                    "ai_provider": config.ai_provider if config.use_ai_stories else "template",
-                    "multi_asset": is_multi_asset,
-                    "content_quality": {
-                        "passed": content_quality.passed,
-                        "reason": content_quality.reason,
-                    },
-                    "generated_at": datetime.now().isoformat(),
-                    "script": story.voice_script,
+            # Persist the content contract before any expensive media work starts.
+            if not resume_scripts:
+                remember_used_concepts(
+                    [getattr(story, "concept", "")], concept_store_paths
+                )
+            script_payload = {
+                "run_id": run_id,
+                "selected": serialize_story(story),
+                "viral_audit": viral_audit.to_dict(),
+                "content_quality": {
+                    "passed": content_quality.passed,
+                    "reason": content_quality.reason,
                 },
-        )
-        print(f"      Post metadata: {post_meta_path.name}")
-
-        if getattr(config, "save_viral_audit", True):
-            audit_path = short_dir / "viral_audit.json"
-            atomic_write_json(
-                audit_path,
-                {
-                        "selected": viral_audit.to_dict(),
-                        "trend_topic": selected_story_trend,
-                        "trend_idea_bank": candidate_trends,
-                        "blueprint": blueprint.to_dict() if blueprint else None,
-                        "emotional_hook_type": getattr(story, "emotional_hook_type", ""),
-                        "comment_bait": getattr(story, "comment_bait", ""),
-                        "loop_trigger": getattr(story, "loop_trigger", ""),
+                "rejected_candidates": rejected_candidates,
+                "candidate_count": len(story_candidates),
+                "trend_topic": selected_story_trend,
+                "trend_idea_bank": candidate_trends,
+                "story_engine": story_engine_mode,
+            }
+            performance_plan = getattr(story, "performance_plan", None)
+            if not resume_scripts:
+                atomic_write_json(run_paths["scripts"] / "selected_script.json", script_payload)
+                if performance_plan is not None:
+                    atomic_write_json(
+                        run_paths["scripts"] / "performance_plan.json",
+                        performance_plan.to_dict(),
+                    )
+                atomic_write_json(
+                    run_paths["scripts"] / "candidates.json",
+                    {
                         "candidates": [
                             {
                                 "rank": index,
                                 "trend_topic": _story_trend_topic(candidate, primary_trend),
-                                "score": audit.score,
-                                "grade": audit.grade,
                                 "hook": candidate.hook_line,
                                 "script": candidate.voice_script,
                                 "audit": audit.to_dict(),
-                                "blueprint": getattr(candidate, "blueprint", None).to_dict() if getattr(candidate, "blueprint", None) else None,
-                                "emotional_hook_type": getattr(candidate, "emotional_hook_type", ""),
+                                "content_quality": {
+                                    "passed": quality_by_id[id(candidate)].passed,
+                                    "reason": quality_by_id[id(candidate)].reason,
+                                },
                             }
                             for index, (candidate, audit) in enumerate(scored_candidates, start=1)
                         ],
-                },
-            )
-            print(f"      Viral audit: {audit_path.name}")
+                        "trend_idea_bank": candidate_trends,
+                    },
+                )
+                try:
+                    from pipeline.ai_story_generator import (
+                        BATCH_PROMPT_SUFFIX,
+                        VIRAL_SHORTS_SYSTEM_PROMPT,
+                        _build_generation_prompt,
+                    )
+                    prompt_snapshot = (
+                        "SYSTEM PROMPT\n===============\n"
+                        f"{VIRAL_SHORTS_SYSTEM_PROMPT}\n\n"
+                        "USER PROMPT\n============\n"
+                        f"{_build_generation_prompt(archetype, constraints, formatted_topics, primary_trend=primary_trend, candidate_trends=candidate_trends)}\n\n"
+                        "BATCH INSTRUCTIONS\n===================\n"
+                        f"{BATCH_PROMPT_SUFFIX}\n"
+                    )
+                except Exception as prompt_error:
+                    prompt_snapshot = f"Prompt snapshot unavailable: {prompt_error}\n"
+                atomic_write_text(run_paths["scripts"] / "prompt_snapshot.txt", prompt_snapshot)
+            if blueprint.emotional_hook_type:
+                print(f"        🧠 Emotional hook: {blueprint.emotional_hook_type}")
+            if not resume_scripts:
+                finish_stage(
+                    "scripts",
+                    [
+                        selected_script_path,
+                        run_paths["scripts"] / "candidates.json",
+                        run_paths["scripts"] / "prompt_snapshot.txt",
+                        *([run_paths["scripts"] / "performance_plan.json"] if performance_plan is not None else []),
+                    ],
+                )
+            # Kick off visual asset download in the background while metadata and audio render. It starts
+            # only when the assets stage will not be reused; step 7 runs the fetch itself when it is absent.
+            is_surreal_lane = getattr(story, "visual_mode", "stock") in {"surreal_dreamscape", "animated_fruit"}
+            assets_intact = state.has_stage("assets") and state.stage_is_intact("assets")
+            visual_future: Future = None
+            if config.use_multi_asset_editing and not is_surreal_lane and not assets_intact:
+                from concurrent.futures import ThreadPoolExecutor
+                visual_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="visual-fetch")
+                visual_future = visual_pool.submit(
+                    get_visual_clips,
+                    archetype.name,
+                    story.voice_script,
+                    story.duration_seconds,
+                    config.use_multi_asset_editing,
+                    story,
+                    selected_story_trend,
+                    run_paths["assets"],
+                    run_id=run_id,
+                    bake_captions=legacy_render,
+                )
+                print("      Visual asset download started in background...")
 
-        package_files = [
-            *sorted(short_dir.glob(f"{safe_title}_thumbnail*.jpg")),
-            metadata_path,
-            post_meta_path,
-            *([short_dir / "viral_audit.json"] if (short_dir / "viral_audit.json").is_file() else []),
-        ]
-        finish_stage("package", package_files)
-        
-        # Keep the final audio artifact beside the run manifest by default.
-        if audio_path.exists() and not getattr(config, "retain_run_assets", True):
+            # Steps 5 and 6: metadata and narration are one durable stage. Metadata is written before the
+            # narration starts, as before; the stage's artifacts are the narration, its measured record and
+            # the metadata cache. The shared executor records a failure from any step, metadata included.
+            from pipeline.metadata_generator import get_metadata
+            from pipeline.audio.timeline import AudioTimeline
+            audio_sidecar = run_paths["assets"] / "audio.json"
+            metadata_cache_path = run_paths["scripts"] / "metadata.json"
+            audio_record = _reusable_audio(state, run_paths, audio_sidecar, metadata_cache_path)
+            if audio_record is not None:
+                _reuse_stage(state, "audio")
+                audio_artifact = audio_record["artifact"]
+                metadata = audio_record["metadata"]
+                audio_path = audio_record["audio_path"]
+                audio_duration = float(audio_artifact.get("duration_seconds", story.duration_seconds))
+                audio_stages = dict(audio_artifact)
+                audio_stages.update({"cache_hit": True, "resumed": True})
+                audio_timeline = AudioTimeline.from_dict(audio_artifact.get("audio_timeline"))
+                print("      Reused persisted metadata")
+                print(f"      Reused rendered audio: {audio_path.name}")
+                _apply_audio_timing(story, audio_duration, audio_timeline)
+            else:
+                if _stage_is_reusable(state, "audio"):
+                    # Recorded, but its metadata cache or narration no longer loads: the stage starts again.
+                    state.begin_stage("audio")
+                metadata = audio_path = audio_duration = audio_timeline = None
+                audio_stages = {}
+
+                def _audio_work() -> list[Path]:
+                    nonlocal metadata, audio_path, audio_duration, audio_stages, audio_timeline
+                    print("\n[5/8] 🏷️ Generating viral metadata...")
+                    metadata = get_metadata(story, archetype.name, use_llm=config.use_ai_stories)
+
+                    # Optional title-only retry if template metadata won and AI is available.
+                    if config.use_ai_stories and not metadata.title:
+                        try:
+                            from pipeline.ai_story_generator import AIMetadataGenerator, AIConfig
+                            ai_meta = AIMetadataGenerator(AIConfig(provider=config.ai_provider))
+                            ai_title = ai_meta.generate_title(story.voice_script, archetype.name)
+                            if ai_title:
+                                metadata.title = ai_title
+                                print(f"      ✓ AI-enhanced title")
+                        except Exception:
+                            pass
+
+                    atomic_write_json(
+                        metadata_cache_path,
+                        {
+                            "title": metadata.title,
+                            "description": metadata.description,
+                            "tags": metadata.tags,
+                            "category": metadata.category,
+                        },
+                    )
+
+                    print(f"      Title: \"{metadata.title}\"")
+                    print(f"      Tags: {len(metadata.tags)} tags generated")
+
+                    print("\n[6/8] 🎙️ Generating premium audio...")
+                    from pipeline.audio.processor import process_audio
+                    print(f"      Using unified audio pipeline ({configured_tts_label})...")
+                    audio_path_str, audio_duration, audio_stages = process_audio(
+                        story.voice_script,
+                        archetype.name,
+                        story.duration_seconds,
+                        config=config,
+                        music_mood=getattr(story, "music_mood", getattr(archetype, "music_mood", "tense")),
+                        output_dir=str(run_paths["assets"]),
+                        performance_plan=getattr(story, "performance_plan", None),
+                    )
+                    audio_timeline = AudioTimeline.from_dict(audio_stages.get("audio_timeline"))
+                    if not audio_path_str:
+                        raise RuntimeError("Audio generation produced no output file")
+                    audio_path = Path(audio_path_str)
+                    _apply_audio_timing(story, audio_duration, audio_timeline)
+                    atomic_write_json(
+                        audio_sidecar,
+                        {
+                            "path": _stored_audio_path(audio_path, run_paths["assets"]),
+                            "duration_seconds": audio_duration,
+                            **audio_stages,
+                        },
+                    )
+                    return [audio_path, audio_sidecar, metadata_cache_path]
+
+                try:
+                    run_stage("audio", _audio_work)
+                except Exception as e:
+                    print(f"      ❌ ERROR: Failed to generate audio: {e}")
+                    import traceback
+                    traceback.print_exc()
+                    sys.exit(1)
+
+            tts_provider_used = str(
+                audio_stages.get("tts_provider") or configured_tts_provider
+            ).strip().lower()
+            print(f"      Audio: {audio_path.name} ({audio_duration:.1f}s)")
+            print(
+                "      Stages: " + ", ".join(
+                    f"{k}={'on' if v else 'off'}" for k, v in audio_stages.items()
+                )
+            )
+
+            # Step 6b: measured captions. The legacy renderers bake their own captions,
+            # so this stage only runs for the shot-plan lane.
+            caption_artifact = None
+            ass_path = run_paths["assets"] / "captions.ass"
+            caption_sidecar = run_paths["assets"] / "captions.json"
+            if not legacy_render:
+                if _stage_is_reusable(state, "captions") and caption_sidecar.is_file():
+                    _reuse_stage(state, "captions")
+                    caption_artifact = json.loads(caption_sidecar.read_text(encoding="utf-8"))
+                    caption_artifact["captions"] = [tuple(item) for item in caption_artifact["captions"]]
+                    print(f"      Reused measured captions: {ass_path.name}")
+                else:
+                    begin_stage("captions")
+                    try:
+                        caption_artifact = build_caption_artifact(
+                            story,
+                            audio_stages.get("alignment"),
+                            theme,
+                            ass_path,
+                        )
+                        if not caption_artifact["measured"]:
+                            print(
+                                "      Warning: no measured word alignment; caption timings "
+                                "estimated from the subtitle script"
+                            )
+                        print(
+                            f"      Captions: {caption_artifact['caption_count']} card(s) "
+                            f"→ {ass_path.name} (hook ends {caption_artifact['hook_end']:.2f}s)"
+                        )
+                        # The cards are only needed to write the ASS track; the record keeps the rest.
+                        atomic_write_json(
+                            caption_sidecar,
+                            {key: value for key, value in caption_artifact.items() if key != "cards"},
+                        )
+                        finish_stage("captions", [ass_path, caption_sidecar])
+                    except Exception as caption_error:
+                        fail_stage("captions", caption_error)
+                        print(f"      ❌ ERROR: Caption build failed: {caption_error}")
+                        sys.exit(1)
+
+            if audio_duration > constraints.max_duration:
+                print(f"      ❌ ERROR: Narration is {audio_duration:.1f}s; maximum is {constraints.max_duration}s")
+                sys.exit(1)
+
+            if legacy_render and not _stage_is_reusable(state, "captions"):
+                state.begin_stage("captions")
+                state.complete_stage("captions", [])
+
+            # Step 7: Assemble video (with advanced multi-asset editing)
+            print("\n[7/8] 🎬 Assembling cinematic video...")
+            shot_plan = None
+            width, height = tuple(getattr(config, "target_resolution", (1080, 1920)))
+            fps = int(getattr(config, "target_fps", 30))
             try:
-                os.remove(audio_path)
-                print(f"      Cleaned up: {audio_path.name}")
+                assets_sidecar = run_paths["assets"] / "assets.json"
+                if _stage_is_reusable(state, "assets") and assets_sidecar.is_file():
+                    _reuse_stage(state, "assets")
+                    if visual_future is not None:  # cannot normally happen: the prefetch is skipped when reusable
+                        visual_future.cancel()
+                        visual_pool.shutdown(wait=False)
+                    visual_result, is_multi_asset = deserialize_visual_result(
+                        json.loads(assets_sidecar.read_text(encoding="utf-8"))
+                    )
+                    print("      Reusing persisted visual asset selection")
+                else:
+                    begin_stage("assets")
+                    # Get visual assets (join the background fetch if it was started)
+                    if visual_future is not None:
+                        visual_result, is_multi_asset = visual_future.result()
+                        visual_pool.shutdown(wait=True)
+                    else:
+                        visual_result, is_multi_asset = get_visual_clips(
+                            archetype.name,
+                            story.voice_script,
+                            story.duration_seconds,
+                            use_multi_asset=config.use_multi_asset_editing,
+                            story=story,
+                            trend_topic=selected_story_trend,
+                            output_dir=run_paths["assets"],
+                            audio_timeline=audio_timeline,
+                            run_id=run_id,
+                            bake_captions=legacy_render,
+                        )
+                    # Shared library clips are copied into the run, so every recorded visual is run-owned.
+                    visual_result = _run_owned_visuals(
+                        visual_result, is_multi_asset, run_paths["assets"], _fruit_roots(run_paths)
+                    )
+                    atomic_write_json(assets_sidecar, serialize_visual_result(visual_result, is_multi_asset))
+                    finish_stage(
+                        "assets",
+                        [*asset_paths_from_visual_result(visual_result, is_multi_asset), assets_sidecar],
+                    )
+
+                edit_timeline = None
+                if is_multi_asset and audio_timeline is not None:
+                    try:
+                        from pipeline.edit_timeline import build_edit_timeline
+
+                        asset_paths = [
+                            getattr(asset, "path", asset)
+                            for asset in (visual_result or [])
+                        ]
+                        edit_timeline = build_edit_timeline(
+                            story,
+                            audio_timeline,
+                            asset_paths,
+                        )
+                        print(f"      Edit timeline: {len(edit_timeline.beats)} measured beats")
+                    except (TypeError, ValueError) as timeline_error:
+                        print(f"      Warning: Beat edit timeline skipped: {timeline_error}")
+
+                # Create output paths
+                safe_title = "".join(c for c in metadata.title if c.isalnum() or c in (' ', '-', '_')).strip()
+                safe_title = slugify(safe_title, 50)
+                short_dir = run_paths["final"]
+                output_path = short_dir / f"{safe_title}.mp4"
+                short_id = run_id
+                render_reused = _stage_is_reusable(state, "render")
+                if render_reused:
+                    output_path = _reuse_stage(state, "render")[0]  # the video is recorded first
+                    print(f"      Reused rendered video: {output_path.name}")
+                    persisted_plan = short_dir / "shot_plan.json"
+                    if persisted_plan.exists():
+                        try:
+                            from pipeline.render.shot_plan import ShotPlan
+
+                            shot_plan = ShotPlan.from_dict(
+                                json.loads(persisted_plan.read_text(encoding="utf-8"))
+                            )
+                        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                            shot_plan = None
+                else:
+                    begin_stage("render")
+                    ass_path = (caption_artifact or {}).get("ass_path")
+                    if legacy_render:
+                        if is_surreal_lane:
+                            print("      Using legacy surreal assembly (captions baked into the bed)...")
+                            from pipeline.surreal_visuals import assemble_surreal_video
+
+                            assemble_surreal_video(
+                                story,
+                                visual_result,
+                                audio_path,
+                                output_path,
+                                target_resolution=(width, height),
+                                target_fps=fps,
+                            )
+                        elif is_multi_asset:
+                            # Use advanced assembler for shorts
+                            print(f"      Using multi-asset editing ({len(visual_result)} clips)...")
+                            from pipeline.advanced_visual_assembler import assemble_advanced_video
+                            assemble_advanced_video(
+                                story, visual_result, str(output_path),
+                                str(audio_path), archetype.name,
+                                edit_timeline=edit_timeline,
+                            )
+                        else:
+                            # Use standard assembler
+                            print(f"      Visual: {Path(visual_result).name}...")
+                            from pipeline.visual_assembler import assemble_video
+                            assemble_video(
+                                story,
+                                visual_result,
+                                str(output_path),
+                                str(audio_path),
+                                target_resolution=(width, height),
+                                target_fps=fps,
+                            )
+                    elif is_surreal_lane:
+                        print("      Using direct FFmpeg surreal assembly (visual + measured audio + captions)...")
+                        from pipeline.surreal_visuals import assemble_surreal_video
+
+                        assemble_surreal_video(
+                            story,
+                            visual_result,
+                            audio_path,
+                            output_path,
+                            target_resolution=(width, height),
+                            target_fps=fps,
+                            ass_path=ass_path,
+                        )
+                        shot_plan = build_production_shot_plan(
+                            story,
+                            audio_stages.get("alignment"),
+                            [visual_result],
+                            story.duration_seconds,
+                            width=width,
+                            height=height,
+                            fps=fps,
+                            theme=theme,
+                            sequential_asset=True,
+                        )
+                    else:
+                        # Default stock lane: one measured plan drives every cut, and
+                        # FFmpeg burns the same ASS track the QA gates inspect.
+                        print(
+                            f"      Using measured shot plan over "
+                            f"{len(asset_paths_from_visual_result(visual_result, is_multi_asset))} asset(s)..."
+                        )
+                        from pipeline.render.ffmpeg_renderer import RenderOptions, render_short
+
+                        shot_plan = build_production_shot_plan(
+                            story,
+                            audio_stages.get("alignment"),
+                            visual_result if is_multi_asset else [visual_result],
+                            story.duration_seconds,
+                            width=width,
+                            height=height,
+                            fps=fps,
+                            theme=theme,
+                        )
+                        render_result = render_short(
+                            shot_plan,
+                            audio_path,
+                            output_path,
+                            ass_path=ass_path,
+                            options=RenderOptions(
+                                width=width,
+                                height=height,
+                                fps=fps,
+                                workdir=str(run_paths["assets"] / "render_work"),
+                            ),
+                            progress=lambda message: print(f"      {message}"),
+                        )
+                        for warning in render_result.warnings:
+                            print(f"      Warning: {warning}")
+
+                    if shot_plan is not None:
+                        atomic_write_json(short_dir / "shot_plan.json", shot_plan.to_dict())
+
+                    print(f"      Output: {output_path.name}")
+                    finish_stage(
+                        "render",
+                        [output_path, *([short_dir / "shot_plan.json"] if shot_plan is not None else [])],
+                    )
+        
+                # Extract thumbnail from first frame with hook text overlay
+                begin_stage("package")
+                thumbnail_path = short_dir / f"{safe_title}_thumbnail.jpg"
+                if legacy_render:
+                    thumb_result = extract_thumbnail(
+                        str(output_path),
+                        str(thumbnail_path),
+                        timestamp=getattr(config, "thumbnail_timestamp", 0.0),
+                    )
+                else:
+                    from pipeline.render.ffmpeg_renderer import extract_cover
+
+                    try:
+                        thumb_result = extract_cover(
+                            str(output_path),
+                            str(thumbnail_path),
+                            timestamp=getattr(config, "thumbnail_timestamp", 0.0),
+                            width=width,
+                            height=height,
+                        )
+                    except Exception as cover_error:
+                        print(f"      Warning: FFmpeg cover failed ({cover_error}); using MoviePy")
+                        thumb_result = extract_thumbnail(
+                            str(output_path),
+                            str(thumbnail_path),
+                            timestamp=getattr(config, "thumbnail_timestamp", 0.0),
+                        )
+                if thumb_result:
+                    print(f"      Thumbnail: {thumbnail_path.name}")
+        
+                # Generate A/B thumbnail variants for testing (red vs orange accent)
+                if thumb_result:
+                    try:
+                        from pipeline.advanced_visual_assembler import generate_thumbnail_variants
+                        variants = generate_thumbnail_variants(
+                            story,
+                            archetype.name,
+                            getattr(config, "target_resolution", (1080, 1920)),
+                        )
+                        from PIL import Image
+                        for variant_name, overlay in variants.items():
+                            if overlay is None:
+                                continue
+                            variant_path = short_dir / f"{safe_title}_thumbnail_{variant_name}.jpg"
+                            base_img = Image.open(thumbnail_path).convert("RGBA")
+                            overlay_img = Image.fromarray(overlay).resize(base_img.size)
+                            combined = Image.alpha_composite(base_img, overlay_img)
+                            combined.convert("RGB").save(variant_path, "JPEG", quality=95)
+                            print(f"      Thumbnail variant {variant_name}: {variant_path.name}")
+                    except Exception as ab_error:
+                        print(f"      Warning: Thumbnail A/B variants skipped: {ab_error}")
+        
+                # Save metadata text file
+                metadata_path = short_dir / "metadata.txt"
+                with open(metadata_path, "w", encoding="utf-8") as f:
+                    f.write(f"═══════════════════════════════════════════════════\n")
+                    f.write(f"PLOTFLICKS VIDEO METADATA\n")
+                    f.write(f"═══════════════════════════════════════════════════\n\n")
+                    f.write(f"📌 TITLE:\n{metadata.title}\n\n")
+                    f.write(f"📝 DESCRIPTION:\n{metadata.description}\n\n")
+                    f.write(f"🏷️ TAGS:\n{', '.join(metadata.tags)}\n\n")
+                    f.write(f"═══════════════════════════════════════════════════\n")
+                    f.write(f"PRODUCTION DETAILS\n")
+                    f.write(f"═══════════════════════════════════════════════════\n\n")
+                    f.write(f"🎭 Archetype: {archetype.name}\n")
+                    f.write(f"📂 Category: {getattr(story, 'content_category', getattr(archetype, 'content_category', 'mystery'))}\n")
+                    f.write(f"🖼️ Visual mode: {getattr(story, 'visual_mode', getattr(archetype, 'visual_mode', 'stock'))}\n")
+                    f.write(f"🎵 Music Mood: {getattr(story, 'music_mood', getattr(archetype, 'music_mood', 'tense'))}\n")
+                    f.write(f"📈 Trend Topic: {selected_story_trend or 'none'}\n")
+                    f.write(f"⏱️ Duration: {story.duration_seconds:.1f}s\n")
+                    f.write(f"🤖 AI Provider: {config.ai_provider if config.use_ai_stories else 'Template'}\n")
+                    f.write(f"🎙️ TTS: {tts_provider_used}\n")
+                    f.write(f"🎬 Multi-asset: {'Yes' if is_multi_asset else 'No'}\n")
+                    f.write(f"📈 Viral Score: {viral_audit.score:.1f}/100 ({viral_audit.grade})\n")
+                    f.write(f"✅ Content Quality: {content_quality.passed} — {content_quality.reason}\n")
+                    if blueprint and blueprint.is_complete():
+                        f.write(f"📋 Blueprint: 6-stage narrative\n")
+                        for stage_name, text in blueprint.to_stage_list():
+                            f.write(f"   [{stage_name.upper()}] {text}\n")
+                        if blueprint.emotional_hook_type:
+                            f.write(f"   Emotional hook: {blueprint.emotional_hook_type}\n")
+                        if blueprint.comment_bait:
+                            f.write(f"   Comment bait: {blueprint.comment_bait}\n")
+                    f.write(f"📅 Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
+                    f.write(f"═══════════════════════════════════════════════════\n")
+                    f.write(f"VIRAL STRATEGY AUDIT\n")
+                    f.write(f"═══════════════════════════════════════════════════\n\n")
+                    f.write(format_audit(viral_audit))
+                    f.write(f"\n\n")
+                    f.write(f"📜 FULL SCRIPT:\n{story.voice_script}\n")
+                print(f"      Metadata: {metadata_path.name}")
+
+                # Save structured post_metadata.json for upload automation
+                post_meta_path = short_dir / "post_metadata.json"
+                atomic_write_json(
+                    post_meta_path,
+                    {
+                            "title": metadata.title,
+                            "description": metadata.description,
+                            "tags": metadata.tags,
+                            "category": metadata.category,
+                            "video_file": output_path.name,
+                            "thumbnail_file": f"{safe_title}_thumbnail.jpg" if thumb_result else None,
+                            "archetype": archetype.name,
+                            "content_category": getattr(story, "content_category", getattr(archetype, "content_category", "mystery")),
+                            "visual_mode": getattr(story, "visual_mode", getattr(archetype, "visual_mode", "stock")),
+                            "mood": getattr(story, "mood", getattr(archetype, "mood", "dark_cinematic")),
+                            "music_mood": getattr(story, "music_mood", getattr(archetype, "music_mood", "tense")),
+                            "duration_seconds": story.duration_seconds,
+                            "trend_topic": selected_story_trend,
+                            "hook_line": story.hook_line,
+                            "viral_score": viral_audit.score,
+                            "viral_grade": viral_audit.grade,
+                            "tts_engine": tts_provider_used,
+                            "ai_provider": config.ai_provider if config.use_ai_stories else "template",
+                            "multi_asset": is_multi_asset,
+                            "content_quality": {
+                                "passed": content_quality.passed,
+                                "reason": content_quality.reason,
+                            },
+                            "generated_at": datetime.now().isoformat(),
+                            "script": story.voice_script,
+                        },
+                )
+                print(f"      Post metadata: {post_meta_path.name}")
+
+                if getattr(config, "save_viral_audit", True):
+                    audit_path = short_dir / "viral_audit.json"
+                    atomic_write_json(
+                        audit_path,
+                        {
+                                "selected": viral_audit.to_dict(),
+                                "trend_topic": selected_story_trend,
+                                "trend_idea_bank": candidate_trends,
+                                "blueprint": blueprint.to_dict() if blueprint else None,
+                                "emotional_hook_type": getattr(story, "emotional_hook_type", ""),
+                                "comment_bait": getattr(story, "comment_bait", ""),
+                                "loop_trigger": getattr(story, "loop_trigger", ""),
+                                "candidates": [
+                                    {
+                                        "rank": index,
+                                        "trend_topic": _story_trend_topic(candidate, primary_trend),
+                                        "score": audit.score,
+                                        "grade": audit.grade,
+                                        "hook": candidate.hook_line,
+                                        "script": candidate.voice_script,
+                                        "audit": audit.to_dict(),
+                                        "blueprint": getattr(candidate, "blueprint", None).to_dict() if getattr(candidate, "blueprint", None) else None,
+                                        "emotional_hook_type": getattr(candidate, "emotional_hook_type", ""),
+                                    }
+                                    for index, (candidate, audit) in enumerate(scored_candidates, start=1)
+                                ],
+                        },
+                    )
+                    print(f"      Viral audit: {audit_path.name}")
+
+                package_files = [
+                    *sorted(short_dir.glob(f"{safe_title}_thumbnail*.jpg")),
+                    metadata_path,
+                    post_meta_path,
+                    *([short_dir / "viral_audit.json"] if (short_dir / "viral_audit.json").is_file() else []),
+                ]
+                finish_stage("package", package_files)
+        
+                # Keep the final audio artifact beside the run manifest by default.
+                if audio_path.exists() and not getattr(config, "retain_run_assets", True):
+                    try:
+                        os.remove(audio_path)
+                        print(f"      Cleaned up: {audio_path.name}")
+                    except Exception as e:
+                        print(f"      Warning: Could not delete temp audio: {e}")
+
+            except FileNotFoundError as e:
+                fail_stage(running_stage[0] if running_stage else "render", e)
+                print(f"      ❌ ERROR: {e}")
+                sys.exit(1)
             except Exception as e:
-                print(f"      Warning: Could not delete temp audio: {e}")
-
-    except FileNotFoundError as e:
-        fail_stage(running_stage[0] if running_stage else "render", e)
-        print(f"      ❌ ERROR: {e}")
-        sys.exit(1)
-    except Exception as e:
-        fail_stage(running_stage[0] if running_stage else "render", e)
-        print(f"      ❌ ERROR: Failed to assemble video: {e}")
-        import traceback
-        traceback.print_exc()
-        sys.exit(1)
+                fail_stage(running_stage[0] if running_stage else "render", e)
+                print(f"      ❌ ERROR: Failed to assemble video: {e}")
+                import traceback
+                traceback.print_exc()
+                sys.exit(1)
     
-    # Step 8: Validate and queue
-    print("\n[8/8] ✅ Validating output...")
-    begin_stage("qa")
-    try:
-        invalidate_shorts_qa_report(short_dir)
-    except RuntimeError as invalidation_error:
-        fail_stage("qa", invalidation_error)
-        print(f"      ❌ ERROR: {invalidation_error}")
-        sys.exit(1)
-    overall_passed = False
-    production_report = None
-    verdicts = []
-    qa_details = {"passed": False, "error": "QA did not complete"}
-    try:
-        result = validate_output(story, str(output_path), constraints, config)
-        from pipeline.audio.qa import validate_audio_artifact, validate_timeline_bounds
-        from pipeline.audio.timeline import AudioTimeline
-        from pipeline.visual_quality import evaluate_video_file
-
-        audio_qa = validate_audio_artifact(audio_path, audio_duration)
-        timeline_for_qa = audio_timeline or AudioTimeline(
-            duration_seconds=audio_duration,
-            segments=(),
-        )
-        timeline_qa = validate_timeline_bounds(
-            timeline_for_qa,
-            story.subtitle_script,
-        )
-        visual_qa = evaluate_video_file(str(output_path))
-        overall_passed = (
-            result.passed
-            and content_quality.passed
-            and audio_qa.passed
-            and timeline_qa.passed
-            and visual_qa.passed
-        )
-        if overall_passed:
-            print(f"      Validation: PASSED ✓")
-        else:
-            if not result.passed:
-                print(f"      Technical validation: WARNING - {result.reason}")
-            if not content_quality.passed:
-                print(f"      Content validation: WARNING - {content_quality.reason}")
-            if not audio_qa.passed:
-                print(f"      Audio validation: WARNING - {audio_qa.reason}")
-            if not timeline_qa.passed:
-                print(f"      Timeline validation: WARNING - {timeline_qa.reason}")
-            if not visual_qa.passed:
-                print("      Visual validation: WARNING - sampled frames failed quality gates")
-
-        # Production QA: every gate measures the delivered file and the exact
-        # artifacts the renderer consumed (plan, captions, alignment, loudness).
-        # The legacy renderers have no measured plan or ASS track, so they keep
-        # the legacy validation only instead of reporting bogus gate failures.
-        if legacy_render:
+            # Step 8: Validate and queue
+            print("\n[8/8] ✅ Validating output...")
+            begin_stage("qa")
+            try:
+                invalidate_shorts_qa_report(short_dir)
+            except RuntimeError as invalidation_error:
+                fail_stage("qa", invalidation_error)
+                print(f"      ❌ ERROR: {invalidation_error}")
+                sys.exit(1)
+            overall_passed = False
             production_report = None
-        else:
-            production_report = run_delivery_qa(
-                video_path=output_path,
-                audio_path=audio_path,
-                shot_plan=shot_plan,
-                caption_artifact=caption_artifact,
-                audio_stages=audio_stages,
-                story=story,
-                constraints=constraints,
-                audio_duration=audio_duration,
-                width=width,
-                height=height,
-                fps=fps,
-            )
-        if production_report is not None:
-            for gate in production_report.gates:
-                if gate.passed:
-                    continue
-                label = "FAILED" if gate.severity == "error" else "WARNING"
-                print(
-                    f"      Production QA {label}: {gate.name} "
-                    f"— {gate.measured} (expected {gate.expected})"
-                )
-            if production_report.passed:
-                print(
-                    f"      Production QA: PASSED ✓ "
-                    f"({len(production_report.gates)} gates)"
-                )
+            verdicts = []
+            qa_details = {"passed": False, "error": "QA did not complete"}
+            try:
+                result = validate_output(story, str(output_path), constraints, config)
+                from pipeline.audio.qa import validate_audio_artifact, validate_timeline_bounds
+                from pipeline.audio.timeline import AudioTimeline
+                from pipeline.visual_quality import evaluate_video_file
 
-        build_passed = overall_passed and (
-            production_report is None or production_report.passed
-        )
-        verdicts.extend([
-            _verdict("technical", result.passed, result.reason),
-            _verdict("story_content", content_quality.passed, content_quality.reason),
-            _verdict("audio", audio_qa.passed, audio_qa.reason),
-            _verdict("timeline", timeline_qa.passed, timeline_qa.reason),
-            _verdict("visual", visual_qa.passed,
-                     "visual quality passed" if visual_qa.passed
-                     else "sampled frames failed visual quality gates"),
-        ])
-        if production_report is not None:
-            production_failures = [gate.name for gate in production_report.failures()]
-            verdicts.append(_verdict(
-                "production", production_report.passed,
-                "production QA passed" if production_report.passed
-                else "production QA failed: " + ", ".join(production_failures),
-                {"failures": production_failures,
-                 "warnings": [gate.name for gate in production_report.warnings()]},
-            ))
-        # Diagnostics only: written after the final verdict, never before it.
-        qa_details = {
-                "passed": build_passed,
-                "production": (
-                    production_report.to_dict() if production_report else None
+                audio_qa = validate_audio_artifact(audio_path, audio_duration)
+                timeline_for_qa = audio_timeline or AudioTimeline(
+                    duration_seconds=audio_duration,
+                    segments=(),
+                )
+                timeline_qa = validate_timeline_bounds(
+                    timeline_for_qa,
+                    story.subtitle_script,
+                )
+                visual_qa = evaluate_video_file(str(output_path))
+                overall_passed = (
+                    result.passed
+                    and content_quality.passed
+                    and audio_qa.passed
+                    and timeline_qa.passed
+                    and visual_qa.passed
+                )
+                if overall_passed:
+                    print(f"      Validation: PASSED ✓")
+                else:
+                    if not result.passed:
+                        print(f"      Technical validation: WARNING - {result.reason}")
+                    if not content_quality.passed:
+                        print(f"      Content validation: WARNING - {content_quality.reason}")
+                    if not audio_qa.passed:
+                        print(f"      Audio validation: WARNING - {audio_qa.reason}")
+                    if not timeline_qa.passed:
+                        print(f"      Timeline validation: WARNING - {timeline_qa.reason}")
+                    if not visual_qa.passed:
+                        print("      Visual validation: WARNING - sampled frames failed quality gates")
+
+                # Production QA: every gate measures the delivered file and the exact
+                # artifacts the renderer consumed (plan, captions, alignment, loudness).
+                # The legacy renderers have no measured plan or ASS track, so they keep
+                # the legacy validation only instead of reporting bogus gate failures.
+                if legacy_render:
+                    production_report = None
+                else:
+                    production_report = run_delivery_qa(
+                        video_path=output_path,
+                        audio_path=audio_path,
+                        shot_plan=shot_plan,
+                        caption_artifact=caption_artifact,
+                        audio_stages=audio_stages,
+                        story=story,
+                        constraints=constraints,
+                        audio_duration=audio_duration,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                    )
+                if production_report is not None:
+                    for gate in production_report.gates:
+                        if gate.passed:
+                            continue
+                        label = "FAILED" if gate.severity == "error" else "WARNING"
+                        print(
+                            f"      Production QA {label}: {gate.name} "
+                            f"— {gate.measured} (expected {gate.expected})"
+                        )
+                    if production_report.passed:
+                        print(
+                            f"      Production QA: PASSED ✓ "
+                            f"({len(production_report.gates)} gates)"
+                        )
+
+                build_passed = overall_passed and (
+                    production_report is None or production_report.passed
+                )
+                verdicts.extend([
+                    _verdict("technical", result.passed, result.reason),
+                    _verdict("story_content", content_quality.passed, content_quality.reason),
+                    _verdict("audio", audio_qa.passed, audio_qa.reason),
+                    _verdict("timeline", timeline_qa.passed, timeline_qa.reason),
+                    _verdict("visual", visual_qa.passed,
+                             "visual quality passed" if visual_qa.passed
+                             else "sampled frames failed visual quality gates"),
+                ])
+                if production_report is not None:
+                    production_failures = [gate.name for gate in production_report.failures()]
+                    verdicts.append(_verdict(
+                        "production", production_report.passed,
+                        "production QA passed" if production_report.passed
+                        else "production QA failed: " + ", ".join(production_failures),
+                        {"failures": production_failures,
+                         "warnings": [gate.name for gate in production_report.warnings()]},
+                    ))
+                # Diagnostics only: written after the final verdict, never before it.
+                qa_details = {
+                        "passed": build_passed,
+                        "production": (
+                            production_report.to_dict() if production_report else None
+                        ),
+                        "technical": {"passed": result.passed, "reason": result.reason},
+                        "content": {
+                            "passed": content_quality.passed,
+                            "reason": content_quality.reason,
+                        },
+                        "audio": {
+                            "passed": audio_qa.passed,
+                            "reason": audio_qa.reason,
+                            "measured_duration": audio_qa.measured_duration,
+                            "loudness_measured": audio_qa.loudness_measured,
+                        },
+                        "timeline": {
+                            "passed": timeline_qa.passed,
+                            "reason": timeline_qa.reason,
+                        },
+                        "visual": visual_qa.to_dict(),
+                        "tts": {
+                            "provider": audio_stages.get("tts_provider", ""),
+                            "model": audio_stages.get("tts_model", ""),
+                            "fallback_used": bool(audio_stages.get("fallback_used", False)),
+                            "cache_hit": bool(audio_stages.get("cache_hit", False)),
+                        },
+                }
+            except Exception as e:
+                fail_stage("qa", e)
+                print(f"      ❌ ERROR: Validation failed: {e}")
+                from pipeline.qa.gates import GateResult, Status
+
+                verdicts.append(GateResult("validation", Status.ERROR, f"checker error: {e}",
+                                           {"exception": f"{type(e).__name__}: {e}"}, True))
+                qa_details = {"passed": False, "error": str(e)}
+
+            # Record the production facts next to the outputs: these are the numbers a
+            # reviewer otherwise has to dig out of four separate artifacts.
+            drift_facts = audio_stages.get("drift") or {}
+            loudness_facts = audio_stages.get("loudness") or {}
+            production_summary = {
+                "story_engine": story_engine_mode,
+                "tts_mode": str(audio_stages.get("tts_mode", "") or ""),
+                "tts_calls": int(audio_stages.get("tts_calls", 0) or 0),
+                "alignment_method": str(audio_stages.get("alignment_method", "") or ""),
+                "script_ratio": float(audio_stages.get("script_ratio", 0.0) or 0.0),
+                "drift_score": (
+                    float(drift_facts.get("max_distance", 0.0))
+                    if isinstance(drift_facts, dict)
+                    else None
                 ),
-                "technical": {"passed": result.passed, "reason": result.reason},
-                "content": {
-                    "passed": content_quality.passed,
-                    "reason": content_quality.reason,
-                },
-                "audio": {
-                    "passed": audio_qa.passed,
-                    "reason": audio_qa.reason,
-                    "measured_duration": audio_qa.measured_duration,
-                    "loudness_measured": audio_qa.loudness_measured,
-                },
-                "timeline": {
-                    "passed": timeline_qa.passed,
-                    "reason": timeline_qa.reason,
-                },
-                "visual": visual_qa.to_dict(),
-                "tts": {
-                    "provider": audio_stages.get("tts_provider", ""),
-                    "model": audio_stages.get("tts_model", ""),
-                    "fallback_used": bool(audio_stages.get("fallback_used", False)),
-                    "cache_hit": bool(audio_stages.get("cache_hit", False)),
-                },
-        }
-    except Exception as e:
-        fail_stage("qa", e)
-        print(f"      ❌ ERROR: Validation failed: {e}")
-        from pipeline.qa.gates import GateResult, Status
-
-        verdicts.append(GateResult("validation", Status.ERROR, f"checker error: {e}",
-                                   {"exception": f"{type(e).__name__}: {e}"}, True))
-        qa_details = {"passed": False, "error": str(e)}
-
-    # Record the production facts next to the outputs: these are the numbers a
-    # reviewer otherwise has to dig out of four separate artifacts.
-    drift_facts = audio_stages.get("drift") or {}
-    loudness_facts = audio_stages.get("loudness") or {}
-    production_summary = {
-        "story_engine": story_engine_mode,
-        "tts_mode": str(audio_stages.get("tts_mode", "") or ""),
-        "tts_calls": int(audio_stages.get("tts_calls", 0) or 0),
-        "alignment_method": str(audio_stages.get("alignment_method", "") or ""),
-        "script_ratio": float(audio_stages.get("script_ratio", 0.0) or 0.0),
-        "drift_score": (
-            float(drift_facts.get("max_distance", 0.0))
-            if isinstance(drift_facts, dict)
-            else None
-        ),
-        "drift_passed": (
-            bool(drift_facts.get("passed"))
-            if isinstance(drift_facts, dict) and drift_facts
-            else None
-        ),
-        "loudness_lufs": (
-            float(loudness_facts.get("integrated_lufs", 0.0))
-            if isinstance(loudness_facts, dict)
-            else None
-        ),
-        "true_peak_db": (
-            float(loudness_facts.get("true_peak_db", 0.0))
-            if isinstance(loudness_facts, dict)
-            else None
-        ),
-        "caption_count": len(caption_artifact["captions"]) if caption_artifact else 0,
-        "caption_source": (
-            "measured" if caption_artifact and caption_artifact["measured"] else "estimated"
-        ),
-        "shot_count": len(shot_plan.shots) if shot_plan is not None else 0,
-        "renderer": "legacy" if legacy_render else "shot-plan",
-        "qa_passed": bool(production_report.passed) if production_report else None,
-        "qa_failures": (
-            [gate.name for gate in production_report.failures()]
-            if production_report
-            else []
-        ),
-        "qa_warnings": (
-            [gate.name for gate in production_report.warnings()]
-            if production_report
-            else []
-        ),
-    }
-    try:
-        state.set_metadata("production", production_summary)
-    except OSError as error:
-        print(f"      Warning: Could not persist production summary: {error}")
-
-    # Content QA: the render gates only measure the render. They happily passed
-    # videos whose story was about the wrong fruit, whose character was the
-    # wrong colour, and whose captions were clipped by the frame edge. Every gate
-    # runs before the one write of qa_report.json. A checker that raises becomes
-    # an ERROR result (run_gates), and any ERROR or blocking FAIL keeps the
-    # artifact out of the queue.
-    from pipeline.content_qa import content_gate
-    from pipeline.qa.gates import Status
-
-    # Every file the queue or upload ships is bound by this verdict and re-checked at admission.
-    shipped_files = {"metadata.txt": metadata_path, "post_metadata.json": post_meta_path}
-    if thumb_result:
-        shipped_files["thumbnail.jpg"] = thumbnail_path
-    qa_report = finalize_shorts_qa(
-        short_id, short_dir, output_path, archetype.name,
-        [*((verdict.gate_id, _replay_gate(verdict)) for verdict in verdicts), ("content", content_gate)],
-        deliverables=shipped_files,
-    )
-    atomic_write_json(short_dir / "qa_details.json", qa_details)
-    if running_stage[:1] == ["qa"]:
-        # The verdict is in qa_report.json. A passing verdict completes the stage and the run. A
-        # blocking verdict fails the stage and leaves the run open, as HEAD did; qa always reruns.
-        if qa_report.blocks_publish:
-            blocking_gates = [result.gate_id for result in qa_report.results if result.blocks_publish]
-            fail_stage("qa", RuntimeError("QA verdict blocks publish: " + ", ".join(blocking_gates)))
-        else:
-            finish_stage("qa", [short_dir / SHORTS_QA_REPORT_FILENAME, short_dir / "qa_details.json"])
-            _mark_run_complete(state)
-    content_result = next(result for result in qa_report.results if result.gate_id == "content")
-    for _check in content_result.evidence.get("checks", []):
-        if not _check.get("passed"):
-            print(f"      Content QA: FAILED — {_check['name']}: {_check.get('detail', '')}")
-    if content_result.status == Status.PASS:
-        print("      Content QA: PASSED ✓")
-    elif content_result.status == Status.ERROR:
-        print(f"      Content QA: FAILED — checker error: {content_result.message}")
-    else:
-        print(f"      Content QA: FAILED — {content_result.message}")
-
-    qa_passed = not qa_report.blocks_publish
-    if not qa_passed:
-        blocking = [result.gate_id for result in qa_report.results if result.blocks_publish]
-        if content_result.blocks_publish:
-            print("      CONTENT QA FAILED")
-        print("      ❌ QA gate failed; upload queueing is disabled for this artifact: "
-              + ", ".join(blocking))
-        if qa_strict:
-            raise SystemExit(1)
-        print(
-            "      QA is warn-only (--qa-warn / qa_strict=False); "
-            "keeping the artifact for review."
-        )
-
-    # Queueing/uploading is intentionally opt-in; this system defaults to
-    # generate-only as requested.
-    if getattr(config, "enable_queue", False) and qa_passed:
-        # Admission is independent of strict mode: a missing, unreadable,
-        # blocking or changed-artifact report never reaches the queue.
-        from pipeline.qa.gates import PublishBlocked
-
-        try:
-            admit_short_for_queue(short_dir, output_path, shipped_files)
-        except PublishBlocked as blocked:
-            print(f"      ❌ Queue admission blocked: {blocked}")
-            raise SystemExit(1)
-        try:
-            from backend.queue_manager import QueueManager
-            qm = QueueManager()
-            short_data = {
-                'id': short_id,
-                'video_path': str(output_path),
-                'thumbnail_path': str(thumbnail_path) if thumb_result else None,
-                'script': story.voice_script,
-                'titles': [metadata.title],
-                'archetype': archetype.name,
-                 'content_category': getattr(story, 'content_category', getattr(archetype, 'content_category', 'mystery')),
-                 'visual_mode': getattr(story, 'visual_mode', getattr(archetype, 'visual_mode', 'stock')),
-                 'mood': getattr(story, 'mood', getattr(archetype, 'mood', 'dark_cinematic')),
-                'duration': story.duration_seconds,
-                'hook': story.hook_line,
-                'description': metadata.description,
-                'tags': metadata.tags,
-                'viral_score': viral_audit.score,
-                'viral_grade': viral_audit.grade,
-                'viral_audit': viral_audit.to_dict(),
-                'trend_topic': selected_story_trend,
-                'trend_idea_bank': candidate_trends,
-                'ai_provider': config.ai_provider if config.use_ai_stories else 'template',
-                'tts_engine': tts_provider_used,
-                'music_mood': getattr(story, 'music_mood', getattr(archetype, 'music_mood', 'tense')),
+                "drift_passed": (
+                    bool(drift_facts.get("passed"))
+                    if isinstance(drift_facts, dict) and drift_facts
+                    else None
+                ),
+                "loudness_lufs": (
+                    float(loudness_facts.get("integrated_lufs", 0.0))
+                    if isinstance(loudness_facts, dict)
+                    else None
+                ),
+                "true_peak_db": (
+                    float(loudness_facts.get("true_peak_db", 0.0))
+                    if isinstance(loudness_facts, dict)
+                    else None
+                ),
+                "caption_count": len(caption_artifact["captions"]) if caption_artifact else 0,
+                "caption_source": (
+                    "measured" if caption_artifact and caption_artifact["measured"] else "estimated"
+                ),
+                "shot_count": len(shot_plan.shots) if shot_plan is not None else 0,
+                "renderer": "legacy" if legacy_render else "shot-plan",
+                "qa_passed": bool(production_report.passed) if production_report else None,
+                "qa_failures": (
+                    [gate.name for gate in production_report.failures()]
+                    if production_report
+                    else []
+                ),
+                "qa_warnings": (
+                    [gate.name for gate in production_report.warnings()]
+                    if production_report
+                    else []
+                ),
             }
-            qm.add_short(short_data)
-            print(f"      Queue: Added as 'pending_approval'")
-        except Exception as e:
-            print(f"      Warning: Queue add failed: {e}")
-    else:
-        print("      Queue: Disabled (generate-only mode)")
+            try:
+                state.set_metadata("production", production_summary)
+            except OSError as error:
+                print(f"      Warning: Could not persist production summary: {error}")
+
+            # Content QA: the render gates only measure the render. They happily passed
+            # videos whose story was about the wrong fruit, whose character was the
+            # wrong colour, and whose captions were clipped by the frame edge. Every gate
+            # runs before the one write of qa_report.json. A checker that raises becomes
+            # an ERROR result (run_gates), and any ERROR or blocking FAIL keeps the
+            # artifact out of the queue.
+            from pipeline.content_qa import content_gate
+            from pipeline.qa.gates import Status
+
+            # Every file the queue or upload ships is bound by this verdict and re-checked at admission.
+            shipped_files = {"metadata.txt": metadata_path, "post_metadata.json": post_meta_path}
+            if thumb_result:
+                shipped_files["thumbnail.jpg"] = thumbnail_path
+            qa_report = finalize_shorts_qa(
+                short_id, short_dir, output_path, archetype.name,
+                [*((verdict.gate_id, _replay_gate(verdict)) for verdict in verdicts), ("content", content_gate)],
+                deliverables=shipped_files,
+            )
+            atomic_write_json(short_dir / "qa_details.json", qa_details)
+            if running_stage[:1] == ["qa"]:
+                # The verdict is in qa_report.json. A passing verdict completes the stage and the run. A
+                # blocking verdict fails the stage and leaves the run open, as HEAD did; qa always reruns.
+                if qa_report.blocks_publish:
+                    blocking_gates = [result.gate_id for result in qa_report.results if result.blocks_publish]
+                    fail_stage("qa", RuntimeError("QA verdict blocks publish: " + ", ".join(blocking_gates)))
+                else:
+                    finish_stage("qa", [short_dir / SHORTS_QA_REPORT_FILENAME, short_dir / "qa_details.json"])
+                    _mark_run_complete(state)
+            content_result = next(result for result in qa_report.results if result.gate_id == "content")
+            for _check in content_result.evidence.get("checks", []):
+                if not _check.get("passed"):
+                    print(f"      Content QA: FAILED — {_check['name']}: {_check.get('detail', '')}")
+            if content_result.status == Status.PASS:
+                print("      Content QA: PASSED ✓")
+            elif content_result.status == Status.ERROR:
+                print(f"      Content QA: FAILED — checker error: {content_result.message}")
+            else:
+                print(f"      Content QA: FAILED — {content_result.message}")
+
+            qa_passed = not qa_report.blocks_publish
+            if not qa_passed:
+                blocking = [result.gate_id for result in qa_report.results if result.blocks_publish]
+                if content_result.blocks_publish:
+                    print("      CONTENT QA FAILED")
+                print("      ❌ QA gate failed; upload queueing is disabled for this artifact: "
+                      + ", ".join(blocking))
+                if qa_strict:
+                    raise SystemExit(1)
+                print(
+                    "      QA is warn-only (--qa-warn / qa_strict=False); "
+                    "keeping the artifact for review."
+                )
+
+            # Queueing/uploading is intentionally opt-in; this system defaults to
+            # generate-only as requested.
+            if getattr(config, "enable_queue", False) and qa_passed:
+                # Admission is independent of strict mode: a missing, unreadable,
+                # blocking or changed-artifact report never reaches the queue.
+                from pipeline.qa.gates import PublishBlocked
+
+                try:
+                    admit_short_for_queue(short_dir, output_path, shipped_files)
+                except PublishBlocked as blocked:
+                    print(f"      ❌ Queue admission blocked: {blocked}")
+                    raise SystemExit(1)
+                try:
+                    from backend.queue_manager import QueueManager
+                    qm = QueueManager()
+                    short_data = {
+                        'id': short_id,
+                        'video_path': str(output_path),
+                        'thumbnail_path': str(thumbnail_path) if thumb_result else None,
+                        'script': story.voice_script,
+                        'titles': [metadata.title],
+                        'archetype': archetype.name,
+                         'content_category': getattr(story, 'content_category', getattr(archetype, 'content_category', 'mystery')),
+                         'visual_mode': getattr(story, 'visual_mode', getattr(archetype, 'visual_mode', 'stock')),
+                         'mood': getattr(story, 'mood', getattr(archetype, 'mood', 'dark_cinematic')),
+                        'duration': story.duration_seconds,
+                        'hook': story.hook_line,
+                        'description': metadata.description,
+                        'tags': metadata.tags,
+                        'viral_score': viral_audit.score,
+                        'viral_grade': viral_audit.grade,
+                        'viral_audit': viral_audit.to_dict(),
+                        'trend_topic': selected_story_trend,
+                        'trend_idea_bank': candidate_trends,
+                        'ai_provider': config.ai_provider if config.use_ai_stories else 'template',
+                        'tts_engine': tts_provider_used,
+                        'music_mood': getattr(story, 'music_mood', getattr(archetype, 'music_mood', 'tense')),
+                    }
+                    qm.add_short(short_data)
+                    print(f"      Queue: Added as 'pending_approval'")
+                except Exception as e:
+                    print(f"      Warning: Queue add failed: {e}")
+            else:
+                print("      Queue: Disabled (generate-only mode)")
     
-    # Final summary
-    print()
-    print("╔" + "═" * 50 + "╗")
-    print("║" + " ✨ PIPELINE COMPLETE ✨ ".center(50) + "║")
-    print("╚" + "═" * 50 + "╝")
-    print()
-    print(f"📁 Output Location: {short_dir}")
-    print(f"🎬 Video: {output_path.name}")
-    print(f"📸 Thumbnail: {thumbnail_path.name if thumb_result else 'N/A'}")
-    print(f"📋 Metadata: metadata.txt")
-    print()
-    print("🚀 Features Used:")
-    print(f"   • AI Story: {config.ai_provider.upper() if config.use_ai_stories else 'Templates'}")
-    print(f"   • TTS: {tts_provider_used}")
-    print(f"   • Music: {'Mood-matched bed' if getattr(config, 'use_background_music', False) else 'Voice only'}")
-    print(f"   • Editing: {'Multi-asset' if is_multi_asset else 'Single asset'}")
-    print()
-    print("Ready for review and upload! 🚀")
-    print()
+            # Final summary
+            print()
+            print("╔" + "═" * 50 + "╗")
+            print("║" + " ✨ PIPELINE COMPLETE ✨ ".center(50) + "║")
+            print("╚" + "═" * 50 + "╝")
+            print()
+            print(f"📁 Output Location: {short_dir}")
+            print(f"🎬 Video: {output_path.name}")
+            print(f"📸 Thumbnail: {thumbnail_path.name if thumb_result else 'N/A'}")
+            print(f"📋 Metadata: metadata.txt")
+            print()
+            print("🚀 Features Used:")
+            print(f"   • AI Story: {config.ai_provider.upper() if config.use_ai_stories else 'Templates'}")
+            print(f"   • TTS: {tts_provider_used}")
+            print(f"   • Music: {'Mood-matched bed' if getattr(config, 'use_background_music', False) else 'Voice only'}")
+            print(f"   • Editing: {'Multi-asset' if is_multi_asset else 'Single asset'}")
+            print()
+            print("Ready for review and upload! 🚀")
+            print()
+    except RunLocked as error:
+        print(f"❌ ERROR: {error}", file=sys.stderr)
+        raise SystemExit(1) from error
 
 
 if __name__ == "__main__":

@@ -222,6 +222,8 @@ def inputs_fingerprint(inputs: Mapping[str, Any]) -> str:
 class RunState:
     """Durable, lane-tagged stage manifest that gates resumption.
 
+    Operation-id fencing protects state writes, not external side effects.
+
     Assumptions:
 
     - Single writer per run directory. An instance remembers the attempts it began;
