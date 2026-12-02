@@ -343,7 +343,7 @@ class DurationBriefWarningTests(unittest.TestCase):
         }]
         with patch("pipeline.sideplot_runner._loudness", return_value={"integrated_lufs": -16.0, "true_peak_db": -2.0}), \
                 patch("pipeline.sideplot_runner._black_ranges", return_value=[]), \
-                patch("pipeline.sideplot_runner._production_qa", return_value={"passed": True, "failures": []}), \
+                patch("pipeline.sideplot_runner._production_qa", return_value={"passed": True, "failures": [], "warnings": [], "gates": []}), \
                 patch("pipeline.sideplot_runner._run"):
             errors, qa = _quality_report(
                 {"scenes": [{"narration": "A line."}]}, scenes, [], {}, probe,

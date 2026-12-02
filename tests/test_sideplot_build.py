@@ -717,6 +717,9 @@ class BriefIntentTests(unittest.TestCase):
             (run / "metadata.json").write_text(
                 json.dumps(_metadata_payload(package)), encoding="utf-8"
             )
+            from tests.test_sideplot_upload import _write_passing_qa_report
+
+            _write_passing_qa_report(run)
             long_url = "https://example.com/" + ("b" * 240) + ".jpg"
             (run / "asset_manifest.json").write_text(
                 json.dumps(

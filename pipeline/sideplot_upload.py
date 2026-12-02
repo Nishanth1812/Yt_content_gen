@@ -490,6 +490,23 @@ def _load_asset_manifest(run_path: Path) -> list[Mapping[str, Any]] | None:
     return [asset for asset in assets if isinstance(asset, Mapping)]
 
 
+def _require_ready_build(run_path: Path) -> None:
+    """Refuse unless ``build_report.json`` says the run finished READY_FOR_REVIEW.
+
+    TEST_ONLY_RENDER, FAILED_QA and FAILED_STAGE runs are reviewable but never
+    uploadable, even when their QA report happens to read clean.
+    """
+    from pipeline.qa.gates import PublishBlocked
+
+    path = run_path / "build_report.json"
+    try:
+        status = json.loads(path.read_text(encoding="utf-8")).get("status")
+    except (OSError, ValueError, AttributeError) as error:
+        raise PublishBlocked("build report missing or unreadable; the run did not finish") from error
+    if status != "READY_FOR_REVIEW":
+        raise PublishBlocked(f"build status is {status!r}, not READY_FOR_REVIEW")
+
+
 def publish_upload(
     run_dir: str | Path,
     videos_root: str | Path | None = None,
@@ -517,6 +534,14 @@ def publish_upload(
         raise FileNotFoundError(f"master.mp4 not found in {run_path}")
     if not cover.is_file():
         raise FileNotFoundError(f"cover.jpg not found in {run_path}")
+
+    # Queue admission, independent of strict QA: the build must have finished
+    # as READY_FOR_REVIEW, and the QA report must be present, readable,
+    # non-blocking, and must match master.mp4's exact bytes.
+    from pipeline.qa.admission import require_admission
+
+    _require_ready_build(run_path)
+    require_admission(run_path, master)
 
     if metadata is None:
         metadata_path = run_path / "metadata.json"

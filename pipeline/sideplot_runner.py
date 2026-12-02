@@ -1374,24 +1374,19 @@ def _quality_report(
     except Exception as error:
         errors.append(f"output does not decode cleanly: {error}")
 
-    # Shared production-QA gate, measured from the delivered file. By default a
-    # failure is a warning (the render's own checks above already gate the build);
-    # SIDEPLOT_STRICT_QA=1 promotes the objective failures to hard errors.
+    # Shared production-QA gate, measured from the delivered file.
+    # The shared production gate (run_sideplot) owns every blocking decision on
+    # these results. Here they are display-only warnings for the build report.
     production_qa = _production_qa(package, scenes, captions, master, duration, audio, profile)
     if "error" in production_qa:
         warnings.append(production_qa["error"])
         production_status = "unmeasured"
     else:
         production_status = "passed" if production_qa.get("passed") else "warnings"
-        strict = os.getenv("SIDEPLOT_STRICT_QA", "").lower() in {"1", "true", "yes"}
-        for gate in production_qa["failures"]:
+        for gate in production_qa["failures"] + production_qa["warnings"]:
             if gate["name"] not in _QA_SURFACED_GATES:
                 continue
-            message = f"production QA {gate['name']}: {gate['measured']} — {gate['detail']}".strip(" —")
-            if strict:
-                errors.append(message)
-            else:
-                warnings.append(message)
+            warnings.append(f"production QA {gate['name']}: {gate['measured']} — {gate['detail']}".strip(" —"))
 
     summary = {
         "duration": round(probe["duration_seconds"], 2),
@@ -1446,6 +1441,126 @@ _QA_SURFACED_GATES = frozenset(
         "policy.banned_phrases",
     }
 )
+
+
+def _sideplot_strict_qa() -> bool:
+    return os.getenv("SIDEPLOT_STRICT_QA", "").lower() in {"1", "true", "yes"}
+
+
+#: Editorial judgement gates. A failure here is blocking only under
+#: SIDEPLOT_STRICT_QA; otherwise it is a warning and the render keeps its old
+#: status. Every other error-severity production gate is objective and always
+#: blocks READY_FOR_REVIEW, as does any gate whose checker crashed.
+_EDITORIAL_QA_GATES = frozenset(
+    {
+        "captions.hook_present",
+        "captions.hook_readable",
+        "captions.max_lines",
+        "captions.text_share",
+        "captions.safe_area",
+        "audio.alignment",
+        "audio.voice_drift",
+    }
+)
+_CHECKER_CRASH_EXPECTED = "gate raised an exception; see detail"
+
+
+def _is_checker_crash(gate: Mapping[str, Any]) -> bool:
+    """``production_qa._gate`` marks a gate whose checker raised this way."""
+    return gate.get("expected") == _CHECKER_CRASH_EXPECTED
+
+
+def _shared_qa_gate(production_qa: dict[str, Any], master: Path, *, strict: bool = False):
+    """Shared production-QA verdict for the delivered master.
+
+    * The checker could not run, or a gate's checker raised -> ERROR, hard.
+    * Any objective (non-editorial) error-severity failure -> FAIL, hard, in
+      both modes.
+    * Editorial failures and surfaced warning-severity failures -> WARN
+      (reviewable and admissible) unless ``strict``, which makes them FAIL, hard.
+    * Otherwise PASS.
+
+    Only ERROR and FAIL with ``evidence["hard"]`` stop READY_FOR_REVIEW. Any
+    non-pass result with ``blocks_publish`` also refuses queue admission.
+    """
+    from pipeline.qa.gates import GateResult, Status
+
+    digest = file_hash(master)
+    base = {"video_path": str(master), "sha256": digest}
+    if "error" in production_qa:
+        return GateResult("production", Status.ERROR, str(production_qa["error"]), {**base, "hard": True}, True)
+
+    failures = list(production_qa.get("failures", []))
+    crashed = [gate["name"] for gate in failures if _is_checker_crash(gate)]
+    hard = [gate["name"] for gate in failures if _is_checker_crash(gate) or gate["name"] not in _EDITORIAL_QA_GATES]
+    soft = [
+        gate["name"] for gate in failures
+        if not _is_checker_crash(gate) and gate["name"] in _EDITORIAL_QA_GATES
+    ]
+    soft += [gate["name"] for gate in production_qa.get("warnings", []) if gate.get("name") in _QA_SURFACED_GATES]
+    evidence = {**base, "hard": False, "failed_gates": hard, "warned_gates": soft}
+
+    if crashed:
+        details = "; ".join(f"{gate['name']}: {gate.get('detail', '')}" for gate in failures if _is_checker_crash(gate))
+        return GateResult("production", Status.ERROR, "production checker crashed: " + details,
+                          {**evidence, "hard": True}, True)
+    if hard:
+        return GateResult("production", Status.FAIL, "objective production QA failed: " + ", ".join(hard),
+                          {**evidence, "hard": True}, True)
+    if soft and strict:
+        return GateResult("production", Status.FAIL,
+                          "production QA failed under SIDEPLOT_STRICT_QA: " + ", ".join(soft),
+                          {**evidence, "hard": True}, True)
+    if soft:
+        return GateResult("production", Status.WARN, "warn-only production QA: " + ", ".join(soft),
+                          evidence, False)
+    return GateResult("production", Status.PASS, "objective production QA passed", evidence, False)
+
+
+def _write_qa_report(work: Path, shared_report, legacy: dict[str, Any]) -> None:
+    """Write the admission-gating QaReport and keep the legacy summary keys.
+
+    ``backend/sideplot_youtube_schedule.py`` still reads ``status`` and
+    ``summary`` from this file; ``QaReport.load`` ignores extra keys, so both
+    readers see what they expect.
+    """
+    atomic_write_json(work / "qa_report.json", {**legacy, **shared_report.to_dict()})
+
+
+def _invalidate_qa_report(work: Path) -> None:
+    """Remove a QA verdict left by an earlier attempt in this work directory.
+
+    If the file cannot be removed it is overwritten with a blocking report, so
+    admission refuses it either way. Raises ``RuntimeError`` only if neither works.
+    """
+    from pipeline.qa.gates import GateResult, QaReport, Status
+
+    path = work / "qa_report.json"
+    try:
+        path.unlink(missing_ok=True)
+        return
+    except OSError as unlink_error:
+        blocking = QaReport(
+            "qa_invalidated", "sideplot",
+            [GateResult(
+                "qa_invalidated", Status.ERROR,
+                "QA report invalidated by a new run or resume; QA must run again",
+                {"reason": str(unlink_error)}, True,
+            )],
+            datetime.now(timezone.utc).isoformat(),
+        )
+        try:
+            blocking.write(path)
+        except OSError as write_error:
+            raise RuntimeError(f"cannot invalidate stale QA report {path}: {write_error}") from write_error
+
+
+def _remove_stale_build_report(work: Path) -> None:
+    path = work / "build_report.json"
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        raise RuntimeError(f"cannot remove stale build report {path}: {error}") from error
 
 
 def _production_qa(
@@ -1660,6 +1775,11 @@ def run_sideplot(
             raise ValueError("Run is already complete; start a new run to render changes")
     else:
         work.mkdir(parents=True, exist_ok=False)
+    # Guards passed: this attempt replaces any verdict an earlier attempt left.
+    try:
+        _invalidate_qa_report(work)
+    finally:
+        _remove_stale_build_report(work)
     atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": "RUNNING", "package": package["_package_path"], "package_sha256": package_digest})
     report: dict[str, Any] = {"content_id": package["content_id"], "run_id": run_id, "stages": {}, "stage_seconds": {}, "status": "RUNNING", "warnings": [], "analytics": _run_analytics_block(cues)}
     current_stage = "asset_acquisition"
@@ -1841,12 +1961,32 @@ def run_sideplot(
             package, scenes, captions, assets, probe, master, duration,
             caption_source=caption_source, profile=profile,
         )
-        report["warnings"].extend(qa["warnings"])
+        from pipeline.qa.gates import GateContext, GateResult, Status, run_gates
+        strict_qa = _sideplot_strict_qa()
+        shared_report = run_gates(
+            [("production", lambda ctx: _shared_qa_gate(qa["production_qa"], master, strict=strict_qa))],
+            GateContext(run_id, "sideplot", work, master, {}),
+        )
         if qa_errors:
-            report.update({"status": "FAILED_QA", "qa_errors": qa_errors})
-            atomic_write_json(work / "qa_report.json", {"status": "FAILED_QA", **qa})
-            raise RuntimeError("QA failed: " + "; ".join(qa_errors))
+            shared_report.results.append(GateResult("render", Status.FAIL, "; ".join(qa_errors), {"hard": True}, True))
+        report["warnings"].extend(qa["warnings"])
+        # Hard = checker ERROR (incl. exception) or a FAIL that strict mode made
+        # blocking. A warn-only FAIL is still reviewable; it is only refused queue admission.
+        hard_failures = [
+            result for result in shared_report.results
+            if result.status == Status.ERROR or (result.status == Status.FAIL and result.evidence.get("hard"))
+        ]
+        if hard_failures:
+            messages = [result.message for result in hard_failures]
+            report.update({"status": "FAILED_QA", "qa_errors": messages})
+            _write_qa_report(work, shared_report, {"status": "FAILED_QA", **qa})
+            raise RuntimeError("QA failed: " + "; ".join(messages))
+        if shared_report.blocks_publish:
+            report["warnings"].append(
+                "Warn-only production QA failure: the render stays reviewable but is not queue-admissible."
+            )
         report["stage_seconds"]["qa"] = round(time.monotonic() - phase_started, 2)
+        current_stage = "finalize"
         outputs = ["master.mp4", "cover.jpg", "cut_review.jpg", "script.txt", "captions.srt", "metadata.json", "asset_manifest.json", "build_report.json", "qa_report.json", "manifest.json", "edl.json", "research_report.json"]
         if profile.keep_platform_copies:
             outputs += ["instagram_reel.mp4", "youtube_short.mp4"]
@@ -1855,7 +1995,11 @@ def run_sideplot(
         if profile.keep_audio_stems:
             outputs += ["audio/narration.wav", "audio/final_mix.wav"]
         report.update({"status": "TEST_ONLY_RENDER" if package.get("test_only") else "READY_FOR_REVIEW", "duration_seconds": probe["duration_seconds"], "media": probe, "qa": qa["summary"]["production_qa_status"], "output_files": sorted(outputs), "tts_characters": sum(len(scene["narration"]) for scene in package["scenes"]), "tts_model": _narration_model(package, provider), "elapsed_seconds": round(time.monotonic() - started, 2)})
-        atomic_write_json(work / "qa_report.json", {"status": report["status"], **qa, "master_sha256": file_hash(master), "timeline_duration_seconds": duration, "scene_count": len(scenes), "caption_count": len(captions), "asset_count": len(asset_manifest)})
+        _write_qa_report(work, shared_report, {
+            "status": report["status"], **qa, "master_sha256": file_hash(master),
+            "timeline_duration_seconds": duration, "scene_count": len(scenes),
+            "caption_count": len(captions), "asset_count": len(asset_manifest),
+        })
         atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": report["status"], "package": package["_package_path"], "package_sha256": package_digest})
         atomic_write_json(work / "build_report.json", report)
         shutil.rmtree(scratch, ignore_errors=True)
@@ -1866,6 +2010,11 @@ def run_sideplot(
         report.update({"status": status, "failed_stage": current_stage, "error": str(error), "elapsed_seconds": round(time.monotonic() - started, 2)})
         if status == "FAILED_QA" and not (work / "qa_report.json").exists():
             atomic_write_json(work / "qa_report.json", {"status": status, "errors": [str(error)]})
+        if status == "FAILED_STAGE":
+            try:
+                _invalidate_qa_report(work)
+            except RuntimeError as invalidate_error:
+                report["qa_invalidation_error"] = str(invalidate_error)
         atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": status, "failed_stage": current_stage, "package": package["_package_path"], "package_sha256": package_digest, "error": str(error)})
         atomic_write_json(work / "build_report.json", report)
         raise

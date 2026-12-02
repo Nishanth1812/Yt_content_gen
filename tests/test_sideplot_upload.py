@@ -106,7 +106,25 @@ def _make_run_dir(
     (run / "metadata.json").write_text(json.dumps(payload), encoding="utf-8")
     if manifest is not None:
         (run / "asset_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _write_passing_qa_report(run)
     return run
+
+
+def _write_passing_qa_report(run: Path) -> None:
+    """Admission fixture: a finished READY build with a passing QA report bound to master.mp4."""
+    import hashlib
+
+    from pipeline.qa.gates import GateResult, QaReport, Status
+
+    master = run / "master.mp4"
+    digest = hashlib.sha256(master.read_bytes()).hexdigest()
+    evidence = {"video_path": str(master), "sha256": digest}
+    QaReport(
+        "fixture-run", "sideplot",
+        [GateResult("production", Status.PASS, "fixture QA passed", evidence, False)],
+        "2026-12-02T00:00:00+00:00",
+    ).write(run / "qa_report.json")
+    (run / "build_report.json").write_text(json.dumps({"status": "READY_FOR_REVIEW"}), encoding="utf-8")
 
 
 class MetadataTextTests(unittest.TestCase):

@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from backend.youtube_analytics import refresh_planning_report
+from pipeline.qa.gates import PublishBlocked
 from pipeline.sideplot_build import build_from_script
 from pipeline.sideplot_feedback import planning_cues
 from pipeline.sideplot_runner import run_sideplot
@@ -122,6 +123,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.publish and not args.dry_run:
             print(f"upload: {publish_upload(result.output_dir, args.videos_root)}")
         return 0
+    except PublishBlocked as error:
+        print(f"Upload blocked by QA: {error}", file=sys.stderr)
+        return 1
     except Exception as error:
         print(f"Sideplot render failed: {error}", file=sys.stderr)
         return 1
