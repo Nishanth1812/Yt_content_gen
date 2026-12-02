@@ -7,12 +7,14 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
 from core.atomic_io import atomic_write_json
+from core.events import emit_event, scrub_text
 from pipeline.artifacts import LEGACY_MANIFEST_FILENAME, lane_for_legacy_mode
 from pipeline.story_generator import StoryBlueprint, StoryOutput
 from pipeline.performance_plan import PerformancePlan
@@ -221,6 +223,8 @@ class RunState:
         self._data = data
         # stage name -> (operation_id, attempt) of the attempt this instance began.
         self._active: dict[str, tuple[str, int]] = {}
+        # stage name -> monotonic start time of the attempt this instance began (for events).
+        self._started: dict[str, float] = {}
 
     @property
     def _path(self) -> Path:
@@ -257,7 +261,7 @@ class RunState:
         if stored["inputs_fingerprint"] != data["inputs_fingerprint"]:
             # Changed run inputs invalidate every stage; reuse is never inferred.
             stored["inputs_fingerprint"] = data["inputs_fingerprint"]
-            state._invalidate_from(0)
+            state._invalidate_from(0, reason="inputs_changed")
         return state
 
     def begin_stage(self, name: str) -> None:
@@ -278,17 +282,30 @@ class RunState:
             artifacts=[],
         )
         # Regenerating a stage makes everything derived from it stale.
+        before = self._data
         _invalidated(new, new["stage_order"].index(name) + 1)
         new["status"] = "running"
         atomic_write_json(self._path, new)
         self._data = new
         self._active[name] = (record["operation_id"], record["attempt"])
+        self._started[name] = time.monotonic()
+        self._emit("stage_started", stage=name, operation_id=record["operation_id"],
+                   attempt=record["attempt"])
+        self._emit_invalidated(before, new, reason="upstream_restarted", caused_by=name)
 
-    def complete_stage(self, name: str, artifacts: Sequence[Path]) -> None:
+    def complete_stage(
+        self,
+        name: str,
+        artifacts: Sequence[Path],
+        *,
+        usage: Mapping[str, Any] | None = None,
+        cost_usd: float | None = None,
+    ) -> None:
         """Record ``artifacts`` (size + SHA-256) as the output of the running attempt.
 
         Raises ``FileNotFoundError`` if an artifact is missing (the attempt stays running),
         and ``StaleOperationError`` if this instance no longer owns the running attempt.
+        ``usage``/``cost_usd`` are optional and only appear in the emitted event.
         """
         self._require_stage(name)
         new = copy.deepcopy(self._fenced_manifest(name))
@@ -303,16 +320,56 @@ class RunState:
         record.update(state="complete", artifacts=records)
         atomic_write_json(self._path, new)
         self._data = new
+        duration = self._finish_timer(name)
         self._active.pop(name, None)
+        self._emit("stage_completed", stage=name, operation_id=record["operation_id"],
+                   attempt=record["attempt"], duration_s=duration,
+                   artifact_count=len(records),
+                   artifacts=[{"name": Path(r["path"]).name, "size": r["size"]} for r in records],
+                   usage=usage, cost_usd=cost_usd)
 
-    def fail_stage(self, name: str, error: str) -> None:
+    def fail_stage(
+        self,
+        name: str,
+        error: str,
+        *,
+        error_type: str | None = None,
+        usage: Mapping[str, Any] | None = None,
+        cost_usd: float | None = None,
+    ) -> None:
+        """Record a failed attempt. ``error`` is best-effort scrubbed (see core.events)."""
         self._require_stage(name)
         new = copy.deepcopy(self._fenced_manifest(name))
-        new["stages"][name].update(state="failed", error=str(error), artifacts=[])
+        record = new["stages"][name]
+        error_text = scrub_text(str(error))
+        record.update(state="failed", error=error_text, artifacts=[])
         new["status"] = "failed"
         atomic_write_json(self._path, new)
         self._data = new
+        duration = self._finish_timer(name)
         self._active.pop(name, None)
+        self._emit("stage_failed", stage=name, operation_id=record["operation_id"],
+                   attempt=record["attempt"], duration_s=duration, error=error_text,
+                   error_type=error_type, usage=usage, cost_usd=cost_usd)
+
+    def record_resumed(self, name: str) -> None:
+        """Emit ``stage_resumed`` for a stage whose recorded artifacts were validated and reused."""
+        self._require_stage(name)
+        record = self._data["stages"][name]
+        self._emit("stage_resumed", stage=name, operation_id=record["operation_id"],
+                   attempt=record["attempt"], artifact_count=len(record["artifacts"]))
+
+    def has_stage(self, name: str) -> bool:
+        return name in self._data["stages"]
+
+    def artifact_paths(self, name: str) -> list[Path]:
+        """Resolved artifact paths of a ``complete`` stage, in recorded order."""
+        self._require_stage(name)
+        record = self._data["stages"][name]
+        if record["state"] != "complete":
+            raise RunStateError(f"stage {name!r} has no completed artifacts")
+        paths = [self._resolve(entry["path"]) for entry in record["artifacts"]]
+        return [path for path in paths if path is not None]
 
     def can_resume_stage(self, name: str) -> bool:
         self._require_stage(name)
@@ -343,6 +400,7 @@ class RunState:
         new["status"] = "complete"
         atomic_write_json(self._path, new)
         self._data = new
+        self._emit("run_completed", stage_count=len(order))
 
     def _stage_intact(self, name: str) -> bool:
         record = self._data["stages"][name]
@@ -357,12 +415,34 @@ class RunState:
                 return False
         return True
 
-    def _invalidate_from(self, position: int) -> None:
+    def _invalidate_from(self, position: int, reason: str = "integrity") -> None:
+        before = self._data
         new = _invalidated(copy.deepcopy(self._data), position)
         if new == self._data:
             return  # nothing changed: do not rewrite the manifest
         atomic_write_json(self._path, new)
         self._data = new
+        self._emit_invalidated(before, new, reason=reason)
+
+    def _emit(self, event: str, **fields: Any) -> None:
+        # emit_event never raises, so event output cannot change run-state behaviour.
+        emit_event(self._run_dir, event, **fields)
+
+    def _finish_timer(self, name: str) -> float | None:
+        started = self._started.pop(name, None)
+        return None if started is None else round(time.monotonic() - started, 3)
+
+    def _emit_invalidated(
+        self, before: dict[str, Any], after: dict[str, Any], *, reason: str, **extra: Any
+    ) -> None:
+        stages = [
+            stage
+            for stage in after["stage_order"]
+            if after["stages"][stage]["state"] == "invalidated"
+            and before["stages"].get(stage, {}).get("state") != "invalidated"
+        ]
+        if stages:
+            self._emit("stage_invalidated", stages=stages, reason=reason, **extra)
 
     def _fenced_manifest(self, name: str) -> dict[str, Any]:
         """Re-read the persisted manifest and confirm this instance still owns the attempt."""

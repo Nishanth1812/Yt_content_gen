@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from core.events import EVENTS_FILENAME
 import pipeline.run_state as run_state_module
 from pipeline.run_state import MANIFEST_FILENAME, RunState, inputs_fingerprint
 
@@ -157,7 +158,8 @@ def test_failed_manifest_write_leaves_previous_manifest(tmp_path, monkeypatch):
 
     assert (tmp_path / MANIFEST_FILENAME).read_bytes() == before
     assert "render" not in _read_manifest(tmp_path)["stages"]
-    assert [p.name for p in tmp_path.iterdir()] == [MANIFEST_FILENAME]
+    # events.jsonl is the one legitimate sibling; any temp or partial file still fails here.
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name != EVENTS_FILENAME) == [MANIFEST_FILENAME]
 
 
 def test_restarting_upstream_stage_invalidates_downstream(tmp_path):
