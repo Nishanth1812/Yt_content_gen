@@ -32,26 +32,30 @@ The export root defaults to `C:/Yt_Videos` on Windows and `~/Yt_Videos` elsewher
   `PEXELS_API_KEY` (stock visuals), `YOUTUBE_API_KEY` / Twitch credentials
   (ClipNova auto-fetch). Missing optional keys degrade to documented fallbacks.
 
-Install from `pyproject.toml` (setuptools backend, package discovery limited to
-`core*`, `pipeline*`, `backend*`):
+Install from the committed lockfile with [uv](https://docs.astral.sh/uv/). The
+`test` extra provides pytest and audio analysis dependencies; the `media` extra
+adds local speech synthesis, transcription and voice embedding models.
 
-```powershell
-# With uv (uv.lock is committed):
-uv sync
+On Linux, for the lightweight test environment:
 
-# Or into the repo's conventional virtual environment:
-python -m venv .venv-impl
-.\.venv-impl\Scripts\python.exe -m pip install -e .
+```bash
+uv sync --locked --extra test
+uv run --locked python scripts/fetch_fonts.py
+uv run --locked python -m pytest -m "not ffmpeg and not windows and not network"
 ```
 
-The repo consistently invokes the implementation interpreter as
-`.venv-impl\Scripts\python.exe`. One refresh is needed after pulling renderer
-changes:
+Install FFmpeg and ffprobe on PATH for media tests, and fetch the project fonts
+using the command above. On Windows, install the full media environment:
 
 ```powershell
-.\.venv-impl\Scripts\python.exe -m pip install "moviepy>=1.0.3,<2.0"
-# or: uv pip install --python .venv-impl\Scripts\python.exe --upgrade "moviepy>=1.0.3,<2.0"
+uv sync --locked --extra test --extra media
+uv run --locked python scripts/fetch_fonts.py
 ```
+
+To roll back to the previous dependency configuration, restore `pyproject.toml`
+and `uv.lock` from the revision immediately before this change, then recreate
+the environment from those files. Existing output roots (`YT_OUTPUT_ROOT` and
+`CONTENT_ROOT`) are independent of the installation and need not change.
 
 ---
 
