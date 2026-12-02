@@ -19,7 +19,6 @@ Returns: (audio_path, duration, stages_completed)
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 import wave
 from dataclasses import asdict, replace
@@ -27,6 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 from core.config import AUDIO_PRESETS, PipelineConfig
+from core.subprocess_runner import run_checked
 from pipeline.artifacts import atomic_write_json, content_hash, file_hash
 from pipeline.audio import mixdown
 from pipeline.audio.aligner import (
@@ -152,7 +152,7 @@ def convert_to_wav(
         str(temporary),
     ]
     try:
-        subprocess.run(command, check=True, capture_output=True, timeout=300)
+        run_checked(command, timeout_s=300, label="convert audio")
         if not temporary.is_file() or temporary.stat().st_size <= 0:
             raise RuntimeError(f"ffmpeg produced no audio for {source}")
         os.replace(temporary, destination)

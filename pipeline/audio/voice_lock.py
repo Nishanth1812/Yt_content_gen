@@ -37,11 +37,12 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
+
+from core.subprocess_runner import run_checked
 
 try:
     import numpy as np
@@ -333,7 +334,7 @@ def _ffmpeg_decode(path: Path) -> Any:
     try:
         with tempfile.TemporaryDirectory(prefix="voice_lock_") as temp_dir:
             decoded = Path(temp_dir) / "decoded.wav"
-            subprocess.run(
+            run_checked(
                 [
                     ffmpeg,
                     "-y",
@@ -347,13 +348,14 @@ def _ffmpeg_decode(path: Path) -> Any:
                     str(_SAMPLE_RATE),
                     str(decoded),
                 ],
-                check=True,
-                capture_output=True,
-                timeout=60,
+                timeout_s=60, label="voice lock decode",
             )
             data, source_rate = sf.read(str(decoded), dtype="float32")  # type: ignore[union-attr]
             return _resample(np.asarray(data, dtype=np.float64), int(source_rate))
     except Exception:
+        # Includes SubprocessFailed / SubprocessTimeout: an undecodable clip keeps
+        # the documented fail-closed result (scores 0.0 / "undecodable") instead
+        # of aborting the voice-lock check.
         return None
 
 

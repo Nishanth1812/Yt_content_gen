@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +16,7 @@ from core.config import (
     PipelineConfig,
     sideplot_tts_provider,
 )
+from core.subprocess_runner import run_checked
 from pipeline.artifacts import ContentLayout, RunManifest, atomic_write_json, atomic_write_text
 from pipeline.audio.elevenlabs_tts import ElevenLabsTTSConfig, elevenlabs_key
 from pipeline.audio.openrouter_tts import OpenRouterTTSConfig
@@ -86,13 +86,11 @@ def _write_manifest(manifest: RunManifest) -> None:
 
 
 def _probe_video(path: Path) -> dict[str, Any]:
-    result = subprocess.run(
+    result = run_checked(
         [
             "ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)
         ],
-        capture_output=True,
-        text=True,
-        check=True,
+        timeout_s=300, label="probe video",
     )
     payload = json.loads(result.stdout)
     streams = payload.get("streams", [])

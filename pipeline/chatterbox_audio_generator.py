@@ -12,6 +12,8 @@ import warnings
 from pathlib import Path
 from typing import Optional, Tuple
 
+from core.subprocess_runner import run_checked, SubprocessFailed, SubprocessTimeout
+
 os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("TQDM_DISABLE", "1")
@@ -315,9 +317,9 @@ def apply_audio_post_processing(input_path: str, output_path: str) -> str:
     No tone shaping is applied on purpose: multi-band EQ plus de-essing added
     an audible "processed podcast" sheen that made the voice read as synthetic.
     """
-    import subprocess
     
-    def run_chain(filter_chain: str, success_message: str) -> bool:
+    def run_chain(filter_chain: str, success_message: str) -> None:
+        # run_checked raises SubprocessFailed / SubprocessTimeout on error.
         cmd = [
             'ffmpeg', '-y', '-i', input_path,
             '-af', filter_chain,
@@ -326,32 +328,22 @@ def apply_audio_post_processing(input_path: str, output_path: str) -> str:
             '-acodec', 'pcm_s16le',
             output_path
         ]
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=180
-        )
-        if result.returncode == 0:
-            print(success_message)
-            return True
-        return False
+        run_checked(cmd, timeout_s=180, label="audio mastering")
+        print(success_message)
 
     try:
         premium_chain = 'highpass=f=100,acompressor=threshold=-24dB:ratio=2.5:attack=8:release=100:knee=4,loudnorm=I=-16:LRA=7:TP=-2.0,alimiter=limit=0.794:attack=5:release=50'
-        if run_chain(premium_chain, "      Broadcast mastering applied"):
-            return output_path
-
-        # A filter-specific failure can still be salvaged with the bare minimum.
-        fallback_chain = 'highpass=f=100,loudnorm=I=-16:LRA=7:TP=-2.0'
-        if run_chain(fallback_chain, "      Fallback mastering applied"):
-            return output_path
-
-        print(f"      Warning: Mastering failed, using original")
-        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(input_path, output_path)
+        try:
+            run_chain(premium_chain, "      Broadcast mastering applied")
+        except SubprocessFailed:
+            # A filter-specific failure can still be salvaged with the bare minimum.
+            # If the fallback fails too, its SubprocessFailed propagates to the caller.
+            fallback_chain = 'highpass=f=100,loudnorm=I=-16:LRA=7:TP=-2.0'
+            run_chain(fallback_chain, "      Fallback mastering applied")
         return output_path
 
+    except (SubprocessFailed, SubprocessTimeout):
+        raise
     except Exception as e:
         print(f"      Warning: Could not master audio ({e}), using original")
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)

@@ -10,12 +10,12 @@ from __future__ import annotations
 import base64
 import mimetypes
 import os
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 import requests
+from core.subprocess_runner import run_checked
 
 
 DEFAULT_MODEL = "fish-audio/s2.1-pro-free:free"
@@ -205,7 +205,7 @@ def pcm_to_wav(
         str(destination),
     ]
     try:
-        subprocess.run(command, check=True, capture_output=True, timeout=300)
+        run_checked(command, timeout_s=300, label="convert audio")
     except Exception as error:  # noqa: BLE001 - re-raised with the file name
         raise RuntimeError(
             f"Cannot convert raw PCM narration {source} to WAV: {error}"

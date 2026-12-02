@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
-import subprocess
 from functools import lru_cache
+
+from core.subprocess_runner import SubprocessFailed, SubprocessTimeout, run_checked
 
 
 def parse_encoder_names(output: str) -> set[str]:
@@ -21,14 +22,11 @@ def parse_encoder_names(output: str) -> set[str]:
 def detect_encoder_names() -> frozenset[str]:
     """Return available FFmpeg encoders; missing FFmpeg means no capabilities."""
     try:
-        result = subprocess.run(
+        result = run_checked(
             ["ffmpeg", "-hide_banner", "-encoders"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
+            timeout_s=5, label="detect encoders",
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, SubprocessFailed, SubprocessTimeout):
         return frozenset()
     return frozenset(parse_encoder_names(result.stdout))
 
@@ -44,7 +42,7 @@ def probe_encoder_runtime(encoder: str) -> bool:
     if encoder != "h264_nvenc":
         return True
     try:
-        result = subprocess.run(
+        result = run_checked(
             [
                 "ffmpeg",
                 "-hide_banner",
@@ -62,12 +60,9 @@ def probe_encoder_runtime(encoder: str) -> bool:
                 "null",
                 "-",
             ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
+            timeout_s=15, label="probe encoder",
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, SubprocessFailed, SubprocessTimeout):
         return False
     return result.returncode == 0
 

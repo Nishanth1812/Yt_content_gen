@@ -20,13 +20,13 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from core.subprocess_runner import RunResult, SubprocessFailed, SubprocessTimeout, run_checked
 from ..audio.mixdown import resolve_ffmpeg_binary, resolve_ffprobe_binary
 from .shot_plan import Shot, ShotPlan
 
@@ -270,28 +270,31 @@ def _run(
     cwd: Path | str | None = None,
     label: str,
     timeout: float = 1800.0,
-) -> subprocess.CompletedProcess[str]:
-    """Run a command list and raise :class:`RenderError` with its stderr tail."""
+) -> RunResult:
+    """Run a media command with a bounded process tree."""
     try:
-        completed = subprocess.run(
-            list(args),
-            cwd=str(cwd) if cwd is not None else None,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=timeout,
+        return run_checked(list(args), cwd=str(cwd) if cwd is not None else None,
+                           label=label, timeout_s=timeout)
+    except SubprocessFailed as exc:
+        error = RenderError(f"{label} failed (exit {exc.returncode}): {_stderr_lines(exc.stderr_tail)}")
+        error.stderr_tail = exc.stderr_tail
+        raise error from exc
+    except SubprocessTimeout as exc:
+        error = RenderError(
+            f"{label}: could not run ffmpeg (timed out after {timeout:g}s): {_stderr_lines(exc.stderr_tail)}"
         )
+        error.stderr_tail = exc.stderr_tail
+        raise error from exc
     except FileNotFoundError as exc:
         raise RenderError(f"{label}: executable not found ({exc})") from exc
-    except (OSError, subprocess.SubprocessError) as exc:
+    except OSError as exc:
         raise RenderError(f"{label}: could not run ffmpeg ({exc})") from exc
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip()
-        tail = " | ".join(detail.splitlines()[-6:]) if detail else "no output"
-        raise RenderError(f"{label} failed (exit {completed.returncode}): {tail}")
-    return completed
+
+
+def _stderr_lines(stderr_tail: str) -> str:
+    """Last six stderr lines joined for a one-line error message (the pre-P1c format)."""
+    lines = (stderr_tail or "").strip().splitlines()
+    return " | ".join(lines[-6:]) if lines else "no output"
 
 
 def _ffprobe_json(path: Path) -> dict[str, Any]:
