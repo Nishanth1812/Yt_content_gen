@@ -356,3 +356,7 @@ valid/invalid manifests and total video bytes.
   [docs/youtube-analytics.md](docs/youtube-analytics.md) — focused operating notes.
 - `docs/research/` and `docs/superpowers/plans/` — research and the measured
   2026-10 pipeline-overhaul record.
+
+### Offline CI and media smoke
+
+Install with `uv sync --locked --extra test`, then run `uv run python -m pytest -q -m "not ffmpeg and not windows and not network" -rs`. The `ffmpeg`, `windows`, and `network` markers identify environment-dependent tests. CI deselects the documented nodes in `ci/known_failures.txt` and runs them separately for visibility. Run `uv run python scripts/smoke_media.py` with ffmpeg and ffprobe on PATH for a disposable synthetic media check.
