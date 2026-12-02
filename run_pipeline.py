@@ -9,9 +9,11 @@ import random
 import os
 import argparse
 import json
+import shutil
 import time
 import uuid
 from concurrent.futures import Future
+from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -19,14 +21,18 @@ from core.constraints import CONSTRAINTS
 from core.archetypes import ARCHETYPES
 from core.config import PipelineConfig
 from pipeline.artifacts import (
+    LEGACY_MANIFEST_FILENAME,
     ContentLayout,
-    RunManifest,
     atomic_write_json,
     atomic_write_text,
     slugify,
 )
 from pipeline.quality_validator import validate_output, validate_story_content
+from pipeline.stage_executor import execute_stage
 from pipeline.run_state import (
+    MANIFEST_FILENAME,
+    RunState,
+    RunStateError,
     deserialize_story,
     deserialize_visual_result,
     serialize_story,
@@ -802,6 +808,9 @@ def _replay_gate(result):
     return replay
 
 
+SHORTS_QA_REPORT_FILENAME = "qa_report.json"  # written once, by finalize_shorts_qa only
+
+
 def invalidate_shorts_qa_report(short_dir) -> None:
     """Remove the QA verdict of an earlier attempt before this run's gates start.
 
@@ -889,6 +898,251 @@ def admit_short_for_queue(short_dir, output_path, shipped_files) -> None:
     require_deliverables(short_dir, shipped_files)
 
 
+# ---------------------------------------------------------------------------
+# Durable run state for the Fruit / PlotFlicks lane
+#
+# One RunState per run folder (final/<run_id>/run_state.json). Stage names and order are
+# constants. Each stage records the run-owned artifacts it produced, under the scripts, assets or
+# final roots, plus the inputs that change its output. A stage that cannot be verified reruns.
+# ---------------------------------------------------------------------------
+FRUIT_LANE = "plotflicks"
+FRUIT_RUN_STATE_VERSION = 1
+FRUIT_MUSIC_DIR = Path(__file__).resolve().parent / "assets" / "music"
+FRUIT_SFX_DIR = Path(__file__).resolve().parent / "assets" / "audio" / "sfx"
+# Pipeline order. A migrated legacy manifest stores its stages sorted by name, so the order is given.
+FRUIT_STAGE_ORDER = ("trends", "scripts", "audio", "captions", "assets", "render", "package", "qa")
+# Non-secret environment switches that change narration, alignment or the voice provider.
+FRUIT_ENV_INPUTS = (
+    "PLOTFLICKS_TTS_PROVIDER",
+    "PLOTFLICKS_TTS_VOICE",
+    "PLOTFLICKS_TTS_RATE",
+    "PLOTFLICKS_TTS_PITCH",
+    "PLOTFLICKS_ALIGNMENT_MODEL",
+    "PLOTFLICKS_CHATTERBOX_FALLBACK",
+    "OPENROUTER_TTS_MODEL",
+    "OPENROUTER_TTS_VOICE",
+    "OPENROUTER_TTS_RESPONSE_FORMAT",
+)
+
+
+def _library_listing(directory: Path) -> dict:
+    """Return a stable availability marker and listing for output-affecting libraries."""
+    try:
+        if not directory.is_dir():
+            return {"status": "unavailable"}
+        def raise_walk_error(error):
+            raise error
+
+        entries = []
+        for root, _, files in os.walk(directory, onerror=raise_walk_error):
+            for name in files:
+                path = Path(root) / name
+                entries.append([path.relative_to(directory).as_posix(), path.stat().st_size])
+        return {"status": "available", "entries": sorted(entries)}
+    except OSError:
+        return {"status": "unavailable"}
+
+
+def _fruit_roots(run_paths: dict) -> dict:
+    """Named roots for every recorded artifact. A resume must pass the same roots."""
+    return {"scripts": run_paths["scripts"], "assets": run_paths["assets"], "final": run_paths["final"]}
+
+
+def _fruit_global_inputs() -> dict:
+    """Run-wide inputs. Bump FRUIT_RUN_STATE_VERSION when code-level behaviour changes."""
+    return {"pipeline_version": FRUIT_RUN_STATE_VERSION}
+
+
+def _fruit_stage_inputs(
+    *, content_lane: str, candidate_count: int, legacy_render: bool, qa_strict: bool,
+    archetype_request: str = "",
+) -> dict:
+    """Per-stage inputs: only the settings each stage's output depends on. Never keys or tokens."""
+    config = PipelineConfig
+    libraries = {"music": _library_listing(FRUIT_MUSIC_DIR), "sfx": _library_listing(FRUIT_SFX_DIR)}
+    return {
+        "trends": {"content_lane": content_lane, "archetype_request": archetype_request},
+        "scripts": {
+            "content_lane": content_lane,
+            "archetype_request": archetype_request,
+            "candidate_count": int(candidate_count),
+            "ai_provider": config.ai_provider,
+            "use_ai_stories": bool(config.use_ai_stories),
+            "ai_fallback_to_templates": bool(config.ai_fallback_to_templates),
+            "strict_content_validation": bool(config.strict_content_validation),
+            "minimum_viral_score": float(config.minimum_viral_score),
+            "constraints": asdict(CONSTRAINTS),
+        },
+        "audio": {
+            "tts_provider": config.tts_provider,
+            "tts_style_version": config.tts_style_version,
+            "use_background_music": bool(config.use_background_music),
+            "background_music_volume": float(config.background_music_volume),
+            "music_fade_in": float(config.music_fade_in),
+            "music_fade_out": float(config.music_fade_out),
+            "env": {name: os.getenv(name, "") for name in FRUIT_ENV_INPUTS},
+            "libraries": libraries,
+            "metadata": {"use_llm": bool(config.use_ai_stories), "ai_provider": config.ai_provider},
+        },
+        "captions": {"caption_theme": config.caption_theme, "legacy_render": bool(legacy_render)},
+        "assets": {
+            "multi_asset": bool(config.use_multi_asset_editing),
+            "num_clip_segments": int(config.num_clip_segments),
+            "legacy_render": bool(legacy_render),
+        },
+        "render": {
+            "legacy_render": bool(legacy_render),
+            "target_resolution": list(config.target_resolution),
+            "target_fps": int(config.target_fps),
+            "video_preset": config.video_preset,
+            "effects_preset": config.effects_preset,
+            "audio_preset": config.audio_preset,
+            "subtitle_style": config.subtitle_style,
+            "transition_style": config.transition_style,
+            "caption_theme": config.caption_theme,
+            "use_hardware_encoder": bool(config.use_hardware_encoder),
+        },
+        "package": {
+            "legacy_render": bool(legacy_render),
+            "thumbnail_timestamp": float(config.thumbnail_timestamp),
+            "save_viral_audit": bool(config.save_viral_audit),
+            "ai_provider": config.ai_provider,
+            "use_ai_stories": bool(config.use_ai_stories),
+        },
+        "qa": {"qa_strict": bool(qa_strict)},
+    }
+
+
+def _persisted_fruit_inputs(run_dir: Path) -> dict:
+    """Run-level values a resume needs, read without writing: v2 metadata, else a legacy manifest."""
+    state = RunState.peek(run_dir, lane=FRUIT_LANE)
+    if state is not None:
+        return state.metadata
+    legacy = RunState.peek_legacy(run_dir, lane=FRUIT_LANE)
+    inputs = legacy.get("inputs") if legacy else None
+    return dict(inputs) if isinstance(inputs, dict) else {}
+
+
+def _stage_is_reusable(state: RunState, name: str) -> bool:
+    """True when the stage's recorded artifacts and inputs still validate, upstream stages included."""
+    return state.has_stage(name) and state.can_resume_stage(name)
+
+
+def _reuse_stage(state: RunState, name: str) -> list[Path]:
+    """Record a reused stage and return its verified artifacts in recorded order."""
+    state.record_resumed(name)
+    return state.artifact_paths(name)
+
+
+def _load_metadata_cache(path: Path):
+    """The cached metadata, or None when it is missing or no longer loads into the current Metadata."""
+    from pipeline.metadata_generator import Metadata
+
+    try:
+        return Metadata(**json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _resolve_audio_path(stored: str, assets_root: Path) -> Path | None:
+    """The narration a recorded audio sidecar names, or None when it is no longer there.
+
+    A path is stored relative to the run's assets root, so a moved content root still resolves.
+    A sidecar written before that holds an absolute path, which resolves only while its file exists.
+    """
+    path = Path(str(stored))
+    resolved = path if path.is_absolute() else assets_root / path
+    return resolved if resolved.is_file() else None
+
+
+def _stored_audio_path(audio_path: Path, assets_root: Path) -> str:
+    """The sidecar's form of the narration path: relative to the assets root when it lies there."""
+    if _is_within(audio_path, assets_root):
+        return Path(audio_path).resolve().relative_to(Path(assets_root).resolve()).as_posix()
+    return str(audio_path)
+
+
+def _reusable_audio(state: RunState, run_paths: dict, sidecar: Path, metadata_path: Path):
+    """The audio stage's record when the stage, its metadata cache and its narration all still load."""
+    if not _stage_is_reusable(state, "audio") or not sidecar.is_file():
+        return None
+    try:
+        artifact = json.loads(sidecar.read_text(encoding="utf-8"))
+        audio_path = _resolve_audio_path(artifact["path"], run_paths["assets"])
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    metadata = _load_metadata_cache(metadata_path)
+    if audio_path is None or metadata is None:
+        return None
+    return {"artifact": artifact, "audio_path": audio_path, "metadata": metadata}
+
+
+def _apply_audio_timing(story, audio_duration: float, audio_timeline) -> None:
+    """Scale the subtitle timing to the measured narration. Runs the same on a fresh run and a reuse."""
+    if story.subtitle_script and story.duration_seconds > 0 and audio_duration > 0:
+        old_duration = story.duration_seconds
+        from pipeline.audio.timing import align_subtitle_script
+
+        story.subtitle_script = align_subtitle_script(
+            story.subtitle_script,
+            old_duration,
+            audio_duration,
+            timeline=audio_timeline,
+        )
+        if abs(old_duration - audio_duration) > 0.1:
+            scale_factor = audio_duration / old_duration
+            print(f"      Rescaled subtitles: {old_duration:.1f}s → {audio_duration:.1f}s (factor: {scale_factor:.2f})")
+    story.duration_seconds = audio_duration
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def _run_owned_visuals(visual_result, is_multi_asset: bool, assets_dir: Path, roots: dict):
+    """Copy each selected clip that lies outside the run's folders, so the run owns what it records.
+
+    Shared stock-library clips are copied into ``assets/visuals``. Clips the run already owns, such
+    as the per-run surreal bed, stay where they are.
+    """
+
+    def owned(source, index: int) -> str:
+        text = str(source)
+        if any(_is_within(Path(text), root) for root in roots.values()):
+            return text
+        target_dir = assets_dir / "visuals"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / f"visual_{index:02d}{Path(text).suffix.lower()}"
+        shutil.copy2(text, target)
+        return str(target)
+
+    if not is_multi_asset:
+        return owned(visual_result, 1)
+    return [replace(clip, path=owned(clip.path, index)) for index, clip in enumerate(visual_result, start=1)]
+
+
+def _archetype_named(name: str):
+    matches = [item for item in ARCHETYPES if item.name.casefold() == str(name).casefold()]
+    return matches[0] if matches else None
+
+
+def _mark_run_complete(state: RunState) -> None:
+    """Mark the run complete once every recorded stage is validated; a refusal fails the run.
+
+    The state refuses when a stage is not intact or was recorded with other inputs. The exit code
+    must say so, because the run's outputs cannot be trusted as the state describes them.
+    """
+    try:
+        state.mark_complete()
+    except RunStateError as error:
+        print(f"      ❌ ERROR: {error}")
+        sys.exit(1)
+
+
 def main():
     parser = build_argument_parser()
     args = parser.parse_args()
@@ -936,34 +1190,29 @@ def main():
 
     theme = get_theme(getattr(config, "caption_theme", "default"))
 
-    # One manifest and one artifact boundary per run. The manifest is written
-    # incrementally so a failed render can resume without repeating API calls.
+    # One durable run state and one artifact boundary per run. Each stage is checkpointed as it
+    # completes, so a failed or interrupted run resumes without repeating finished work.
     layout = ContentLayout.from_value(config.content_root)
     if args.resume:
         if not getattr(config, "enable_stage_resume", True):
             print("❌ ERROR: Stage resume is disabled in PipelineConfig")
             sys.exit(1)
-        resume_manifest_path = layout.manifest_path(args.resume)
-        if not resume_manifest_path.exists():
+        resume_dir = layout.final_root / args.resume
+        if not ((resume_dir / MANIFEST_FILENAME).is_file() or (resume_dir / LEGACY_MANIFEST_FILENAME).is_file()):
             print(f"❌ ERROR: Manifest not found for run '{args.resume}'")
             sys.exit(1)
-        manifest = RunManifest.load(resume_manifest_path)
-        run_id = manifest.run_id
-        run_paths = layout.ensure_run(run_id)
+        run_id = args.resume
+        run_paths = {"final": resume_dir, "scripts": layout.scripts_root / run_id,
+                     "assets": layout.assets_root / "runs" / run_id}
         print(f"      Resuming run: {run_id}")
     else:
         run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         run_paths = layout.ensure_run(run_id)
-        manifest = RunManifest.create(
-            run_id,
-            layout,
-            {
-                "mode": "shorts",
-                "provider": config.ai_provider,
-                "candidate_count": story_candidate_count,
-            },
-        )
-    persisted_inputs = manifest.data.get("inputs", {})
+    try:
+        persisted_inputs = _persisted_fruit_inputs(run_paths["final"]) if args.resume else {}
+    except RunStateError as error:
+        print(f"❌ ERROR: {error}")
+        sys.exit(1)
     if args.resume and args.candidates is None:
         try:
             story_candidate_count = max(
@@ -974,6 +1223,18 @@ def main():
             pass
     persisted_lane = str(persisted_inputs.get("content_lane", "")).strip().lower()
     persisted_archetype = str(persisted_inputs.get("archetype_name", "")).strip()
+    # Older v2 runs may have only a readable trends artifact. Legacy runs rely solely on
+    # their manifest: absent evidence cannot authorize an explicit archetype on resume.
+    if args.resume and not persisted_archetype and (run_paths["final"] / MANIFEST_FILENAME).is_file():
+        try:
+            peeked = RunState.peek(run_paths["final"], lane=FRUIT_LANE, roots=_fruit_roots(run_paths))
+            if (peeked and peeked.has_stage("trends") and peeked._stage_intact("trends")
+                    and (run_paths["scripts"] / "trends.json").resolve() in
+                    [path.resolve() for path in peeked.artifact_paths("trends")]):
+                trend_data = json.loads((run_paths["scripts"] / "trends.json").read_text(encoding="utf-8"))
+                persisted_archetype = str(trend_data.get("archetype_name", "")).strip()
+        except (OSError, ValueError, TypeError, AttributeError, RunStateError):
+            pass
     lane_was_explicit = bool(getattr(args, "_content_lane_explicit", False))
     archetype_was_explicit = bool(getattr(args, "_archetype_explicit", False))
 
@@ -982,6 +1243,9 @@ def main():
             f"❌ ERROR: Resume lane '{persisted_lane}' conflicts with "
             f"explicit --content-lane '{args.content_lane}'"
         )
+        raise SystemExit(2)
+    if args.resume and archetype_was_explicit and not persisted_archetype:
+        print("❌ ERROR: Archetype cannot be verified; start a new run")
         raise SystemExit(2)
     if args.resume and persisted_archetype and archetype_was_explicit:
         if args.archetype.casefold() != persisted_archetype.casefold():
@@ -1000,10 +1264,61 @@ def main():
     if content_lane not in {"surreal", "legacy"}:
         print(f"❌ ERROR: Unsupported content lane '{content_lane}'")
         raise SystemExit(2)
+    # The archetype the run was asked for. A resume uses the recorded request, so the request is
+    # part of the trends and scripts inputs and a changed request reruns them.
+    if args.resume and "archetype_request" in persisted_inputs:
+        archetype_request = str(persisted_inputs["archetype_request"])
+    elif args.resume:
+        archetype_request = persisted_archetype
+    else:
+        archetype_request = args.archetype or ""
     stage_started: dict[str, float] = {}
+
+    if args.resume:
+        run_paths = layout.ensure_run(run_id)
+    libraries = {"music": _library_listing(FRUIT_MUSIC_DIR), "sfx": _library_listing(FRUIT_SFX_DIR)}
+    previous_libraries = persisted_inputs.get("libraries")
+    if args.resume and isinstance(previous_libraries, dict):
+        for name in ("music", "sfx"):
+            previous = previous_libraries.get(name, {})
+            if previous.get("status") != libraries[name]["status"]:
+                print(f"      {name.upper()} library availability changed; audio will rerun")
 
     run_label = requested_archetype or content_lane
     run_started = time.perf_counter()
+
+    try:
+        state = RunState.load_or_create(
+            run_paths["final"],
+            lane=FRUIT_LANE,
+            inputs=_fruit_global_inputs(),
+            stage_inputs=_fruit_stage_inputs(
+                content_lane=content_lane,
+                candidate_count=story_candidate_count,
+                legacy_render=legacy_render,
+                qa_strict=qa_strict,
+                archetype_request=archetype_request,
+            ),
+            roots=_fruit_roots(run_paths),
+            stage_order=FRUIT_STAGE_ORDER,
+        )
+    except RunStateError as error:
+        print(f"❌ ERROR: {error}")
+        sys.exit(1)
+    # Values a resume reads back. Written once for a new run, and carried over from a migrated one.
+    for key, value in (
+        ("content_lane", content_lane),
+        ("candidate_count", story_candidate_count),
+        ("archetype_request", archetype_request),
+        ("libraries", libraries),
+    ):
+        if key not in state.metadata:
+            state.set_metadata(key, value)
+    if state.metadata.get("libraries") != libraries:
+        state.set_metadata("libraries", libraries)
+    if persisted_archetype and not state.metadata.get("archetype_name"):
+        state.set_metadata("archetype_name", persisted_archetype)
+    running_stage: list[str] = []  # the one stage attempt this run has begun and not yet closed
 
     def status(message: str) -> None:
         # One greppable line per event so parallel runs can be told apart.
@@ -1011,38 +1326,35 @@ def main():
         print(f"[{datetime.now():%H:%M:%S}] [{run_label}] +{elapsed // 60}m{elapsed % 60:02d}s {message}")
 
     def begin_stage(name: str) -> None:
-        # The artifact layout predates the measured captions stage. Register it
-        # on demand so resumed manifests from older runs keep working.
-        stages = manifest.data.setdefault("stages", {})
-        if name not in stages:
-            stages[name] = {
-                "status": "pending",
-                "artifact": None,
-                "cache_hit": False,
-                "duration_seconds": None,
-                "error": None,
-            }
         stage_started[name] = time.perf_counter()
-        manifest.start_stage(name)
+        state.begin_stage(name)
+        running_stage[:] = [name]
         status(f"▶ {name} started")
 
-    def finish_stage(name: str, artifact=None, cache_hit: bool = False) -> None:
+    def finish_stage(name: str, artifacts=()) -> None:
         duration = time.perf_counter() - stage_started.get(name, time.perf_counter())
-        status(f"✔ {name} done in {duration:.1f}s" + (" (cached)" if cache_hit else ""))
-        manifest.finish_stage(name, artifact, cache_hit=cache_hit, duration_seconds=duration)
-        try:
-            manifest.write()
-        except OSError as error:
-            print(f"      Warning: Could not persist run manifest: {error}")
+        status(f"✔ {name} done in {duration:.1f}s")
+        state.complete_stage(name, [Path(item) for item in artifacts])
+        running_stage.clear()
 
     def fail_stage(name: str, error: Exception) -> None:
         duration = time.perf_counter() - stage_started.get(name, time.perf_counter())
         status(f"✘ {name} FAILED after {duration:.1f}s: {error}")
-        manifest.fail_stage(name, str(error), duration_seconds=duration)
+        if running_stage[:1] == [name]:
+            state.fail_stage(name, f"{type(error).__name__}: {error}", error_type=type(error).__name__)
+            running_stage.clear()
+
+    def run_stage(name: str, work) -> list[Path]:
+        """Run one stage through the shared executor, with the same progress lines as the others."""
+        started = time.perf_counter()
+        status(f"▶ {name} started")
         try:
-            manifest.write()
-        except OSError:
-            pass
+            artifacts = execute_stage(state, name, work)
+        except BaseException as error:
+            status(f"✘ {name} FAILED after {time.perf_counter() - started:.1f}s: {error}")
+            raise
+        status(f"✔ {name} done in {time.perf_counter() - started:.1f}s")
+        return artifacts
 
     print_banner()
     
@@ -1102,60 +1414,116 @@ def main():
     print(f"      Run ID: {run_id}")
     
     # Step 2: Search trending topics across ALL YouTube Shorts — this drives content direction.
+    # Steps 2 and 3 are one durable stage: the topics and the archetype they lead to are recorded
+    # together, so a resume reuses the same archetype without repeating the search.
+    trends_path = run_paths["scripts"] / "trends.json"
     print("\n[2/8] 🔥 Scanning trending topics across YouTube Shorts...")
     selected_trend = None
     trending_topics = []
-    resume_trends = bool(
-        args.resume
-        and manifest.is_resumable("trends")
-        and isinstance(manifest.data["stages"]["trends"].get("artifact"), dict)
-    )
-    if content_lane == "surreal" and not args.resume:
-        print("      Surreal lane: skipping mandatory trend lock; using original fictional concepts")
-        begin_stage("trends")
-        finish_stage("trends", {"topic_count": 0, "topics": [], "mode": "optional_spark_only"})
-    elif resume_trends:
+    archetype = None
+    trends_reused = _stage_is_reusable(state, "trends")
+    if trends_reused:
         from pipeline.trending_searcher import TrendingTopic
 
-        trend_artifact = manifest.data["stages"]["trends"]["artifact"]
-        trending_topics = [
-            TrendingTopic(**item) for item in trend_artifact.get("topics", [])
-        ]
+        trend_record = json.loads(trends_path.read_text(encoding="utf-8"))
+        recorded_archetype = str(trend_record.get("archetype_name", ""))
+        if archetype_was_explicit and args.archetype.casefold() != recorded_archetype.casefold():
+            # Refused before the reuse is recorded, so a refused resume writes nothing.
+            print(
+                f"❌ ERROR: Resume archetype '{recorded_archetype}' conflicts with "
+                f"explicit --archetype '{args.archetype}'"
+            )
+            raise SystemExit(2)
+        _reuse_stage(state, "trends")
+        trending_topics = [TrendingTopic(**item) for item in trend_record.get("topics", [])]
         if trending_topics:
             selected_trend = trending_topics[0]
         print(f"      Reused {len(trending_topics)} persisted trend topics")
+        archetype = _archetype_named(recorded_archetype)
+        if archetype is None:
+            print(f"      ❌ ERROR: Recorded archetype '{recorded_archetype}' is not configured")
+            sys.exit(1)
+        print(f"      Reused archetype: {archetype.name}")
     else:
-        begin_stage("trends")
-        try:
-            from pipeline.trending_searcher import search_trending_topics
-            trending_topics = search_trending_topics(provider="gemini")
-            if trending_topics:
-                print(f"      Top trending topics right now:")
-                for i, t in enumerate(trending_topics, 1):
-                    print(f"        #{i} [{t.suggested_category}] {t.topic}")
-                    if t.reason:
-                        print(f"           ↳ {t.reason}")
-                selected_trend = trending_topics[0]
-                print(f"      → Selected: \"{selected_trend.topic}\" ({selected_trend.suggested_category})")
+        def _trends_work() -> list[Path]:
+            nonlocal selected_trend, trending_topics, archetype
+            if content_lane == "surreal" and not args.resume:
+                print("      Surreal lane: skipping mandatory trend lock; using original fictional concepts")
             else:
-                print("      No trending data available — using random selection.")
-        except Exception as e:
-            print(f"      Trending search unavailable: {e}")
-        finish_stage(
-            "trends",
-            {
-                "topic_count": len(trending_topics),
-                "topics": [
-                    {
-                        "topic": item.topic,
-                        "reason": item.reason,
-                        "suggested_category": item.suggested_category,
-                    }
-                    for item in trending_topics
-                ],
-            },
-        )
+                try:
+                    from pipeline.trending_searcher import search_trending_topics
+                    trending_topics = search_trending_topics(provider="gemini")
+                    if trending_topics:
+                        print(f"      Top trending topics right now:")
+                        for i, t in enumerate(trending_topics, 1):
+                            print(f"        #{i} [{t.suggested_category}] {t.topic}")
+                            if t.reason:
+                                print(f"           ↳ {t.reason}")
+                        selected_trend = trending_topics[0]
+                        print(f"      → Selected: \"{selected_trend.topic}\" ({selected_trend.suggested_category})")
+                    else:
+                        print("      No trending data available — using random selection.")
+                except Exception as e:
+                    print(f"      Trending search unavailable: {e}")
+            # Step 3: Select archetype — driven by trending topic's suggested category
+            print("\n[3/8] 🎭 Selecting story archetype...")
+            if requested_archetype:
+                matches = [item for item in ARCHETYPES if item.name.lower() == requested_archetype.lower()]
+                if not matches:
+                    print(f"      ❌ ERROR: Unknown archetype '{requested_archetype}'")
+                    print(f"      Available: {', '.join(item.name for item in ARCHETYPES)}")
+                    sys.exit(1)
+                archetype = matches[0]
+            elif args.resume and persisted_archetype:
+                matches = [
+                    item
+                    for item in ARCHETYPES
+                    if item.name.lower() == persisted_archetype.lower()
+                ]
+                archetype = matches[0] if matches else random.choice(ARCHETYPES)
+                print(f"      Reused archetype: {archetype.name}")
+            elif content_lane == "surreal":
+                surreal_matches = [a for a in ARCHETYPES if a.content_category in {"surreal", "fruit_animated"}]
+                if not surreal_matches:
+                    print("      ❌ ERROR: Surreal content lane is not configured")
+                    sys.exit(1)
+                archetype = surreal_matches[0]
+                print(f"      Content lane \"surreal\" → archetype: {archetype.name}")
+            elif selected_trend:
+                category = selected_trend.suggested_category
+                matches = [a for a in ARCHETYPES if a.content_category == category]
+                if matches:
+                    archetype = matches[0]
+                    print(f"      Trending category \"{category}\" → archetype: {archetype.name}")
+                else:
+                    archetype = random.choice(ARCHETYPES)
+                    print(f"      No archetype for \"{category}\", random: {archetype.name}")
+            else:
+                archetype = random.choice(ARCHETYPES)
+                print(f"      Random: {archetype.name}")
+            print(f"      Theme: {archetype.description}")
+            trend_mode = "optional_spark_only" if content_lane == "surreal" and not args.resume else "search"
+            atomic_write_json(
+                trends_path,
+                {
+                    "mode": trend_mode,
+                    "topic_count": len(trending_topics),
+                    "topics": [
+                        {
+                            "topic": item.topic,
+                            "reason": item.reason,
+                            "suggested_category": item.suggested_category,
+                        }
+                        for item in trending_topics
+                    ],
+                    "archetype_name": archetype.name,
+                    "content_lane": content_lane,
+                },
+            )
+            return [trends_path]
 
+        run_stage("trends", _trends_work)
+        state.set_metadata("archetype_name", archetype.name)
     primary_trend = selected_trend.topic if selected_trend else None
     # The new surreal lane uses trends only as optional research context. A
     # mandatory trend lock would pull the generator back toward generic
@@ -1164,62 +1532,16 @@ def main():
         primary_trend = None
     if primary_trend:
         print(f"      Trend lock: every candidate must center on \"{primary_trend}\"")
-    
-    # Step 3: Select archetype — driven by trending topic's suggested category
-    print("\n[3/8] 🎭 Selecting story archetype...")
-    if requested_archetype:
-        matches = [item for item in ARCHETYPES if item.name.lower() == requested_archetype.lower()]
-        if not matches:
-            print(f"      ❌ ERROR: Unknown archetype '{requested_archetype}'")
-            print(f"      Available: {', '.join(item.name for item in ARCHETYPES)}")
-            sys.exit(1)
-        archetype = matches[0]
-    elif args.resume and manifest.data["inputs"].get("archetype_name"):
-        matches = [
-            item
-            for item in ARCHETYPES
-            if item.name.lower() == manifest.data["inputs"]["archetype_name"].lower()
-        ]
-        archetype = matches[0] if matches else random.choice(ARCHETYPES)
-        print(f"      Reused archetype: {archetype.name}")
-    elif content_lane == "surreal":
-        surreal_matches = [a for a in ARCHETYPES if a.content_category in {"surreal", "fruit_animated"}]
-        if not surreal_matches:
-            print("      ❌ ERROR: Surreal content lane is not configured")
-            sys.exit(1)
-        archetype = surreal_matches[0]
-        print(f"      Content lane \"surreal\" → archetype: {archetype.name}")
-    elif selected_trend:
-        category = selected_trend.suggested_category
-        matches = [a for a in ARCHETYPES if a.content_category == category]
-        if matches:
-            archetype = matches[0]
-            print(f"      Trending category \"{category}\" → archetype: {archetype.name}")
-        else:
-            archetype = random.choice(ARCHETYPES)
-            print(f"      No archetype for \"{category}\", random: {archetype.name}")
-    else:
-        archetype = random.choice(ARCHETYPES)
-        print(f"      Random: {archetype.name}")
-    print(f"      Theme: {archetype.description}")
+
     if archetype.content_category in {"surreal", "fruit_animated"}:
         primary_trend = None
         trending_topics = []
-    manifest.data["inputs"]["archetype_name"] = archetype.name
-    manifest.data["inputs"]["content_lane"] = content_lane
-    try:
-        manifest.write()
-    except OSError:
-        pass
     
     # Step 4: Generate story candidates, score them, and keep the strongest.
     print("\n[4/8] 📝 Generating and scoring story candidates...")
     selected_script_path = run_paths["scripts"] / "selected_script.json"
-    resume_scripts = bool(
-        args.resume
-        and manifest.is_resumable("scripts")
-        and selected_script_path.exists()
-    )
+    scripts_reusable = _stage_is_reusable(state, "scripts")
+    resume_scripts = bool(scripts_reusable and selected_script_path.exists())
     if resume_scripts:
         try:
             resume_script_data = json.loads(
@@ -1228,6 +1550,7 @@ def main():
             story_candidates = [
                 deserialize_story(resume_script_data["selected"])
             ]
+            _reuse_stage(state, "scripts")
             print("      Reused validated script artifact; skipping story API calls")
         except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
             print(f"      Script artifact invalid; regenerating: {error}")
@@ -1549,40 +1872,19 @@ def main():
     if not resume_scripts:
         finish_stage(
             "scripts",
-            {
-                "directory": str(run_paths["scripts"]),
-                "performance_plan": (
-                    str(run_paths["scripts"] / "performance_plan.json")
-                    if performance_plan is not None
-                    else None
-                ),
-                "content_quality": content_quality.passed,
-                "story_engine": story_engine_mode,
-            },
+            [
+                selected_script_path,
+                run_paths["scripts"] / "candidates.json",
+                run_paths["scripts"] / "prompt_snapshot.txt",
+                *([run_paths["scripts"] / "performance_plan.json"] if performance_plan is not None else []),
+            ],
         )
-    # Kick off visual asset download in the background while metadata and
-    # audio render — both steps are independent of the (network-bound) fetch.
-    assets_artifact = manifest.data["stages"]["assets"].get("artifact")
+    # Kick off visual asset download in the background while metadata and audio render. It starts
+    # only when the assets stage will not be reused; step 7 runs the fetch itself when it is absent.
     is_surreal_lane = getattr(story, "visual_mode", "stock") in {"surreal_dreamscape", "animated_fruit"}
-    resume_assets = bool(
-        args.resume
-        and not is_surreal_lane
-        and manifest.is_resumable("assets")
-        and isinstance(assets_artifact, dict)
-        and (
-            bool(assets_artifact.get("path"))
-            or isinstance(assets_artifact.get("clips"), list)
-        )
-    )
-    render_artifact = manifest.data["stages"]["render"].get("artifact")
-    resume_render = bool(
-        args.resume
-        and manifest.is_resumable("render")
-        and isinstance(render_artifact, dict)
-        and render_artifact.get("path")
-    )
+    assets_intact = state.has_stage("assets") and state.stage_is_intact("assets")
     visual_future: Future = None
-    if config.use_multi_asset_editing and not is_surreal_lane and not resume_assets and not resume_render:
+    if config.use_multi_asset_editing and not is_surreal_lane and not assets_intact:
         from concurrent.futures import ThreadPoolExecutor
         visual_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="visual-fetch")
         visual_future = visual_pool.submit(
@@ -1598,72 +1900,65 @@ def main():
             bake_captions=legacy_render,
         )
         print("      Visual asset download started in background...")
-    elif resume_assets:
-        print("      Reusing persisted visual asset selection")
 
-    # Step 5: Generate metadata (with AI enhancement)
-    print("\n[5/8] 🏷️ Generating viral metadata...")
-    from pipeline.metadata_generator import Metadata, get_metadata
+    # Steps 5 and 6: metadata and narration are one durable stage. Metadata is written before the
+    # narration starts, as before; the stage's artifacts are the narration, its measured record and
+    # the metadata cache. The shared executor records a failure from any step, metadata included.
+    from pipeline.metadata_generator import get_metadata
+    from pipeline.audio.timeline import AudioTimeline
+    audio_sidecar = run_paths["assets"] / "audio.json"
     metadata_cache_path = run_paths["scripts"] / "metadata.json"
-    metadata = None
-    if args.resume and metadata_cache_path.exists():
-        try:
-            metadata = Metadata(
-                **json.loads(metadata_cache_path.read_text(encoding="utf-8"))
+    audio_record = _reusable_audio(state, run_paths, audio_sidecar, metadata_cache_path)
+    if audio_record is not None:
+        _reuse_stage(state, "audio")
+        audio_artifact = audio_record["artifact"]
+        metadata = audio_record["metadata"]
+        audio_path = audio_record["audio_path"]
+        audio_duration = float(audio_artifact.get("duration_seconds", story.duration_seconds))
+        audio_stages = dict(audio_artifact)
+        audio_stages.update({"cache_hit": True, "resumed": True})
+        audio_timeline = AudioTimeline.from_dict(audio_artifact.get("audio_timeline"))
+        print("      Reused persisted metadata")
+        print(f"      Reused rendered audio: {audio_path.name}")
+        _apply_audio_timing(story, audio_duration, audio_timeline)
+    else:
+        if _stage_is_reusable(state, "audio"):
+            # Recorded, but its metadata cache or narration no longer loads: the stage starts again.
+            state.begin_stage("audio")
+        metadata = audio_path = audio_duration = audio_timeline = None
+        audio_stages = {}
+
+        def _audio_work() -> list[Path]:
+            nonlocal metadata, audio_path, audio_duration, audio_stages, audio_timeline
+            print("\n[5/8] 🏷️ Generating viral metadata...")
+            metadata = get_metadata(story, archetype.name, use_llm=config.use_ai_stories)
+
+            # Optional title-only retry if template metadata won and AI is available.
+            if config.use_ai_stories and not metadata.title:
+                try:
+                    from pipeline.ai_story_generator import AIMetadataGenerator, AIConfig
+                    ai_meta = AIMetadataGenerator(AIConfig(provider=config.ai_provider))
+                    ai_title = ai_meta.generate_title(story.voice_script, archetype.name)
+                    if ai_title:
+                        metadata.title = ai_title
+                        print(f"      ✓ AI-enhanced title")
+                except Exception:
+                    pass
+
+            atomic_write_json(
+                metadata_cache_path,
+                {
+                    "title": metadata.title,
+                    "description": metadata.description,
+                    "tags": metadata.tags,
+                    "category": metadata.category,
+                },
             )
-            print("      Reused persisted metadata")
-        except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
-            print(f"      Metadata artifact invalid; regenerating: {error}")
-    if metadata is None:
-        metadata = get_metadata(story, archetype.name, use_llm=config.use_ai_stories)
 
-    # Optional title-only retry if template metadata won and AI is available.
-    if config.use_ai_stories and not metadata.title:
-        try:
-            from pipeline.ai_story_generator import AIMetadataGenerator, AIConfig
-            ai_meta = AIMetadataGenerator(AIConfig(provider=config.ai_provider))
-            ai_title = ai_meta.generate_title(story.voice_script, archetype.name)
-            if ai_title:
-                metadata.title = ai_title
-                print(f"      ✓ AI-enhanced title")
-        except Exception:
-            pass
+            print(f"      Title: \"{metadata.title}\"")
+            print(f"      Tags: {len(metadata.tags)} tags generated")
 
-    atomic_write_json(
-        metadata_cache_path,
-        {
-            "title": metadata.title,
-            "description": metadata.description,
-            "tags": metadata.tags,
-            "category": metadata.category,
-        },
-    )
-    
-    print(f"      Title: \"{metadata.title}\"")
-    print(f"      Tags: {len(metadata.tags)} tags generated")
-    
-    # Step 6: Generate audio (premium TTS + mastering + music + SFX)
-    print("\n[6/8] 🎙️ Generating premium audio...")
-    audio_artifact = manifest.data["stages"]["audio"].get("artifact")
-    resume_audio = bool(
-        args.resume
-        and manifest.is_audio_resumable()
-        and isinstance(audio_artifact, dict)
-        and audio_artifact.get("path")
-    )
-    audio_timeline = None
-    if not resume_audio:
-        begin_stage("audio")
-    try:
-        if resume_audio:
-            audio_path_str = audio_artifact["path"]
-            audio_duration = float(audio_artifact.get("duration_seconds", story.duration_seconds))
-            audio_stages = dict(audio_artifact)
-            audio_stages.update({"cache_hit": True, "resumed": True})
-            from pipeline.audio.timeline import AudioTimeline
-            audio_timeline = AudioTimeline.from_dict(audio_artifact.get("audio_timeline"))
-            print(f"      Reused rendered audio: {Path(audio_path_str).name}")
-        else:
+            print("\n[6/8] 🎙️ Generating premium audio...")
             from pipeline.audio.processor import process_audio
             print(f"      Using unified audio pipeline ({configured_tts_label})...")
             audio_path_str, audio_duration, audio_stages = process_audio(
@@ -1675,96 +1970,86 @@ def main():
                 output_dir=str(run_paths["assets"]),
                 performance_plan=getattr(story, "performance_plan", None),
             )
-            from pipeline.audio.timeline import AudioTimeline
             audio_timeline = AudioTimeline.from_dict(audio_stages.get("audio_timeline"))
-        if not audio_path_str:
-            raise RuntimeError("Audio generation produced no output file")
-
-        audio_path = Path(audio_path_str)
-        tts_provider_used = str(
-            audio_stages.get("tts_provider") or configured_tts_provider
-        ).strip().lower()
-        print(f"      Audio: {audio_path.name} ({audio_duration:.1f}s)")
-        print(
-            "      Stages: " + ", ".join(
-                f"{k}={'on' if v else 'off'}" for k, v in audio_stages.items()
-            )
-        )
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # CRITICAL FIX: Rescale subtitle timings to match actual audio duration
-        # Subtitles were generated with estimated duration, causing sync issues
-        # ═══════════════════════════════════════════════════════════════════════
-        if story.subtitle_script and story.duration_seconds > 0 and audio_duration > 0:
-            old_duration = story.duration_seconds
-            from pipeline.audio.timing import align_subtitle_script
-            story.subtitle_script = align_subtitle_script(
-                story.subtitle_script,
-                old_duration,
-                audio_duration,
-                timeline=audio_timeline,
-            )
-            if abs(old_duration - audio_duration) > 0.1:
-                scale_factor = audio_duration / old_duration
-                print(f"      Rescaled subtitles: {old_duration:.1f}s → {audio_duration:.1f}s (factor: {scale_factor:.2f})")
-        
-        story.duration_seconds = audio_duration
-        if not resume_audio:
-            finish_stage(
-                "audio",
+            if not audio_path_str:
+                raise RuntimeError("Audio generation produced no output file")
+            audio_path = Path(audio_path_str)
+            _apply_audio_timing(story, audio_duration, audio_timeline)
+            atomic_write_json(
+                audio_sidecar,
                 {
-                    "path": str(audio_path),
+                    "path": _stored_audio_path(audio_path, run_paths["assets"]),
                     "duration_seconds": audio_duration,
                     **audio_stages,
                 },
             )
+            return [audio_path, audio_sidecar, metadata_cache_path]
 
-    except Exception as e:
-        fail_stage("audio", e)
-        print(f"      ❌ ERROR: Failed to generate audio: {e}")
-        import traceback
-        traceback.print_exc()
-        sys.exit(1)
+        try:
+            run_stage("audio", _audio_work)
+        except Exception as e:
+            print(f"      ❌ ERROR: Failed to generate audio: {e}")
+            import traceback
+            traceback.print_exc()
+            sys.exit(1)
+
+    tts_provider_used = str(
+        audio_stages.get("tts_provider") or configured_tts_provider
+    ).strip().lower()
+    print(f"      Audio: {audio_path.name} ({audio_duration:.1f}s)")
+    print(
+        "      Stages: " + ", ".join(
+            f"{k}={'on' if v else 'off'}" for k, v in audio_stages.items()
+        )
+    )
 
     # Step 6b: measured captions. The legacy renderers bake their own captions,
     # so this stage only runs for the shot-plan lane.
     caption_artifact = None
+    ass_path = run_paths["assets"] / "captions.ass"
+    caption_sidecar = run_paths["assets"] / "captions.json"
     if not legacy_render:
-        ass_path = run_paths["assets"] / "captions.ass"
-        begin_stage("captions")
-        try:
-            caption_artifact = build_caption_artifact(
-                story,
-                audio_stages.get("alignment"),
-                theme,
-                ass_path,
-            )
-            if not caption_artifact["measured"]:
-                print(
-                    "      Warning: no measured word alignment; caption timings "
-                    "estimated from the subtitle script"
+        if _stage_is_reusable(state, "captions") and caption_sidecar.is_file():
+            _reuse_stage(state, "captions")
+            caption_artifact = json.loads(caption_sidecar.read_text(encoding="utf-8"))
+            caption_artifact["captions"] = [tuple(item) for item in caption_artifact["captions"]]
+            print(f"      Reused measured captions: {ass_path.name}")
+        else:
+            begin_stage("captions")
+            try:
+                caption_artifact = build_caption_artifact(
+                    story,
+                    audio_stages.get("alignment"),
+                    theme,
+                    ass_path,
                 )
-            print(
-                f"      Captions: {caption_artifact['caption_count']} card(s) "
-                f"→ {ass_path.name} (hook ends {caption_artifact['hook_end']:.2f}s)"
-            )
-            finish_stage(
-                "captions",
-                {
-                    "ass_path": str(ass_path),
-                    "count": caption_artifact["caption_count"],
-                    "measured": caption_artifact["measured"],
-                    "hook_end": round(float(caption_artifact["hook_end"]), 3),
-                },
-            )
-        except Exception as caption_error:
-            fail_stage("captions", caption_error)
-            print(f"      ❌ ERROR: Caption build failed: {caption_error}")
-            sys.exit(1)
+                if not caption_artifact["measured"]:
+                    print(
+                        "      Warning: no measured word alignment; caption timings "
+                        "estimated from the subtitle script"
+                    )
+                print(
+                    f"      Captions: {caption_artifact['caption_count']} card(s) "
+                    f"→ {ass_path.name} (hook ends {caption_artifact['hook_end']:.2f}s)"
+                )
+                # The cards are only needed to write the ASS track; the record keeps the rest.
+                atomic_write_json(
+                    caption_sidecar,
+                    {key: value for key, value in caption_artifact.items() if key != "cards"},
+                )
+                finish_stage("captions", [ass_path, caption_sidecar])
+            except Exception as caption_error:
+                fail_stage("captions", caption_error)
+                print(f"      ❌ ERROR: Caption build failed: {caption_error}")
+                sys.exit(1)
 
     if audio_duration > constraints.max_duration:
         print(f"      ❌ ERROR: Narration is {audio_duration:.1f}s; maximum is {constraints.max_duration}s")
         sys.exit(1)
+
+    if legacy_render and not _stage_is_reusable(state, "captions"):
+        state.begin_stage("captions")
+        state.complete_stage("captions", [])
 
     # Step 7: Assemble video (with advanced multi-asset editing)
     print("\n[7/8] 🎬 Assembling cinematic video...")
@@ -1772,14 +2057,16 @@ def main():
     width, height = tuple(getattr(config, "target_resolution", (1080, 1920)))
     fps = int(getattr(config, "target_fps", 30))
     try:
-        if resume_render and not resume_assets:
-            visual_result = None
-            is_multi_asset = bool(
-                isinstance(assets_artifact, dict)
-                and assets_artifact.get("multi_asset", False)
+        assets_sidecar = run_paths["assets"] / "assets.json"
+        if _stage_is_reusable(state, "assets") and assets_sidecar.is_file():
+            _reuse_stage(state, "assets")
+            if visual_future is not None:  # cannot normally happen: the prefetch is skipped when reusable
+                visual_future.cancel()
+                visual_pool.shutdown(wait=False)
+            visual_result, is_multi_asset = deserialize_visual_result(
+                json.loads(assets_sidecar.read_text(encoding="utf-8"))
             )
-        elif resume_assets:
-            visual_result, is_multi_asset = deserialize_visual_result(assets_artifact)
+            print("      Reusing persisted visual asset selection")
         else:
             begin_stage("assets")
             # Get visual assets (join the background fetch if it was started)
@@ -1799,9 +2086,14 @@ def main():
                     run_id=run_id,
                     bake_captions=legacy_render,
                 )
+            # Shared library clips are copied into the run, so every recorded visual is run-owned.
+            visual_result = _run_owned_visuals(
+                visual_result, is_multi_asset, run_paths["assets"], _fruit_roots(run_paths)
+            )
+            atomic_write_json(assets_sidecar, serialize_visual_result(visual_result, is_multi_asset))
             finish_stage(
                 "assets",
-                serialize_visual_result(visual_result, is_multi_asset),
+                [*asset_paths_from_visual_result(visual_result, is_multi_asset), assets_sidecar],
             )
 
         edit_timeline = None
@@ -1828,15 +2120,9 @@ def main():
         short_dir = run_paths["final"]
         output_path = short_dir / f"{safe_title}.mp4"
         short_id = run_id
-        render_artifact = manifest.data["stages"]["render"].get("artifact")
-        resume_render = bool(
-            args.resume
-            and manifest.is_resumable("render")
-            and isinstance(render_artifact, dict)
-            and render_artifact.get("path")
-        )
-        if resume_render:
-            output_path = Path(render_artifact["path"])
+        render_reused = _stage_is_reusable(state, "render")
+        if render_reused:
+            output_path = _reuse_stage(state, "render")[0]  # the video is recorded first
             print(f"      Reused rendered video: {output_path.name}")
             persisted_plan = short_dir / "shot_plan.json"
             if persisted_plan.exists():
@@ -1950,13 +2236,7 @@ def main():
             print(f"      Output: {output_path.name}")
             finish_stage(
                 "render",
-                {
-                    "path": str(output_path),
-                    "shot_count": len(shot_plan.shots) if shot_plan else 0,
-                    "shot_plan": (
-                        str(short_dir / "shot_plan.json") if shot_plan else None
-                    ),
-                },
+                [output_path, *([short_dir / "shot_plan.json"] if shot_plan is not None else [])],
             )
         
         # Extract thumbnail from first frame with hook text overlay
@@ -2115,12 +2395,13 @@ def main():
             )
             print(f"      Viral audit: {audit_path.name}")
 
-        manifest.data["outputs"] = {
-            "video": str(output_path),
-            "thumbnail": str(thumbnail_path) if thumb_result else None,
-            "metadata": str(post_meta_path),
-        }
-        finish_stage("package", manifest.data["outputs"])
+        package_files = [
+            *sorted(short_dir.glob(f"{safe_title}_thumbnail*.jpg")),
+            metadata_path,
+            post_meta_path,
+            *([short_dir / "viral_audit.json"] if (short_dir / "viral_audit.json").is_file() else []),
+        ]
+        finish_stage("package", package_files)
         
         # Keep the final audio artifact beside the run manifest by default.
         if audio_path.exists() and not getattr(config, "retain_run_assets", True):
@@ -2131,11 +2412,11 @@ def main():
                 print(f"      Warning: Could not delete temp audio: {e}")
 
     except FileNotFoundError as e:
-        fail_stage("render", e)
+        fail_stage(running_stage[0] if running_stage else "render", e)
         print(f"      ❌ ERROR: {e}")
         sys.exit(1)
     except Exception as e:
-        fail_stage("render", e)
+        fail_stage(running_stage[0] if running_stage else "render", e)
         print(f"      ❌ ERROR: Failed to assemble video: {e}")
         import traceback
         traceback.print_exc()
@@ -2276,45 +2557,6 @@ def main():
                     "cache_hit": bool(audio_stages.get("cache_hit", False)),
                 },
         }
-        qa_artifact = {
-            "passed": build_passed,
-            "production": (
-                {
-                    "passed": production_report.passed,
-                    "failures": [gate.name for gate in production_report.failures()],
-                    "warnings": [gate.name for gate in production_report.warnings()],
-                    "gate_count": len(production_report.gates),
-                }
-                if production_report is not None
-                else None
-            ),
-            "technical": result.reason,
-            "content": content_quality.reason,
-            "audio": audio_qa.reason,
-            "timeline": timeline_qa.reason,
-            "visual": "passed" if visual_qa.passed else "sampled frames failed visual quality gates",
-        }
-        if build_passed:
-            finish_stage("qa", qa_artifact)
-        else:
-            fail_stage("qa", RuntimeError("; ".join(
-                reason for reason, passed in (
-                    (result.reason, result.passed),
-                    (content_quality.reason, content_quality.passed),
-                    (audio_qa.reason, audio_qa.passed),
-                    (timeline_qa.reason, timeline_qa.passed),
-                    ("sampled frames failed visual quality gates", visual_qa.passed),
-                    (
-                        "production QA: "
-                        + (
-                            ", ".join(gate.name for gate in production_report.failures())
-                            if production_report is not None
-                            else ""
-                        ),
-                        production_report is None or production_report.passed,
-                    ),
-                ) if not passed
-            )))
     except Exception as e:
         fail_stage("qa", e)
         print(f"      ❌ ERROR: Validation failed: {e}")
@@ -2328,7 +2570,7 @@ def main():
     # reviewer otherwise has to dig out of four separate artifacts.
     drift_facts = audio_stages.get("drift") or {}
     loudness_facts = audio_stages.get("loudness") or {}
-    manifest.data["production"] = {
+    production_summary = {
         "story_engine": story_engine_mode,
         "tts_mode": str(audio_stages.get("tts_mode", "") or ""),
         "tts_calls": int(audio_stages.get("tts_calls", 0) or 0),
@@ -2373,7 +2615,7 @@ def main():
         ),
     }
     try:
-        manifest.write()
+        state.set_metadata("production", production_summary)
     except OSError as error:
         print(f"      Warning: Could not persist production summary: {error}")
 
@@ -2396,6 +2638,15 @@ def main():
         deliverables=shipped_files,
     )
     atomic_write_json(short_dir / "qa_details.json", qa_details)
+    if running_stage[:1] == ["qa"]:
+        # The verdict is in qa_report.json. A passing verdict completes the stage and the run. A
+        # blocking verdict fails the stage and leaves the run open, as HEAD did; qa always reruns.
+        if qa_report.blocks_publish:
+            blocking_gates = [result.gate_id for result in qa_report.results if result.blocks_publish]
+            fail_stage("qa", RuntimeError("QA verdict blocks publish: " + ", ".join(blocking_gates)))
+        else:
+            finish_stage("qa", [short_dir / SHORTS_QA_REPORT_FILENAME, short_dir / "qa_details.json"])
+            _mark_run_complete(state)
     content_result = next(result for result in qa_report.results if result.gate_id == "content")
     for _check in content_result.evidence.get("checks", []):
         if not _check.get("passed"):

@@ -55,7 +55,7 @@ def _production(failures=(), warnings=(), error=None):
 
 
 def _run(tmp_path, production_qa, *, strict=False, shared_gate=None, package_overrides=None,
-         prune_error=None, acquire_error=None, resume_run_id=None, quality_error=None):
+         prune_error=None, acquire_error=None, resume_run_id=None, quality_error=None, visual_error=None, audio_error=None):
     """Drive run_sideplot with the render mocked; return the work dir or raise."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     package_file = tmp_path / "package.json"
@@ -99,12 +99,28 @@ def _run(tmp_path, production_qa, *, strict=False, shared_gate=None, package_ove
             stack.enter_context(patch("pipeline.sideplot_runner.acquire_assets", side_effect=acquire_error))
         else:
             stack.enter_context(patch("pipeline.sideplot_runner.acquire_assets", return_value=({}, [])))
-        stack.enter_context(patch(
-            "pipeline.sideplot_runner._generate_narration",
-            return_value=([(Path(f"voice_{i}.wav"), s) for i, s in enumerate(scene_seconds)], 1),
-        ))
-        stack.enter_context(patch("pipeline.sideplot_runner._render_visuals", return_value=Path("visual.mp4")))
-        stack.enter_context(patch("pipeline.sideplot_runner._mix_audio", return_value=None))
+        def fake_narration(package, destination, *, force):
+            destination.mkdir(parents=True, exist_ok=True)
+            paths = []
+            for i, seconds in enumerate(scene_seconds):
+                path = destination / f"voice_{i}.wav"
+                path.write_bytes(b"voice audio")
+                paths.append((path, seconds))
+            return paths, 1
+        stack.enter_context(patch("pipeline.sideplot_runner._generate_narration", side_effect=fake_narration))
+        def fake_visuals(package, scenes, assets, scratch, duration):
+            if visual_error:
+                raise visual_error
+            path = scratch / "visual.mp4"
+            path.write_bytes(b"visual bytes")
+            return path
+        def fake_mix(package, scenes, assets, duration, output, narration):
+            if audio_error:
+                raise audio_error
+            output.write_bytes(b"mix bytes")
+            narration.write_bytes(b"narration bytes")
+        stack.enter_context(patch("pipeline.sideplot_runner._render_visuals", side_effect=fake_visuals))
+        stack.enter_context(patch("pipeline.sideplot_runner._mix_audio", side_effect=fake_mix))
         stack.enter_context(patch(
             "pipeline.sideplot_runner._caption_events",
             return_value=([("A door opened.", 0.0, 2.0)], "narration"),
@@ -303,6 +319,7 @@ def test_resume_cannot_admit_a_stale_ready_report(tmp_path):
     (ready / "build_report.json").write_text(json.dumps({"status": "FAILED_STAGE"}), encoding="utf-8")
     assert _report(ready).blocks_publish is False  # the stale READY report is still on disk
 
+    (ready / ".checkpoints" / "assets" / "assets.json").write_text("corrupt")
     with pytest.raises(RuntimeError):
         _run(base, _production(), resume_run_id=ready.name, acquire_error=RuntimeError("download failed"))
     assert _no_ready_verdict(ready), "resume must invalidate the stale READY report"
@@ -492,6 +509,7 @@ def _stale_ready_work(base: Path) -> Path:
 
 def _abort_resume_and_check(base: Path, ready: Path, tmp_path: Path) -> None:
     """Resume a stale run that dies before any QA verdict; nothing stale may remain admissible."""
+    (ready / ".checkpoints" / "assets" / "assets.json").write_text("corrupt")
     with pytest.raises(KeyboardInterrupt):
         _run(base, _production(), resume_run_id=ready.name, acquire_error=KeyboardInterrupt())
     assert _no_ready_verdict(ready), "stale QA verdict survived a resume that never reached QA"

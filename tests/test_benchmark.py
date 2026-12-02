@@ -135,6 +135,41 @@ class TestBenchmark(unittest.TestCase):
         self.assertEqual(summary["video_bytes"], 9)
         self.assertEqual(legacy_bytes, raw)  # the legacy file itself is never modified
 
+    def test_migrated_legacy_fruit_folder_keeps_its_durations_and_video(self):
+        """A HEAD-era Fruit folder (absolute ``outputs.video``) migrates and still reports timings."""
+        fruit_order = ("trends", "scripts", "audio", "assets", "render", "qa", "package")
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory) / "Final Videos" / "run-fruit"
+            run_dir.mkdir(parents=True)
+            video = run_dir / "Banana_HR_short.mp4"
+            video.write_bytes(b"v" * 12)
+            stage = {"status": "completed", "artifact": None, "cache_hit": False, "error": None,
+                     "started_at": "2026-12-01T00:00:00+00:00",
+                     "finished_at": "2026-12-01T00:00:00+00:00", "duration_seconds": 2.0}
+            legacy = {
+                "schema_version": 1, "run_id": run_dir.name,
+                "created_at": "2026-12-01T00:00:00+00:00", "updated_at": "2026-12-01T00:00:00+00:00",
+                "inputs": {"mode": "shorts", "content_lane": "surreal", "archetype_name": "Banana HR"},
+                # HEAD's writer sorts keys, so the stage order is not in the file.
+                "stages": {name: dict(stage, duration_seconds=float(index + 1))
+                           for index, name in enumerate(fruit_order)},
+                "outputs": {"video": str(video), "thumbnail": None, "metadata": None},
+            }
+            (run_dir / "manifest.json").write_text(
+                json.dumps(legacy, sort_keys=True), encoding="utf-8")
+            RunState.load_or_create(run_dir, lane="plotflicks", inputs={"pipeline_version": 1},
+                                    stage_order=fruit_order)  # migration only
+
+            summary = summarize_manifests(directory)
+
+        self.assertEqual(summary["run_count"], 1)
+        self.assertEqual(summary["invalid_manifests"], 0)
+        self.assertEqual(
+            summary["stage_medians_seconds"],
+            {name: float(index + 1) for index, name in enumerate(fruit_order)},
+        )
+        self.assertEqual(summary["video_bytes"], 12)
+
     def test_migrated_folder_prefers_new_events_for_stages_it_has_measured(self):
         with tempfile.TemporaryDirectory() as directory:
             run_dir = Path(directory) / "Final Videos" / "run-mixed"

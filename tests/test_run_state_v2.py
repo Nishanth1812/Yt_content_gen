@@ -695,3 +695,51 @@ def test_guard_runs_on_the_same_instance_so_each_artifact_is_hashed_once(tmp_pat
     assert state.can_resume_stage("second") is True
 
     assert max(calls.values()) == 1
+
+
+@pytest.mark.parametrize('failed,other', [('audio', 'visuals'), ('visuals', 'audio')])
+def test_independent_sibling_survives_failure_and_invalidates_downstream(tmp_path, failed, other):
+    from pipeline.run_state import RunState
+    from pipeline.stage_executor import execute_stage
+    opts = dict(lane='sideplot', inputs={'v': 1}, independent_groups=[{'audio', 'visuals'}])
+    state = RunState.load_or_create(tmp_path, **opts)
+    for name in ('audio', 'visuals', 'render'):
+        path = tmp_path / name
+        execute_stage(state, name, lambda p=path: (p.write_text('data'), [p])[1])
+    state.begin_stage(failed)
+    state.fail_stage(failed, 'failed')
+    resumed = RunState.load_or_create(tmp_path, **opts)
+    assert resumed.can_resume_stage(other)
+    assert not resumed.can_resume_stage('render')
+    assert resumed.stage_is_intact(other)
+
+
+@pytest.mark.parametrize('damaged,sibling', [('audio', 'visuals'), ('visuals', 'audio')])
+def test_independent_sibling_survives_corruption(tmp_path, damaged, sibling):
+    from pipeline.run_state import RunState
+    from pipeline.stage_executor import execute_stage
+    opts = dict(lane='sideplot', inputs={'v': 1}, independent_groups=[{'audio', 'visuals'}])
+    state = RunState.load_or_create(tmp_path, **opts)
+    for name in ('audio', 'visuals', 'render'):
+        path = tmp_path / name
+        execute_stage(state, name, lambda p=path: (p.write_text('abcd'), [p])[1])
+    (tmp_path / damaged).write_text('wxyz')
+    state = RunState.load_or_create(tmp_path, **opts)
+    assert not state.can_resume_stage(damaged)
+    assert state.can_resume_stage(sibling)
+    assert not state.can_resume_stage('render')
+
+
+def test_new_stage_is_inserted_in_supplied_order(tmp_path):
+    from pipeline.run_state import RunState
+    from pipeline.stage_executor import execute_stage
+    opts = dict(lane='sideplot', inputs={'v': 1}, stage_order=('audio', 'captions', 'render'))
+    state = RunState.load_or_create(tmp_path, **opts)
+    for name in ('audio', 'render'):
+        path = tmp_path / name
+        execute_stage(state, name, lambda p=path: (p.write_text('data'), [p])[1])
+    state.begin_stage('captions')
+    import json
+    data = json.loads((tmp_path / 'run_state.json').read_text())
+    assert data['stage_order'] == ['audio', 'captions', 'render']
+    assert data['stages']['render']['state'] == 'invalidated'

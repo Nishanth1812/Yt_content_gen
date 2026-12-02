@@ -4,6 +4,9 @@ Status semantics: ``RunState.status`` is ``complete`` once ``mark_complete`` has
 recorded stage as intact and current. It means "every stage finished with validated outputs".
 It does not carry a lane's own verdict (a QA pass or fail); lanes keep those in their reports.
 
+Independent groups: pass ``independent_groups`` on every open; siblings do not block or
+invalidate one another, while downstream stages require all siblings.
+
 Fencing: ``complete_stage``/``fail_stage`` refuse to write when the instance no longer owns the
 persisted running attempt. Fencing covers state transitions only, not side effects: a superseded
 attempt may already have written its files, and the next integrity check is what catches them.
@@ -20,7 +23,7 @@ import time
 import uuid
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import Any, Callable, Collection, Literal, Mapping, Sequence
 
 from core.atomic_io import atomic_write_json
 from core.events import emit_event, scrub_text
@@ -265,7 +268,15 @@ class RunState:
         *,
         stage_inputs: Mapping[str, Mapping[str, Any]] | None = None,
         roots: Mapping[str, Path] | None = None,
+        independent_groups: Sequence[Collection[str]] = (),
+        stage_order: Sequence[str] | None = None,
     ) -> None:
+        self._preferred_stage_order = tuple(stage_order or ())
+        self._independent_groups = tuple(frozenset(group) for group in independent_groups)
+        if any(not group or any(not isinstance(name, str) or not name for name in group) for group in self._independent_groups):
+            raise ValueError("independent groups must contain stage names")
+        if sum(map(len, self._independent_groups)) != len(set().union(*self._independent_groups)):
+            raise ValueError("independent groups may not overlap")
         self._run_dir = Path(run_dir)
         self._data = data
         self._stage_inputs = {name: dict(values) for name, values in (stage_inputs or {}).items()}
@@ -292,6 +303,7 @@ class RunState:
         roots: Mapping[str, Path] | None = None,
         guard: Callable[["RunState"], None] | None = None,
         stage_order: Sequence[str] | None = None,
+        independent_groups: Sequence[Collection[str]] = (),
     ) -> "RunState":
         """Open or create the state. ``guard`` runs on the stored state before any write.
 
@@ -316,7 +328,7 @@ class RunState:
             "stages": {},
             "metadata": {},
         }
-        state = cls(run_dir, data, stage_inputs=stage_inputs, roots=roots)
+        state = cls(run_dir, data, stage_inputs=stage_inputs, roots=roots, independent_groups=independent_groups, stage_order=stage_order)
         if not state._path.exists():
             legacy_path = run_dir / LEGACY_MANIFEST_FILENAME
             if legacy_path.is_file():
@@ -405,6 +417,8 @@ class RunState:
         new = copy.deepcopy(self._data)
         if name not in new["stages"]:
             new["stage_order"].append(name)
+            if self._preferred_stage_order:
+                new["stage_order"] = _ordered_like(new["stage_order"], self._preferred_stage_order)
         previous = self._data["stages"].get(name, {}).get("artifacts", [])
         for entry in previous:
             self._forget_digest(self._resolve_entry(entry))
@@ -422,7 +436,7 @@ class RunState:
         )
         # Regenerating a stage makes everything derived from it stale.
         before = self._data
-        _invalidated(new, new["stage_order"].index(name) + 1)
+        self._invalidate_data(new, new["stage_order"].index(name) + 1, preserve_group_of=name)
         new["status"] = "running"
         atomic_write_json(self._path, new)
         self._data = new
@@ -525,11 +539,13 @@ class RunState:
         order = self._data["stage_order"]
         index = order.index(name)
         for position, stage in enumerate(order[: index + 1]):
+            if stage != name and self._siblings(stage, name):
+                continue
             if not self._stage_intact(stage):
-                self._invalidate_from(position)
+                self._invalidate_from(position, preserve_group_of=stage)
                 return False
             if not self._fingerprint_matches(stage):
-                self._invalidate_from(position, reason="stage_inputs_changed")
+                self._invalidate_from(position, reason="stage_inputs_changed", preserve_group_of=stage)
                 return False
         return True
 
@@ -544,12 +560,12 @@ class RunState:
         for position, stage in enumerate(order):
             if not self._stage_intact(stage):
                 # Stale or missing outputs: drop them from here on, persist, refuse.
-                self._invalidate_from(position)
+                self._invalidate_from(position, preserve_group_of=stage)
                 raise RunStateIntegrityError(
                     f"stage {stage!r} is not intact; run cannot be marked complete"
                 )
             if not self._fingerprint_matches(stage):
-                self._invalidate_from(position, reason="stage_inputs_changed")
+                self._invalidate_from(position, reason="stage_inputs_changed", preserve_group_of=stage)
                 raise RunStateIntegrityError(
                     f"stage {stage!r} was recorded with different inputs; run cannot be marked complete"
                 )
@@ -584,9 +600,21 @@ class RunState:
             return True
         return recorded == self._expected_stage_fingerprint(name)
 
-    def _invalidate_from(self, position: int, reason: str = "integrity") -> None:
+    def _siblings(self, left: str, right: str) -> bool:
+        return any(left in group and right in group for group in self._independent_groups)
+
+    def _invalidate_data(self, data: dict[str, Any], position: int, *, preserve_group_of: str | None = None) -> dict[str, Any]:
+        stale = [name for name in data["stage_order"][position:]
+                 if not (preserve_group_of and name != preserve_group_of and self._siblings(name, preserve_group_of))]
+        for name in stale:
+            data["stages"][name].update(state="invalidated", artifacts=[], error=None)
+        if stale:
+            data["status"] = "running"
+        return data
+
+    def _invalidate_from(self, position: int, reason: str = "integrity", *, preserve_group_of: str | None = None) -> None:
         before = self._data
-        new = _invalidated(copy.deepcopy(self._data), position)
+        new = self._invalidate_data(copy.deepcopy(self._data), position, preserve_group_of=preserve_group_of)
         if new == self._data:
             return  # nothing changed: do not rewrite the manifest
         atomic_write_json(self._path, new)

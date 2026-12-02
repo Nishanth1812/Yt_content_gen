@@ -441,3 +441,25 @@ def test_lane_stage_orders_match_the_lanes_own_stage_tuples():
     orders = run_state_module.LANE_STAGE_ORDERS
     assert tuple(orders["brief"]) == tuple(brief_runner.BRIEF_STAGES)
     assert tuple(orders["clipnova"]) == tuple(CLIPNOVA_STAGES)
+
+
+def test_real_legacy_fruit_inserts_new_captions_before_downstream_stages(tmp_path):
+    """The real seven-stage writer predates captions; its insertion must not invalidate it later."""
+    from pipeline.artifacts import STAGES
+
+    order = ('trends', 'scripts', 'audio', 'captions', 'assets', 'render', 'package', 'qa')
+    layout = ContentLayout(tmp_path)
+    legacy = RunManifest.create('fruit-real', layout, {'mode': 'shorts'}, stages=STAGES)
+    for name in STAGES:
+        legacy.finish_stage(name, None)
+    legacy.write()
+    run_dir = layout.manifest_path('fruit-real').parent
+    state = RunState.load_or_create(run_dir, lane='plotflicks', inputs=INPUTS, stage_order=order)
+    for name in order:
+        state.begin_stage(name)
+        state.complete_stage(name, [])
+    state.mark_complete()
+    data = json.loads((run_dir / MANIFEST_FILENAME).read_text(encoding='utf-8'))
+    assert data['stage_order'] == list(order)
+    assert data['stages']['captions']['state'] == 'complete'
+    assert data['status'] == 'complete'
