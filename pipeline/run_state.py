@@ -5,18 +5,25 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
+import tempfile
 import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
 from core.atomic_io import atomic_write_json
+from pipeline.artifacts import LEGACY_MANIFEST_FILENAME, lane_for_legacy_mode
 from pipeline.story_generator import StoryBlueprint, StoryOutput
 from pipeline.performance_plan import PerformancePlan
 from pipeline.viral_strategy import ViralAudit
 
 MANIFEST_SCHEMA_VERSION = 2
 MANIFEST_FILENAME = "run_state.json"
+LEGACY_BACKUP_SUFFIX = ".v1.bak"
+_LEGACY_SHARED_SCHEMA_VERSION = 1
+_LEGACY_SHARED_STAGE_STATUSES = ("pending", "running", "completed", "failed")
+_LEGACY_SIDEPLOT_KEYS = ("run_id", "content_id", "status", "package", "package_sha256")
 _HASH_CHUNK_BYTES = 1024 * 1024
 _STAGE_STATES = ("running", "complete", "failed", "invalidated")
 _RUN_STATUSES = ("running", "complete", "failed")
@@ -203,6 +210,10 @@ class RunState:
     - ``complete_stage(name, [])`` is allowed and records ``"artifacts": []``. Such a stage
       has no artifact integrity check, but it is still tied to the inputs fingerprint and
       to upstream stages.
+    - Legacy state: when ``run_state.json`` is absent but a pre-v2 ``manifest.json`` exists,
+      ``load_or_create`` validates it against the caller's lane, backs it up to
+      ``manifest.json.v1.bak`` and writes a v2 state whose stages are all ``invalidated``.
+      Other refusals (future schema, wrong lane, malformed) never write.
     """
 
     def __init__(self, run_dir: Path, data: dict[str, Any]) -> None:
@@ -231,6 +242,13 @@ class RunState:
         }
         state = cls(run_dir, data)
         if not state._path.exists():
+            legacy_path = run_dir / LEGACY_MANIFEST_FILENAME
+            if legacy_path.is_file():
+                # Pre-v2 state: back it up and start from untrusted stages (see _migrate_legacy).
+                state._data = _migrate_legacy(
+                    run_dir, legacy_path, lane=lane, inputs_fingerprint=data["inputs_fingerprint"]
+                )
+                return state
             atomic_write_json(state._path, data)
             return state
         stored = _parse_manifest(state._path)
@@ -432,6 +450,128 @@ def _invalidated(data: dict[str, Any], position: int) -> dict[str, Any]:
     if stale:
         data["status"] = "running"
     return data
+
+
+def _migrate_legacy(
+    run_dir: Path, legacy_path: Path, *, lane: str, inputs_fingerprint: str
+) -> dict[str, Any]:
+    """Migrate a pre-v2 ``manifest.json`` into a v2 ``run_state.json`` for ``lane``.
+
+    Order matters: every refusal happens before anything is written. The original bytes are
+    then kept in ``<manifest>.v1.bak``, and only after that is the v2 state written atomically.
+    Legacy outputs carry no size or hash, so every recorded stage starts ``invalidated`` and
+    nothing is resumable; the legacy manifest itself is left in place for the legacy CLIs.
+    """
+    raw = legacy_path.read_bytes()
+    try:
+        legacy = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RunStateCorrupt(f"legacy manifest at {legacy_path} is not valid JSON; left untouched") from exc
+    if not isinstance(legacy, dict):
+        raise RunStateCorrupt(f"legacy manifest at {legacy_path} is not a JSON object; left untouched")
+    stage_names = _adapt_legacy(legacy, legacy_path, lane=lane)
+    migrated = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "lane": lane,
+        "inputs_fingerprint": inputs_fingerprint,
+        "status": "running",
+        "stage_order": list(stage_names),
+        "stages": {
+            name: {"state": "invalidated", "attempt": 0, "operation_id": None, "error": None, "artifacts": []}
+            for name in stage_names
+        },
+        "migrated_from": {
+            "file": LEGACY_MANIFEST_FILENAME,
+            "backup": LEGACY_MANIFEST_FILENAME + LEGACY_BACKUP_SUFFIX,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        },
+    }
+    _write_legacy_backup(legacy_path, raw)
+    atomic_write_json(run_dir / MANIFEST_FILENAME, migrated)
+    return migrated
+
+
+def _adapt_legacy(legacy: dict[str, Any], path: Path, *, lane: str) -> list[str]:
+    """Validate a legacy manifest for ``lane`` and return its stage names in recorded order."""
+    if "schema_version" not in legacy:
+        if all(key in legacy for key in _LEGACY_SIDEPLOT_KEYS):
+            return _adapt_sideplot(legacy, path, lane=lane)
+        raise RunStateCorrupt(f"legacy manifest at {path} has no recognised shape; left untouched")
+    version = legacy["schema_version"]
+    if isinstance(version, bool) or version != _LEGACY_SHARED_SCHEMA_VERSION:
+        raise RunStateError(
+            f"unsupported legacy manifest schema {version!r} in {path}; refusing to migrate"
+        )
+    return _adapt_shared(legacy, path, lane=lane)
+
+
+def _adapt_shared(legacy: dict[str, Any], path: Path, *, lane: str) -> list[str]:
+    """Shape written by ``artifacts.RunManifest``: lane comes only from ``inputs.mode``."""
+    for key in ("run_id", "inputs", "stages"):
+        if key not in legacy:
+            raise RunStateCorrupt(f"legacy manifest at {path} is missing {key!r}; left untouched")
+    if not isinstance(legacy["run_id"], str) or not isinstance(legacy["inputs"], dict):
+        raise RunStateCorrupt(f"legacy manifest at {path} is malformed; left untouched")
+    if not isinstance(legacy["stages"], dict):
+        raise RunStateCorrupt(f"legacy manifest at {path} has malformed stages; left untouched")
+    attributed = lane_for_legacy_mode(legacy["inputs"].get("mode"))
+    if attributed is None:
+        raise RunStateError(
+            f"legacy manifest at {path} has no recognised lane (inputs.mode); refusing to migrate"
+        )
+    if attributed != lane:
+        raise RunStateError(
+            f"legacy manifest at {path} belongs to lane {attributed!r}, not {lane!r}; "
+            "refusing to migrate"
+        )
+    names: list[str] = []
+    for name, record in legacy["stages"].items():
+        if not name.strip():
+            raise RunStateCorrupt(f"legacy manifest at {path} has an empty stage name; left untouched")
+        if not isinstance(record, dict) or record.get("status") not in _LEGACY_SHARED_STAGE_STATUSES:
+            raise RunStateCorrupt(f"legacy manifest at {path} has a malformed stage record; left untouched")
+        names.append(name)
+    return names
+
+
+def _adapt_sideplot(legacy: dict[str, Any], path: Path, *, lane: str) -> list[str]:
+    """Flat shape written by ``sideplot_runner``: no lane field, so only the caller's lane fits."""
+    if not all(isinstance(legacy[key], str) for key in _LEGACY_SIDEPLOT_KEYS):
+        raise RunStateCorrupt(f"legacy manifest at {path} is malformed; left untouched")
+    if lane != "sideplot":
+        raise RunStateError(
+            f"legacy sideplot manifest at {path} cannot be attributed to lane {lane!r}; "
+            "refusing to migrate"
+        )
+    return []  # this shape records no stage names, so nothing can be resumed
+
+
+def _write_legacy_backup(legacy_path: Path, raw: bytes) -> Path:
+    """Keep the original bytes at ``<manifest>.v1.bak``. An identical backup is reused; a different one is never overwritten."""
+    backup = legacy_path.with_name(legacy_path.name + LEGACY_BACKUP_SUFFIX)
+    if backup.exists():
+        _require_identical_backup(backup, raw, legacy_path)
+        return backup
+    fd, staged_name = tempfile.mkstemp(dir=str(legacy_path.parent), prefix=".v1bak-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(staged_name, backup)  # atomic, and fails rather than overwriting
+        except FileExistsError:
+            _require_identical_backup(backup, raw, legacy_path)
+    finally:
+        os.unlink(staged_name)
+    return backup
+
+
+def _require_identical_backup(backup: Path, raw: bytes, legacy_path: Path) -> None:
+    if backup.read_bytes() != raw:
+        raise RunStateError(
+            f"backup {backup} already exists with different bytes; refusing to migrate {legacy_path}"
+        )
 
 
 def _file_size_and_sha256(path: Path) -> tuple[int, str]:

@@ -19,6 +19,18 @@ from typing import Any, Mapping
 
 STAGES = ("trends", "scripts", "audio", "assets", "render", "qa", "package")
 
+# Filename of the pre-v2 manifest written by RunManifest (and the Sideplot runner).
+LEGACY_MANIFEST_FILENAME = "manifest.json"
+
+# Lane for each ``inputs.mode`` value that RunManifest records at creation. This explicit
+# field is the only lane signal in a schema_version 1 manifest; it is never guessed from names.
+LEGACY_MODE_LANES = {"shorts": "plotflicks", "brief": "brief", "clipnova": "clipnova"}
+
+
+def lane_for_legacy_mode(mode: Any) -> str | None:
+    """Return the lane for a legacy ``inputs.mode`` value, or None when it is not recognised."""
+    return LEGACY_MODE_LANES.get(mode) if isinstance(mode, str) else None
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -167,7 +179,7 @@ class ContentLayout:
         return paths
 
     def manifest_path(self, run_id: str) -> Path:
-        return self.final_root / run_id / "manifest.json"
+        return self.final_root / run_id / LEGACY_MANIFEST_FILENAME
 
 
 class RunManifest:
