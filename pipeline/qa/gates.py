@@ -82,3 +82,11 @@ def require_publishable(run_dir: Path) -> QaReport:
         raise PublishBlocked('QA report missing or invalid') from exc
     if report.blocks_publish: raise PublishBlocked('QA report blocks publishing')
     return report
+
+
+def p4_story_gates() -> list[tuple[str, Gate]]:
+    """Return the P4 factual-claims and opening-timing publication gates."""
+    from pipeline.claims import claims_gate
+    from pipeline.story_timing_gate import first_two_seconds_gate
+
+    return [('claims', claims_gate), ('story_timing', first_two_seconds_gate)]

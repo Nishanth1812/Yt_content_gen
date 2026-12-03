@@ -75,7 +75,7 @@ def _filler_key(title: str) -> str:
     return re.sub(r"[^a-z' ]", "", title.lower()).strip()
 
 
-def score_title(title: str, category: str = "mystery") -> Dict[str, any]:
+def score_title(title: str, category: str = "mystery", *, topic: str = "", opening: str = "") -> Dict[str, any]:
     """
     Score a YouTube Shorts title based on CTR-prediction factors.
 
@@ -96,6 +96,8 @@ def score_title(title: str, category: str = "mystery") -> Dict[str, any]:
             "curiosity_gap": 0,
             "emotional_triggers": 0,
             "category": category,
+            "score_basis": "uncalibrated heuristic",
+            "measured_factors": {},
             "recommendations": ["Title is empty or missing"]
         }
 
@@ -145,9 +147,13 @@ def score_title(title: str, category: str = "mystery") -> Dict[str, any]:
     concrete_bonus = 4 if concrete_words else 0
     open_loop_bonus = 8 if open_loop else 0
 
+    # Topic/opening fit is an explicit, inspectable adjustment, not an inferred CTR prediction.
+    fit_tokens = {w for w in re.findall(r"[a-z0-9]+", f"{topic} {opening}".lower()) if len(w) > 3}
+    title_tokens = set(words)
+    fit_score = round(20 * len(title_tokens & fit_tokens) / max(1, len(title_tokens)), 1) if topic or opening else 0.0
     total_score = (
         strong_hook_score + question_bonus + number_bonus + curiosity_score
-        + emotional_score + category_bonus + concrete_bonus + open_loop_bonus
+        + emotional_score + category_bonus + concrete_bonus + open_loop_bonus + fit_score
     ) - (length_penalty + 5 * dup_words + caps_penalty + emoji_penalty
          + filler_penalty + vague_penalty)
     total_score = max(0, min(total_score, 100))
@@ -195,6 +201,8 @@ def score_title(title: str, category: str = "mystery") -> Dict[str, any]:
         "curiosity_gap": curiosity_score,
         "emotional_triggers": emotional_score,
         "category": category,
+        "score_basis": "uncalibrated heuristic",
+        "measured_factors": {"hook_words": len(strong_hook_matches), "question": is_question, "number": has_number, "curiosity": curiosity_score, "emotional": emotional_score, "category_bonus": category_bonus, "concrete_noun": bool(concrete_words), "open_loop": open_loop, "penalties": length_penalty + 5 * dup_words + caps_penalty + emoji_penalty + filler_penalty + vague_penalty, "topic_opening_fit": fit_score},
         "has_concrete_noun": bool(concrete_words),
         "has_open_loop": open_loop,
         "recommendations": recommendations

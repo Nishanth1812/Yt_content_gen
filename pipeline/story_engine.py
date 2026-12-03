@@ -31,6 +31,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
 from core.config import PLOTFLICKS_WORDS_PER_SECOND, PipelineConfig
+from core.cache_keys import cache_key as build_cache_key
 from core.constraints import (
     FRUIT_ARCHETYPE_FRUITS,
     PLATFORM_FOLLOW_RE,
@@ -41,6 +42,7 @@ from core.constraints import (
 from core.gemini_client import generate_gemini_text
 from core.model_config import GEMINI_MODEL
 from pipeline.performance_plan import build_performance_plan
+from pipeline.story_contract import StoryAttempt, StoryProviderError
 from pipeline.story_generator import StoryBlueprint, StoryOutput
 
 #: Measured delivery rate of the Fish narration used by this pipeline: a
@@ -1470,7 +1472,10 @@ def _score_craft(contract: StoryContract) -> float:
 
 
 def score_contract(contract: StoryContract) -> float:
-    """Return a deterministic 0-100 quality score for a contract."""
+    """Return a deterministic, uncalibrated craft score; it is not truth or topic approval.
+
+    Callers must complete alignment and truth/fit review before using this score.
+    """
     if not isinstance(contract, StoryContract):
         return 0.0
     if not contract.narration.strip() and not contract.beats:
@@ -1499,16 +1504,17 @@ def _contract_cache_key(
     trends: Sequence[str],
     constraints: Any,
 ) -> str:
-    payload = "|".join(
-        (
-            str(getattr(archetype, "name", "")),
-            str(provider),
-            "|".join(_clean(trend) for trend in trends),
-            str(getattr(constraints, "min_word_count", 45)),
-            str(getattr(constraints, "max_word_count", 110)),
-        )
+    return build_cache_key(
+        archetype=str(getattr(archetype, "name", "")),
+        provider=provider,
+        model=GEMINI_MODEL,
+        prompt_version="story-contract-v2",
+        trends=[_clean(trend) for trend in trends],
+        constraints={
+            "min_word_count": getattr(constraints, "min_word_count", 45),
+            "max_word_count": getattr(constraints, "max_word_count", 110),
+        },
     )
-    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
 
 def _read_cache(key: str) -> str:
@@ -1535,7 +1541,7 @@ def _remember_concept(concept: str) -> None:
 
 
 def _request_story(prompt: str, provider: str) -> str:
-    """Single LLM call through the existing router. Never raises."""
+    """Single LLM call through the existing router."""
     try:
         return (
             generate_gemini_text(
@@ -1546,9 +1552,11 @@ def _request_story(prompt: str, provider: str) -> str:
             )
             or ""
         )
-    except Exception as error:  # noqa: BLE001 - one candidate must not kill the run
-        print(f"      Warning: story LLM call failed ({provider}): {error}")
-        return ""
+    except Exception as error:  # noqa: BLE001 - retain provider failure details
+        raise StoryProviderError(
+            f"Story provider {provider} failed: {error}",
+            [StoryAttempt(provider=provider, model=GEMINI_MODEL, error=str(error))],
+        ) from error
 
 
 _STRICT_RETRY = (
@@ -1620,12 +1628,19 @@ def generate_candidates(
         return []
 
     plans = build_candidate_plan(trends, total)
-    cache_key = _contract_cache_key(archetype, provider, trends, constraints)
+    cache_identity = build_cache_key(
+        base=_contract_cache_key(archetype, provider, trends, constraints),
+        used_concepts=list(used_concepts),
+        seen_concepts=sorted(_SEEN_CONCEPTS),
+        originality_context=_originality_instruction(
+            list(dict.fromkeys([*(_clean(item) for item in used_concepts), *_SEEN_CONCEPTS]))
+        ),
+    )
 
     # A single-candidate run may reuse the cache; multi-candidate runs must be
     # fresh because variety is the whole point.
     if total <= 1:
-        cached_raw = _read_cache(cache_key)
+        cached_raw = _read_cache(cache_identity)
         if cached_raw:
             cached_contract = parse_contract(cached_raw)
             if cached_contract is not None:
@@ -1664,16 +1679,28 @@ def generate_candidates(
             + originality
         )
         try:
-            raw = _request_story(prompt, provider)
+            try:
+                raw = _request_story(prompt, provider)
+            except StoryProviderError as error:
+                text = str(error).lower()
+                if any(marker.lower() in text for marker in ("401", "403", "auth", "API key", "quota")):
+                    raise
+                raw = ""
             contract = parse_contract(raw) if raw else None
 
             if contract is None:
-                retry_raw = _request_story(
-                    f"{prompt}\n\n{_STRICT_RETRY}", provider
-                )
+                try:
+                    retry_raw = _request_story(f"{prompt}\n\n{_STRICT_RETRY}", provider)
+                except StoryProviderError as error:
+                    text = str(error).lower()
+                    if any(marker.lower() in text for marker in ("401", "403", "auth", "API key", "quota")):
+                        raise
+                    retry_raw = ""
                 contract = parse_contract(retry_raw) if retry_raw else None
                 if contract is not None:
                     raw = retry_raw
+        except StoryProviderError:
+            raise
         except Exception:
             contract, raw = None, ""
 
@@ -1711,7 +1738,7 @@ def generate_candidates(
         )
         _remember_concept(contract.concept)
         if total <= 1 and raw:
-            _write_cache(cache_key, raw)
+            _write_cache(cache_identity, raw)
 
     return candidates
 
