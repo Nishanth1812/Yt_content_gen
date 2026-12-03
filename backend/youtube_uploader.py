@@ -88,8 +88,6 @@ def get_youtube_credentials(token_path: Optional[str] = None) -> Optional[Creden
             if creds.valid or creds.expired and creds.refresh_token:
                 return creds
         except Exception as e:
-        if receipt_callback is not None:
-            raise
             print(f"Warning: Existing credentials invalid: {e}")
             # Continue with re-authentication
     

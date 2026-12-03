@@ -150,7 +150,7 @@ class Scheduler:
                 durable_queue.pause()
             self.config['paused'] = True
             self._save_config()
-            return self._in_flight is not None or self._processing_lock.locked()
+            return self._in_flight is not None
     
     def resume_uploads(self):
         with self._pause_lock:
@@ -191,6 +191,18 @@ class Scheduler:
         job = queue.claim_next(now_utc, worker_id)
         if job is None:
             return 'idle'
+        with self._pause_lock:
+            self._in_flight = job.job_id
+        try:
+            return self._finish_claimed_job(queue, job, uploader)
+        finally:
+            with self._pause_lock:
+                self._in_flight = None
+
+    def _finish_claimed_job(self, queue, job, uploader):
+        from backend.publish_queue import UploadState
+        from backend.retry_policy import PreRequestNetworkError, classify_error
+        from backend.youtube_uploader import UploadOutcomeUncertain
         if queue.is_paused():
             queue.release_claim(job.job_id, job.claim_token)
             return 'paused'
@@ -218,7 +230,7 @@ class Scheduler:
             if outcome is False:
                 queue.mark_pre_request_failure(job.job_id, 'upload unavailable before request', job.claim_token)
                 return 'retry' if queue.get(job.job_id).state == UploadState.QUEUED else 'failed'
-            if queue.get(job.job_id).state == UploadState.UPLOADING:
+            if queue.get(job.job_id).youtube_video_id is None:
                 queue.mark_uncertain(job.job_id, 'upload completed without receipt', job.claim_token)
                 return 'uncertain'
             queue.mark_scheduled(job.job_id, queue.get(job.job_id).youtube_video_id,
