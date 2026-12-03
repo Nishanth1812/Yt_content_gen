@@ -18,18 +18,18 @@ def test_upload_scheduled_request_and_verification(monkeypatch, tmp_path):
     video = tmp_path / 'v.mp4'
     video.write_bytes(b'x')
     request = Mock()
-    request.next_chunk.return_value = (None, {'id': 'abc', 'status': {'privacyStatus': 'private', 'publishAt': '2026-12-03T12:00:00Z'}})
+    request.next_chunk.return_value = (None, {'id': 'abc', 'status': {'privacyStatus': 'private', 'publishAt': '2027-12-03T12:00:00Z'}})
     service = Mock()
     service.videos.return_value.insert.return_value = request
     monkeypatch.setattr(uploader, '_GOOGLE_AVAILABLE', True)
     monkeypatch.setattr(uploader, 'build', lambda *a, **k: service)
     monkeypatch.setattr(uploader, 'MediaFileUpload', lambda *a, **k: None)
     monkeypatch.setattr(uploader, '__file__', str(tmp_path / 'uploader.py'))
-    short = {'id': 'x', 'titles': ['title'], 'tags': ['fruit'], 'video_path': str(video), 'scheduled_upload_time': '2026-12-03T14:00:00+02:00'}
+    short = {'id': 'x', 'titles': ['title'], 'tags': ['fruit'], 'video_path': str(video), 'scheduled_upload_time': '2027-12-03T14:00:00+02:00'}
     assert uploader.upload_to_youtube(short, creds=object())
     body = service.videos.return_value.insert.call_args.kwargs['body']
     assert body['status']['privacyStatus'] == 'private'
-    assert body['status']['publishAt'] == '2026-12-03T12:00:00Z'
+    assert body['status']['publishAt'] == '2027-12-03T12:00:00Z'
     assert body['snippet']['tags'] == ['fruit']
     request.next_chunk.return_value = (None, {'id': 'abc', 'status': {}})
     with pytest.raises(uploader.UploadOutcomeUncertain) as exc:

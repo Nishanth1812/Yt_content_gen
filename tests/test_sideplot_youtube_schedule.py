@@ -596,6 +596,7 @@ class ScheduleFlowTests(unittest.TestCase):
                 "--work-report", str(self.qa),
                 "--state-file", str(self.state),
                 "--token-file", str(self.token),
+                "--queue-db", str(self.root / "publish.db"),
             ])
         self.assertEqual(rc, 0)
         self.assertFalse(self.state.exists())
@@ -610,6 +611,7 @@ class ScheduleFlowTests(unittest.TestCase):
                 "--state-file", str(self.state),
                 "--token-file", str(self.token),
                 "--execute",
+                "--queue-db", str(self.root / "publish.db"),
             ])
         self.assertEqual(rc, 2)
 
