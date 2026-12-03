@@ -26,7 +26,7 @@ class TestExtractClipThumbnail(unittest.TestCase):
             out = root / "thumb.jpg"
 
             def _fake_run(cmd, **kwargs):
-                frame = out.with_suffix(".frame.png")
+                frame = Path(cmd[-1])
                 Image.new("RGB", (320, 568), (90, 20, 20)).save(frame)
                 return type("R", (), {"returncode": 0, "stderr": b""})()
 

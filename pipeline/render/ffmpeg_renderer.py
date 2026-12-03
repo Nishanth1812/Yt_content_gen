@@ -29,11 +29,14 @@ from typing import Any, Callable, Sequence
 from core.subprocess_runner import RunResult, SubprocessFailed, SubprocessTimeout, run_checked
 from ..audio.mixdown import resolve_ffmpeg_binary, resolve_ffprobe_binary
 from .shot_plan import Shot, ShotPlan
+from ..edit_timeline import Timeline, validate_timeline
 
 __all__ = [
     "RenderError",
     "RenderOptions",
     "RenderResult",
+    "build_render_command",
+    "render_timeline",
     "extract_cover",
     "ffmpeg_bin",
     "ffprobe_bin",
@@ -872,6 +875,37 @@ def _final_command(
 # --------------------------------------------------------------------------- #
 # Public API
 # --------------------------------------------------------------------------- #
+
+
+def build_render_command(timeline: Timeline, output: Path) -> list[str]:
+    """Build a deterministic FFmpeg argv for a measured visual timeline."""
+    validate_timeline(timeline)
+    if not timeline.visuals:
+        raise RenderError("timeline has no visual intervals")
+    visual_end = max(item.destination_end_ms for item in timeline.visuals)
+    if timeline.duration_ms - visual_end > 50:
+        raise RenderError("visual timeline ends more than 50 ms before audio")
+
+    fps = 30
+    command = [ffmpeg_bin(), "-y", "-v", "error"]
+    for item in timeline.visuals:
+        command += ["-ss", f"{item.source_in_ms / 1000:.3f}", "-t", f"{item.duration_ms / 1000:.3f}", "-i", str(item.asset_path)]
+    if len(timeline.visuals) == 1:
+        filters = "[0:v]setpts=PTS-STARTPTS,fps=30,format=yuv420p[vout]"
+    else:
+        labels = "".join(f"[{i}:v]setpts=PTS-STARTPTS,fps=30,format=yuv420p[v{i}];" for i in range(len(timeline.visuals)))
+        labels += "".join(f"[v{i}]" for i in range(len(timeline.visuals)))
+        filters = labels + f"concat=n={len(timeline.visuals)}:v=1:a=0[vout]"
+    command += ["-filter_complex", filters, "-map", "[vout]", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", str(fps), "-fps_mode", "cfr", "-movflags", "+faststart", str(output)]
+    return command
+
+
+def render_timeline(timeline: Timeline, output: Path) -> Path:
+    """Render a timeline using the shared checked subprocess runner."""
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    _run(build_render_command(timeline, output), label="timeline render")
+    return output
 
 
 def _resolve_audio(audio_path: str | Path | None) -> Path | None:

@@ -91,7 +91,7 @@ def test_mix_requires_new_nonempty_output(monkeypatch, tmp_path, write_empty):
     assert not output.exists()
 
 
-def test_thumbnail_rejects_stale_frame(monkeypatch, tmp_path):
+def test_thumbnail_ignores_old_shared_frame_path(monkeypatch, tmp_path):
     from core.subprocess_runner import RunResult
     output = tmp_path / 'out.jpg'
     frame = output.with_suffix('.frame.png'); frame.write_bytes(b'stale')
@@ -99,19 +99,21 @@ def test_thumbnail_rejects_stale_frame(monkeypatch, tmp_path):
     monkeypatch.setattr(thumbnail, 'run_checked', lambda *a, **k: RunResult(0, '', ''))
     with pytest.raises(RuntimeError):
         thumbnail.extract_clip_thumbnail(tmp_path / 'in.mp4', output)
-    assert not frame.exists()
+    assert frame.read_bytes() == b'stale'
 
 
-def test_thumbnail_cleans_frame_on_failure(monkeypatch, tmp_path):
-    output = tmp_path / 'out.jpg'; frame = output.with_suffix('.frame.png')
+def test_thumbnail_cleans_temp_frame_on_failure(monkeypatch, tmp_path):
+    output = tmp_path / 'out.jpg'
     monkeypatch.setattr(thumbnail.shutil, 'which', lambda _: 'ffmpeg')
-    def fail(*args, **kwargs):
+    def fail(cmd, **kwargs):
+        frame = Path(cmd[-1])
         frame.write_bytes(b'partial')
         raise SubprocessFailed('thumbnail', 1, 'bad')
     monkeypatch.setattr(thumbnail, 'run_checked', fail)
     with pytest.raises(SubprocessFailed):
         thumbnail.extract_clip_thumbnail(tmp_path / 'in.mp4', output)
-    assert not frame.exists()
+    assert not list(tmp_path.rglob('frame.png'))
+    assert not [path for path in tmp_path.iterdir() if path.is_dir() and path.name.startswith('.out.frame-')]
 
 
 @pytest.mark.parametrize('stage', ['audio probe', 'audio decode', 'audio mix'])

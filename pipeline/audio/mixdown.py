@@ -537,6 +537,24 @@ def _mix_filter_complex(
     )
 
 
+def build_clipnova_mix(source: Path, narration: Path, start_ms: int, end_ms: int) -> list[str]:
+    """Build FFmpeg arguments for highlighted gameplay with speech-driven ducking."""
+    if start_ms < 0 or end_ms <= start_ms:
+        raise ValueError("highlight interval must be non-negative and non-empty")
+    start = start_ms / 1000
+    end = end_ms / 1000
+    graph = (
+        f"[0:a]atrim=start={start:g}:end={end:g},asetpts=PTS-STARTPTS,{BUS_NORMALIZE}[game];"
+        f"[1:a]{BUS_NORMALIZE}[voice];"
+        "[game][voice]sidechaincompress=threshold=0.03:ratio=8:attack=15:"
+        "release=250:knee=2.5:detection=rms:link=average[ducked];"
+        "[ducked][voice]amix=inputs=2:duration=longest:"
+        "dropout_transition=0:normalize=0[mix];"
+        f"[mix]{FINAL_LIMITER},{OUTPUT_RESAMPLE}[out]"
+    )
+    return ["-i", str(source), "-i", str(narration), "-filter_complex", graph, "-map", "[out]"]
+
+
 def mix_master(
     voice: str | Path,
     dst: str | Path,

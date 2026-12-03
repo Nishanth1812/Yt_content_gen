@@ -1,6 +1,7 @@
 """ClipNova thumbnail extraction and A/B accent variants."""
 
 import shutil
+import tempfile
 from core.subprocess_runner import run_checked
 from pathlib import Path
 
@@ -19,8 +20,8 @@ def extract_clip_thumbnail(
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    frame_path = output_path.with_suffix(".frame.png")
-    frame_path.unlink(missing_ok=True)
+    frame_dir = Path(tempfile.mkdtemp(prefix=f".{output_path.stem}.frame-", dir=output_path.parent))
+    frame_path = frame_dir / "frame.png"
     output_path.unlink(missing_ok=True)
     try:
         run_checked(
@@ -52,6 +53,7 @@ def extract_clip_thumbnail(
             return False
     finally:
         frame_path.unlink(missing_ok=True)
+        frame_dir.rmdir()
     return output_path.exists()
 
 
@@ -67,8 +69,7 @@ def generate_thumbnail_variants(
     output_dir.mkdir(parents=True, exist_ok=True)
     saved: list[Path] = []
 
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg or not Path(base_thumbnail).exists():
+    if not Path(base_thumbnail).exists():
         return saved
 
     base = Image.open(base_thumbnail).convert("RGB")

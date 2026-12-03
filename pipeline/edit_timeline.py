@@ -35,6 +35,68 @@ DEFAULT_MAX_SHOT_SECONDS = 3.0
 MIN_SHOT_SECONDS = 0.8
 
 
+class TimelineValidationError(ValueError):
+    """Raised when an edit timeline cannot be rendered safely."""
+
+
+@dataclass(frozen=True)
+class TimelineInterval:
+    source_in_ms: int
+    source_out_ms: int
+    destination_start_ms: int
+    destination_end_ms: int
+    asset_path: str
+
+    @property
+    def duration_ms(self) -> int:
+        return self.destination_end_ms - self.destination_start_ms
+
+
+@dataclass(frozen=True)
+class TimelineHold:
+    start_ms: int
+    end_ms: int
+
+    @property
+    def duration_ms(self) -> int:
+        return self.end_ms - self.start_ms
+
+
+@dataclass(frozen=True)
+class Timeline:
+    duration_ms: int
+    visuals: tuple[TimelineInterval, ...]
+    holds: tuple[TimelineHold, ...] = ()
+
+
+def validate_timeline(timeline: Timeline) -> None:
+    """Validate half-open source and destination ranges and full visual coverage."""
+    if timeline.duration_ms <= 0:
+        raise TimelineValidationError("timeline duration must be positive")
+    segments = sorted((v.destination_start_ms, v.destination_end_ms) for v in timeline.visuals)
+    for v in timeline.visuals:
+        if v.source_in_ms < 0 or v.source_out_ms <= v.source_in_ms:
+            raise TimelineValidationError("invalid source interval")
+        if v.destination_start_ms < 0 or v.destination_end_ms <= v.destination_start_ms:
+            raise TimelineValidationError("invalid destination interval")
+        if v.source_out_ms - v.source_in_ms != v.duration_ms:
+            raise TimelineValidationError("source and destination durations differ")
+    cursor = 0
+    for start, end in segments:
+        if start < cursor:
+            raise TimelineValidationError("overlapping destination intervals")
+        if start > cursor:
+            raise TimelineValidationError(f"unexplained visual gap of {start - cursor} ms")
+        if end <= start:
+            raise TimelineValidationError("invalid hold interval")
+        cursor = end
+    if cursor != timeline.duration_ms:
+        raise TimelineValidationError("unexplained visual gap at timeline end")
+    for hold in timeline.holds:
+        if hold.start_ms < 0 or hold.end_ms <= hold.start_ms or hold.end_ms > timeline.duration_ms:
+            raise TimelineValidationError("invalid explicit hold interval")
+
+
 @dataclass(frozen=True)
 class EditBeat:
     start: float

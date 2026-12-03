@@ -9,6 +9,38 @@ from pipeline.qa.gates import GateContext, GateResult, Status
 from pipeline.qa.admission import file_record
 
 
+class NarrationOverrunError(RuntimeError):
+    """Narration does not fit the planned edit and must be edited or extended."""
+
+
+def narration_fits_edit(ctx: GateContext) -> GateResult:
+    """Block narration that exceeds the measured timeline, failing closed on missing data."""
+    values = ctx.extra
+    try:
+        narration = float(values["narration_duration_ms"])
+        edit = float(values["edit_duration_ms"])
+        tolerance = float(values.get("tolerance_ms", 50))
+        extension = float(values.get("extension_ms", 0))
+        timeline = float(values.get("timeline_duration_ms", edit))
+        limit = float(values.get("max_duration_ms", 30_000))
+        if not all(math.isfinite(x) and x >= 0 for x in (narration, edit, tolerance, extension, timeline, limit)):
+            raise ValueError("duration measurement is invalid")
+    except (KeyError, TypeError, ValueError) as exc:
+        return GateResult("narration_fits_edit", Status.ERROR, f"Missing or invalid narration/edit measurement: {exc}", {}, True)
+    has_extension = extension > 0 and timeline >= edit + extension - tolerance
+    allowed = timeline if has_extension else edit
+    if narration > allowed + tolerance or (has_extension and timeline > limit):
+        message = f"Narration duration {narration:.0f}ms exceeds planned edit {allowed:.0f}ms"
+        if values.get("raise_on_overrun"):
+            raise NarrationOverrunError(message)
+        return GateResult("narration_fits_edit", Status.FAIL, message,
+                          {"narration_duration_ms": narration, "edit_duration_ms": edit,
+                           "timeline_duration_ms": timeline, "max_duration_ms": limit}, True)
+    return GateResult("narration_fits_edit", Status.PASS, "Narration fits planned edit",
+                      {"narration_duration_ms": narration, "edit_duration_ms": edit,
+                       "timeline_duration_ms": timeline}, True)
+
+
 def package_files(video: Path) -> dict[str, Path]:
     """The three files a ClipNova output ships: the master, its cover and its metadata."""
     video = Path(video)
