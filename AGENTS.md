@@ -27,6 +27,8 @@ If `delegate_task` fails with `parent_not_active` (for example after a provider 
 - Record the split in the final report (e.g. "deepseek 4 tasks, glm 5 tasks, nemotron 1 fallback").
 
 ## Project gotchas (save subagents from rediscovering them)
+- V2 publish queue operations are owner-only: use `python -m backend.publish_cli {status,reconcile,pause,resume}` and follow `docs/publishing-recovery.md`; inspect the reported SQLite path and reconcile uncertain uploads before replay.
+- ClipNova `render_shot_plan` is opt-in; existing MoviePy/ffmpeg render paths remain unchanged, and cut-over to `render_timeline` is not complete. See `docs/V2_MIGRATION.md`.
 - Run Python only as `.venv-impl/Scripts/python.exe`. Windows + bash.
 - ffmpeg/ffprobe are not on PATH by default. Prefix commands with:
   `export PATH="/c/Users/Devab/AppData/Local/Microsoft/WinGet/Packages/Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe/ffmpeg-7.1.1-full_build/bin:$PATH"`

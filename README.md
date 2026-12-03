@@ -16,6 +16,19 @@ to a local upload folder; the backend scheduler is a separate, opt-in module).
 
 The export root defaults to `C:/Yt_Videos` on Windows and `~/Yt_Videos` elsewhere; set `YT_OUTPUT_ROOT` to override it. The workspace defaults to `<output root>/Content` and can be overridden with `CONTENT_ROOT`.
 
+## V2 operator notes
+
+See [V2 migration and current interface status](docs/V2_MIGRATION.md) before
+migrating a workspace or operating the publish queue. Owner-only release checks
+are listed in [V2_RELEASE_CHECKLIST.md](docs/V2_RELEASE_CHECKLIST.md).
+Run state is managed by `pipeline.run_state` with `schema_version` 2. The
+publish queue uses SQLite; legacy queues import once, and uncertain jobs are
+marked `UNCERTAIN` for owner reconciliation. Owner controls are
+`python -m backend.publish_cli status`, `reconcile`, `pause`, and `resume`.
+ClipNova's opt-in `render_shot_plan` route has not replaced existing MoviePy/
+ffmpeg paths; cut-over to `render_timeline` is not complete. Run the documented
+test suite with pytest; `YT_OUTPUT_ROOT` selects the export root.
+
 ---
 
 ## Prerequisites and setup
