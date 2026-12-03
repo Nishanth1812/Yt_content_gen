@@ -128,6 +128,9 @@ def world(tmp_path, monkeypatch) -> World:
 
 
 def _install_fakes(monkeypatch, state: World) -> None:
+    import pipeline.trending_searcher as trending
+    # Never reach the live trend provider: no topics means the pipeline's own random-selection path.
+    monkeypatch.setattr(trending, "search_trending_topics", lambda provider="gemini": [])
     import pipeline.advanced_visual_assembler as assembler
     import pipeline.audio.processor as processor
     import pipeline.audio.qa as audio_qa
