@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import sys
 import ctypes
+import subprocess
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -43,9 +44,41 @@ from .metadata import (
 )
 from .models import ClipSource
 from .providers.local import LocalClipProvider
-from .qa import clipnova_deliverables, clipnova_gate, package_files, validate_clipnova_output
+from .qa import clipnova_deliverables, clipnova_gate, narration_fits_edit, package_files, validate_clipnova_output
 from pipeline.qa.admission import file_matches
 from pipeline.qa.gates import GateContext, GateResult, QaReport, Status, run_gates, finalize_qa_report
+
+
+def _audio_duration(path: Path) -> float:
+    """Measure an audio file's duration in seconds with the project's existing probe.
+
+    Fails closed: an unknown (0.0) duration raises instead of passing the gate.
+    """
+    from pipeline.audio.mixdown import _probe_duration
+
+    duration = float(_probe_duration(Path(path)))
+    if duration <= 0:
+        raise ValueError(f"Audio duration could not be measured for {path}")
+    return duration
+
+
+def _narration_sidecar(voiceover_path: Path) -> Path:
+    """Where the synthesis-reported narration length is kept next to the voiceover."""
+    return voiceover_path.with_suffix(".duration.json")
+
+
+def _recorded_narration_seconds(voiceover_path: Path) -> float:
+    """Narration length recorded at synthesis time; probed only when no record exists.
+
+    Fails closed: a zero or missing duration raises, which the gate reports as an error.
+    """
+    sidecar = _narration_sidecar(voiceover_path)
+    if sidecar.is_file():
+        seconds = float(json.loads(sidecar.read_text(encoding="utf-8"))["seconds"])
+        if seconds <= 0:
+            raise ValueError("voiceover synthesis reported no duration")
+        return seconds
+    return _audio_duration(voiceover_path)
 
 
 def _sha256(path: Path) -> str:
@@ -693,11 +726,13 @@ class ClipNovaRunner:
                             save_commentary(commentary, commentary_path)
                             voiceover_path = run_paths["scripts"] / f"{source.clip_id}_{index + 1:02d}_voiceover.mp3"
                             print(f"      {source.clip_id}: synthesizing voiceover...")
-                            synthesize_voiceover(
+                            seconds = synthesize_voiceover(
                                 commentary.text,
                                 voiceover_path,
                                 voice=str(_cfg(self.config, "clipnova_commentary_voice", "en-US-ChristopherNeural")),
                             )
+                            _narration_sidecar(voiceover_path).write_text(
+                                json.dumps({"seconds": float(seconds or 0.0)}), encoding="utf-8")
                             produced.append(commentary_path)
                             if voiceover_path.is_file():
                                 produced.append(voiceover_path)
@@ -802,6 +837,27 @@ class ClipNovaRunner:
             def qa_work():
                 results = []
                 for path in required_paths:
+                    clip_id, ordinal = path.stem.rsplit("_", 1)
+                    index = int(ordinal) - 1
+                    highlight = highlight_windows[clip_id][index]
+                    voiceover_path = run_paths["scripts"] / f"{path.stem}_voiceover.mp3"
+                    if not voiceover_path.is_file():
+                        # Optional commentary skipped: no narration exists for this clip, so nothing needs to fit.
+                        narration_result = GateResult("narration_fits_edit", Status.PASS, "No narration for this clip", {}, False)
+                    else:
+                        try:
+                            narration_ms = _recorded_narration_seconds(voiceover_path) * 1000.0
+                            edit_ms = highlight.duration * 1000.0
+                            narration_result = narration_fits_edit(GateContext(
+                                self.run_id, "clipnova", run_dir, path,
+                                {"narration_duration_ms": narration_ms, "edit_duration_ms": edit_ms,
+                                 "timeline_duration_ms": edit_ms, "tolerance_ms": 50},
+                            ))
+                        except Exception as error:
+                            narration_result = GateResult(
+                                "narration_fits_edit", Status.ERROR,
+                                f"Could not measure narration duration: {error}", {}, True,
+                            )
                     def checked_gate(ctx):
                         before = _sha256(path)
                         result = clipnova_gate(ctx)
@@ -826,6 +882,15 @@ class ClipNovaRunner:
                             digest = None
                         gate_result = GateResult(gate_result.gate_id, gate_result.status, gate_result.message,
                                                  {**gate_result.evidence, "path": str(path), "sha256": digest}, True)
+                    if narration_result.status != Status.PASS:
+                        # One QA result per output: a narration failure blocks this clip's result.
+                        gate_result = GateResult(
+                            gate_result.gate_id,
+                            narration_result.status if narration_result.status == Status.ERROR else Status.FAIL,
+                            f"{gate_result.message}; {narration_result.message}",
+                            {**gate_result.evidence, "narration_fits_edit": narration_result.evidence},
+                            True,
+                        )
                     results.append(gate_result)
                 if failure_reason or not required_paths or rendered != len(required_paths):
                     results.append(GateResult("render", Status.FAIL, failure_reason or "Incomplete render", {}, True))
