@@ -13,7 +13,8 @@ def test_backup_and_idempotent_import(tmp_path):
     assert import_legacy_json_queue(path, queue) == 1
     assert path.with_name('queue.json.bak').read_bytes() == raw
     assert import_legacy_json_queue(path, queue) == 0
-    assert QueueManager(str(path)).get_short('a')['status'] == 'approved'
+    # Legacy records without approval evidence are imported as blocked uncertainty.
+    assert QueueManager(str(path)).get_short('a')['status'] == 'uncertain'
 
 
 def test_corrupt_json_fails_closed(tmp_path):

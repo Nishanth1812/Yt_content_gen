@@ -37,10 +37,27 @@ class QueueManager:
     def get_short(self, short_id: str) -> Optional[dict]:
         with self.queue._connect() as db:
             row = db.execute('SELECT data FROM legacy_records WHERE id=?', (short_id,)).fetchone()
-        return json.loads(row[0]) if row else None
+        return self._with_durable_status(json.loads(row[0])) if row else None
+
+    def _with_durable_status(self, short: dict) -> dict:
+        """Project the current durable queue state onto the legacy adapter view."""
+        job_id = short.get('job_id', 'legacy:' + short['id'])
+        try:
+            job = self.queue.get(job_id)
+            state = job.state.value
+        except KeyError:
+            return short
+        status = {
+            'QUEUED': 'approved', 'CLAIMED': 'uploading', 'UPLOADING': 'uploading',
+            'UNCERTAIN': 'uncertain', 'SCHEDULED': 'scheduled', 'FAILED': 'failed',
+            'CANCELLED': 'cancelled',
+        }[state]
+        if state == 'CANCELLED' and short.get('status') == 'rejected':
+            status = 'rejected'
+        return dict(short, status=status)
 
     def get_all_shorts(self, status_filter: Optional[str] = None) -> List[dict]:
-        shorts = self._load_state()['shorts']
+        shorts = [self._with_durable_status(s) for s in self._load_state()['shorts']]
         return [s for s in shorts if s['status'] == status_filter] if status_filter else shorts
 
     def get_scheduled_shorts(self) -> List[dict]:
