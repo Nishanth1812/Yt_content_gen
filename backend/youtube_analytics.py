@@ -890,6 +890,22 @@ def video_feedback(
             else:
                 unavailable.append(VideoSignal(name, "unavailable", f"no valid '{key}' metric in this report"))
 
+        duration = video.get("averageViewDuration")
+        if (
+            isinstance(duration, (int, float))
+            and not isinstance(duration, bool)
+            and math.isfinite(duration)
+            and duration >= 0
+        ):
+            measured.append(VideoSignal(
+                "averageViewDuration", f"{duration:g} seconds",
+                f"lifetime average to snapshot {as_of}",
+            ))
+        else:
+            unavailable.append(VideoSignal(
+                "averageViewDuration", "unavailable", "no valid duration in this report",
+            ))
+
         pct = video.get("averageViewPercentage")
         if (
             isinstance(pct, (int, float))
@@ -1070,8 +1086,15 @@ def _credentials(token_path, client_secrets, authorize):
     token_path = Path(token_path).expanduser()
     creds = Credentials.from_authorized_user_file(str(token_path), SCOPES) if token_path.exists() else None
     if creds and creds.expired and creds.refresh_token:
-        creds.refresh(Request())
-        token_path.write_text(creds.to_json(), encoding="utf-8")
+        try:
+            creds.refresh(Request())
+        except Exception as exc:
+            if not authorize:
+                raise RuntimeError(
+                    "The analytics token could not be refreshed; run again with --authorize."
+                ) from exc
+        else:
+            token_path.write_text(creds.to_json(), encoding="utf-8")
     if creds and creds.valid:
         return creds
     if not authorize:

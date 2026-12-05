@@ -1,0 +1,17 @@
+VOICE: At 11:42, my station's board showed a second platform.
+VISUAL: empty subway platform at night|departure board close up
+
+VOICE: The map showed a wall there.
+VISUAL: subway station map close up|blank tiled station wall
+
+VOICE: An empty train rolled in, all lights off.
+VISUAL: dark empty train arriving at night|unlit train at underground platform
+
+VOICE: In every window, my kitchen was lit and empty.
+VISUAL: train windows at night|lit empty apartment kitchen
+
+VOICE: Then someone inside my apartment turned toward me.
+VISUAL: silhouette turning in apartment window at night|person seen through train window
+
+VOICE: At home, my key was wet. The board was blank.
+VISUAL: wet house key close up|blank station departure board at night

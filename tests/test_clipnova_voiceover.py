@@ -1,5 +1,6 @@
 """Offline tests for ClipNova voiceover synthesis and mixing."""
 
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -9,6 +10,13 @@ from pipeline.clipnova.voiceover import (
     mix_audio_files,
     synthesize_voiceover,
 )
+
+
+def _scratch(testcase: unittest.TestCase, name: str) -> Path:
+    """A path inside a per-test temp folder, so no test writes into the working directory."""
+    temp = tempfile.TemporaryDirectory()
+    testcase.addCleanup(temp.cleanup)
+    return Path(temp.name) / name
 
 
 class TestSynthesizeVoiceover(unittest.TestCase):
@@ -30,7 +38,7 @@ class TestSynthesizeVoiceover(unittest.TestCase):
         ):
             duration = synthesize_voiceover(
                 "Nice play!",
-                Path("out.mp3"),
+                _scratch(self, "out.mp3"),
                 voice="en-US-ChristopherNeural",
             )
 
@@ -52,7 +60,7 @@ class TestSynthesizeVoiceover(unittest.TestCase):
         ):
             duration = synthesize_voiceover(
                 "Nice play!",
-                Path("out.mp3"),
+                _scratch(self, "out.mp3"),
                 timeout_seconds=0.1,
             )
 
@@ -62,12 +70,12 @@ class TestSynthesizeVoiceover(unittest.TestCase):
 class TestMixAudioFiles(unittest.TestCase):
     def test_returns_false_without_voiceover(self):
         self.assertFalse(
-            mix_audio_files(Path("game.mp4"), None, Path("out.mp3"))
+            mix_audio_files(_scratch(self, "game.mp4"), None, _scratch(self, "out.mp3"))
         )
 
     def test_returns_false_when_voiceover_missing(self):
         self.assertFalse(
-            mix_audio_files(Path("game.mp4"), Path("/missing.mp3"), Path("out.mp3"))
+            mix_audio_files(_scratch(self, "game.mp4"), Path("/missing.mp3"), _scratch(self, "out.mp3"))
         )
 
     def test_mixes_and_writes_output(self):
@@ -81,10 +89,14 @@ class TestMixAudioFiles(unittest.TestCase):
             voice.write_bytes(b"voice")
             out = root / "mixed.mp3"
 
+            def fake_run(cmd, **kwargs):
+                if kwargs["label"] == "audio mix":
+                    out.write_bytes(b"mix")
+                return type("R", (), {"returncode": 0, "stderr": b"", "stdout": "0\n"})()
+
             with (
                 patch("shutil.which", return_value="ffmpeg"),
-                patch("subprocess.run", return_value=type("R", (), {"returncode": 0, "stderr": b""})()),
-                patch.object(Path, "exists", return_value=True),
+                patch("pipeline.clipnova.voiceover.run_checked", side_effect=fake_run),
             ):
                 ok = mix_audio_files(game, voice, out, game_volume=0.25, voice_volume=1.0)
                 exists = out.exists()

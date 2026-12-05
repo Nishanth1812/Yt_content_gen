@@ -106,7 +106,32 @@ def _make_run_dir(
     (run / "metadata.json").write_text(json.dumps(payload), encoding="utf-8")
     if manifest is not None:
         (run / "asset_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _write_passing_qa_report(run)
     return run
+
+
+def _write_passing_qa_report(run: Path) -> None:
+    """Admission fixture: a finished READY build with a passing QA report bound to master.mp4 and every shipped file."""
+    import hashlib
+
+    from pipeline.qa.admission import file_record
+    from pipeline.qa.gates import GateResult, QaReport, Status
+
+    master = run / "master.mp4"
+    digest = hashlib.sha256(master.read_bytes()).hexdigest()
+    evidence = {"video_path": str(master), "sha256": digest}
+    deliverables = {
+        name: file_record(run / name)
+        for name in ("master.mp4", "cover.jpg", "metadata.json", "asset_manifest.json")
+        if (run / name).is_file()
+    }
+    QaReport(
+        "fixture-run", "sideplot",
+        [GateResult("deliverables", Status.PASS, "fixture deliverables", {"deliverables": deliverables}, False),
+         GateResult("production", Status.PASS, "fixture QA passed", evidence, False)],
+        "2026-12-02T00:00:00+00:00",
+    ).write(run / "qa_report.json")
+    (run / "build_report.json").write_text(json.dumps({"status": "READY_FOR_REVIEW"}), encoding="utf-8")
 
 
 class MetadataTextTests(unittest.TestCase):
@@ -424,6 +449,7 @@ class PublishTests(unittest.TestCase):
             videos = root / "Videos"
             run = _make_run_dir(root)
             (run / "metadata.json").write_text("{not json", encoding="utf-8")
+            _write_passing_qa_report(run)  # the bad file is what QA saw, so the parse error is what fires
             with self.assertRaises(json.JSONDecodeError):
                 publish_upload(run, videos)
             self.assertFalse(videos.exists())
@@ -458,6 +484,7 @@ class PublishTests(unittest.TestCase):
             videos = root / "Videos"
             run = _make_run_dir(root)
             (run / "asset_manifest.json").write_text("{not json", encoding="utf-8")
+            _write_passing_qa_report(run)  # the bad file is what QA saw, so the parse error is what fires
             with self.assertRaises(ValueError):
                 publish_upload(run, videos)
             self.assertFalse(videos.exists())
@@ -513,7 +540,8 @@ class CliPublishTests(unittest.TestCase):
                 "--videos-root",
                 str(videos),
             ]
-            with patch.object(cli, "build_from_script", return_value=result), patch.object(
+            with patch.object(cli, "refresh_planning_report", return_value={"withCurves": 6, "requested": 8}), patch.object(
+                cli, "build_from_script", return_value=result), patch.object(
                 cli, "planning_cues", return_value=SimpleNamespace(guidance="")
             ):
                 code = cli.main(argv)
@@ -631,3 +659,75 @@ class MetadataEligibilityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_default_export_root(tmp_path, monkeypatch):
+    monkeypatch.setenv('YT_OUTPUT_ROOT', str(tmp_path / 'exports'))
+    run = _make_run_dir(tmp_path)
+    assert publish_upload(run) == tmp_path / 'exports' / 'Sideplot' / 'Video_1'
+
+
+class DeliverableBindingTests(unittest.TestCase):
+    """Every file the upload copies or builds from is bound to QA evidence and re-checked at publish."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _run(self, name: str) -> Path:
+        return _make_run_dir(self.root / name, manifest=_asset_manifest_payload())
+
+    def test_tampered_cover_is_refused_and_no_folder_is_left(self):
+        from pipeline.qa.gates import PublishBlocked
+        run = self._run("cover")
+        (run / "cover.jpg").write_bytes(b"swapped cover")
+        videos = self.root / "cover-videos"
+        with self.assertRaises(PublishBlocked):
+            publish_upload(run, videos)
+        self.assertFalse(videos.exists() and any(videos.iterdir()))
+
+    def test_tampered_metadata_source_is_refused(self):
+        from pipeline.qa.gates import PublishBlocked
+        run = self._run("metadata")
+        (run / "metadata.json").write_text(json.dumps(_metadata_payload()).replace("UVB-76", "edited"), encoding="utf-8")
+        with self.assertRaises(PublishBlocked):
+            publish_upload(run, self.root / "metadata-videos")
+
+    def test_tampered_asset_manifest_is_refused(self):
+        from pipeline.qa.gates import PublishBlocked
+        run = self._run("assets")
+        (run / "asset_manifest.json").write_text(json.dumps({"assets": []}), encoding="utf-8")
+        with self.assertRaises(PublishBlocked):
+            publish_upload(run, self.root / "asset-videos")
+
+    def test_deleted_asset_manifest_with_recorded_evidence_is_refused(self):
+        from pipeline.qa.gates import PublishBlocked
+        run = self._run("deleted-assets")
+        (run / "asset_manifest.json").unlink()
+        with self.assertRaises(PublishBlocked):
+            publish_upload(run, self.root / "deleted-videos")
+
+    def test_cover_swapped_during_copy_is_refused_and_no_folder_is_left(self):
+        import shutil as real_shutil
+        from pipeline.qa.gates import PublishBlocked
+        run = self._run("copy-race")
+        videos = self.root / "copy-race-videos"
+        real_copy2 = real_shutil.copy2
+
+        def copy_then_swap(src, dst, *args, **kwargs):
+            result = real_copy2(src, dst, *args, **kwargs)
+            if Path(dst).name == "cover.jpg":
+                Path(dst).write_bytes(b"swapped after QA check")
+            return result
+
+        with patch("pipeline.sideplot_upload.shutil.copy2", side_effect=copy_then_swap):
+            with self.assertRaisesRegex(PublishBlocked, "cover.jpg changed while it was copied"):
+                publish_upload(run, videos)
+        self.assertFalse(videos.exists() and any(videos.iterdir()))
+
+    def test_unchanged_run_publishes_with_all_deliverables_bound(self):
+        run = self._run("clean")
+        upload = publish_upload(run, self.root / "clean-videos")
+        self.assertEqual(sorted(p.name for p in upload.iterdir()), ["cover.jpg", "master.mp4", "metadata.txt"])

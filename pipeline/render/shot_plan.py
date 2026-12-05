@@ -185,3 +185,29 @@ class ShotPlan:
                 f"last shot overruns the plan by {last_end - float(self.duration):.3f}s"
             )
         return problems
+
+
+def timeline_from_shot_plan(plan: ShotPlan, holds: tuple[tuple[int, int], ...] = ()):
+    """Compile a measured shot plan into immutable integer-millisecond ranges."""
+    from pipeline.edit_timeline import Timeline, TimelineHold, TimelineInterval, TimelineValidationError, validate_timeline
+
+    problems = plan.validate()
+    if problems:
+        raise TimelineValidationError("; ".join(problems))
+    visuals = tuple(
+        TimelineInterval(
+            source_in_ms=round(shot.source_in * 1000),
+            source_out_ms=round((shot.source_in + shot.duration) * 1000),
+            destination_start_ms=round(shot.start * 1000),
+            destination_end_ms=round(shot.end * 1000),
+            asset_path=shot.asset_path,
+        )
+        for shot in plan.shots
+    )
+    timeline = Timeline(
+        duration_ms=round(plan.duration * 1000),
+        visuals=visuals,
+        holds=tuple(TimelineHold(int(start), int(end)) for start, end in holds),
+    )
+    validate_timeline(timeline)
+    return timeline

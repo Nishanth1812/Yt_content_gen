@@ -8,6 +8,8 @@ overlap and passes clean captions, instead of claiming a subjective verdict.
 
 from __future__ import annotations
 
+import pytest
+
 import shutil
 import subprocess
 import tempfile
@@ -123,6 +125,8 @@ def _scenes(count: int, *, span: float = 2.0) -> list[dict]:
     ]
 
 
+@pytest.mark.ffmpeg
+@pytest.mark.slow
 class ProductionQaWiringTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="sideplot_qa_"))
@@ -179,6 +183,8 @@ class ProductionQaWiringTests(unittest.TestCase):
         self.assertIn("error", report)
 
 
+@pytest.mark.ffmpeg
+@pytest.mark.slow
 class FinalBlackSampleTests(unittest.TestCase):
     """The pre-publish quality gate must fail a video that ends in dead black."""
 
@@ -337,7 +343,7 @@ class DurationBriefWarningTests(unittest.TestCase):
         }]
         with patch("pipeline.sideplot_runner._loudness", return_value={"integrated_lufs": -16.0, "true_peak_db": -2.0}), \
                 patch("pipeline.sideplot_runner._black_ranges", return_value=[]), \
-                patch("pipeline.sideplot_runner._production_qa", return_value={"passed": True, "failures": []}), \
+                patch("pipeline.sideplot_runner._production_qa", return_value={"passed": True, "failures": [], "warnings": [], "gates": []}), \
                 patch("pipeline.sideplot_runner._run"):
             errors, qa = _quality_report(
                 {"scenes": [{"narration": "A line."}]}, scenes, [], {}, probe,

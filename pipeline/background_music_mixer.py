@@ -5,12 +5,18 @@ when no licensed music assets are available locally.
 """
 import random
 import shutil
-import subprocess
 import wave
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
+
+from core.subprocess_runner import run_checked
+
+
+def _failure_note(error: Exception) -> str:
+    """Short, log-sized description of a failed ffmpeg run (stderr tail when present)."""
+    return (getattr(error, "stderr_tail", "") or str(error)).strip()[-200:]
 
 
 MOOD_ALIASES = {
@@ -201,11 +207,10 @@ class BackgroundMusicMixer:
         ]
 
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-            if result.returncode == 0:
-                return output_path
-        except Exception:
-            pass
+            run_checked(cmd, timeout_s=180, label="music bed")
+            return output_path
+        except Exception as exc:  # SubprocessFailed / SubprocessTimeout degrade to the Python bed, as at HEAD
+            print(f"      Warning: ffmpeg music bed failed: {_failure_note(exc)}")
         return self._create_procedural_bed_python(duration, mood, output_path)
 
     def _create_procedural_bed_python(self, duration: float, mood: str, output_path: str) -> Optional[str]:
@@ -367,14 +372,14 @@ class BackgroundMusicMixer:
 
         try:
             if cmd is not None:
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
-                if result.returncode == 0:
-                    if temp_generated_music:
-                        Path(temp_generated_music).unlink(missing_ok=True)
+                try:
+                    run_checked(cmd, timeout_s=240, label="music mix")
+                except Exception as exc:  # SubprocessFailed / SubprocessTimeout: fall through to the Python mix, as at HEAD
+                    print(f"      Warning: Background music mixing failed: {_failure_note(exc)}")
+                else:
                     music_name = Path(selected_music).name if isinstance(selected_music, (str, Path)) else "procedural bed"
                     print(f"      Background music mixed: {music_name}")
                     return output_path
-                print(f"      Warning: Background music mixing failed: {result.stderr[:220]}")
             python_mix = self._mix_audio_with_music_python(voice_path, str(selected_music), output_path, music_volume)
             if python_mix:
                 print("      Background music mixed with Python fallback")

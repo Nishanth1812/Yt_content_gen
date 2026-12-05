@@ -7,6 +7,7 @@ import os
 import shutil
 from pathlib import Path
 
+from core.subprocess_runner import run_checked, SubprocessFailed, SubprocessTimeout
 from pipeline.text_cleanup import preprocess_script_for_drama
 
 
@@ -119,7 +120,6 @@ def apply_audio_processing(input_path: str, output_path: str) -> str:
     Returns:
         Path to processed audio
     """
-    import subprocess
     
     try:
         # FFmpeg command for:
@@ -139,21 +139,14 @@ def apply_audio_processing(input_path: str, output_path: str) -> str:
             output_path
         ]
         
-        result = subprocess.run(
-            cmd, 
-            capture_output=True, 
-            text=True,
-            timeout=60
-        )
-        
-        if result.returncode == 0:
-            return output_path
-        else:
-            print(f"      Warning: Audio processing failed, using original")
-            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(input_path, output_path)
-            return output_path
-            
+        # run_checked raises SubprocessFailed / SubprocessTimeout (re-raised below)
+        # instead of returning a non-zero result, so a failed ffmpeg pass is no
+        # longer silently replaced by the unprocessed audio.
+        run_checked(cmd, timeout_s=60, label="audio processing")
+        return output_path
+
+    except (SubprocessFailed, SubprocessTimeout):
+        raise
     except Exception as e:
         print(f"      Warning: Could not process audio ({e}), using original")
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
@@ -182,15 +175,18 @@ def generate_enhanced_audio(
     if apply_processing:
         # Generate to temp file first
         temp_path = str(Path(output_path).with_suffix('.temp.mp3'))
-        duration = generate_audio(text, archetype_name, temp_path)
-        
-        # Apply processing
-        apply_audio_processing(temp_path, output_path)
         try:
-            Path(temp_path).unlink(missing_ok=True)
-        except Exception:
-            pass
-        
+            duration = generate_audio(text, archetype_name, temp_path)
+
+            # Apply processing
+            apply_audio_processing(temp_path, output_path)
+        finally:
+            # Remove the raw take even when processing raises.
+            try:
+                Path(temp_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+
         return duration
     else:
         return generate_audio(text, archetype_name, output_path)

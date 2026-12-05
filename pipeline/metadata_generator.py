@@ -11,6 +11,7 @@ import re
 from core.constraints import FRUIT_ARCHETYPE_FRUITS, fruits_mentioned
 from pipeline.story_generator import StoryOutput
 from pipeline.social_metadata import CHANNEL_VOICE_CTAS
+from pipeline.run_state import inputs_fingerprint as inputs_fingerprint_from_run_state
 
 
 @dataclass
@@ -20,6 +21,12 @@ class Metadata:
     description: str
     tags: List[str]
     category: str = "Entertainment"
+    inputs_fingerprint: str = ""
+
+
+def metadata_inputs_fingerprint(inputs):
+    """Return a stable fingerprint for the inputs used to build metadata."""
+    return inputs_fingerprint_from_run_state(inputs)
 
 
 TITLE_PATTERNS = {
@@ -679,11 +686,20 @@ def generate_metadata(story_output: StoryOutput, archetype_name: str) -> Metadat
     summary_line = _build_summary_line(story_output, category, archetype_name)
     description = _build_description(summary_line, category, tags)
 
+    packaging_inputs = {
+        "script": story_output.voice_script,
+        "subtitle_script": story_output.subtitle_script,
+        "hook_line": story_output.hook_line,
+        "duration_seconds": story_output.duration_seconds,
+        "content_category": category,
+        "archetype_name": archetype_name,
+    }
     return Metadata(
         title=title,
         description=description,
         tags=tags,
-        category="Entertainment"
+        category="Entertainment",
+        inputs_fingerprint=metadata_inputs_fingerprint(packaging_inputs),
     )
 
 

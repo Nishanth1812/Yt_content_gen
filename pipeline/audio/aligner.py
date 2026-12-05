@@ -32,9 +32,19 @@ _AV_TIME_BASE = 1_000_000
 
 
 def tokenize_words(text: str) -> list[str]:
-    """Extract lowercase word tokens, dropping punctuation and spacing."""
+    """Extract lowercase word tokens, dropping punctuation and spacing.
+
+    Surrounding quotation marks are punctuation, not part of the spoken word:
+    ``'spy'`` in a script must align to the heard token ``spy``. Internal
+    apostrophes (contractions and possessives such as ``Sweden's``) are kept.
+    """
     source = "" if text is None else str(text)
-    return [match.group(0).casefold() for match in _WORD_RE.finditer(source)]
+    tokens: list[str] = []
+    for match in _WORD_RE.finditer(source):
+        token = match.group(0).strip("'’\"").casefold()
+        if token:
+            tokens.append(token)
+    return tokens
 
 
 @dataclass(frozen=True)
@@ -52,6 +62,10 @@ class WordAlignment:
     method: str
     audio_duration: float
 
+    @property
+    def timing_provenance(self) -> str:
+        return "measured" if self.method == "faster-whisper" and self.words else "estimated"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "words": [
@@ -65,6 +79,7 @@ class WordAlignment:
             ],
             "script_ratio": self.script_ratio,
             "method": self.method,
+            "timing_provenance": self.timing_provenance,
             "audio_duration": self.audio_duration,
         }
 
@@ -211,7 +226,9 @@ def align_narration(
     if cache_file is not None:
         cached = _load_alignment_cache(cache_file)
         if cached is not None:
-            return WordAlignment.from_dict(cached)
+            alignment = WordAlignment.from_dict(cached)
+            if alignment.timing_provenance == "measured":
+                return alignment
 
     try:
         heard, measured = _transcribe_words(audio, model_size)

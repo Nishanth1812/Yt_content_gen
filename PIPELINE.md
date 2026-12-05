@@ -1,5 +1,9 @@
 # Pipeline implementation notes
 
+The v2 migration status, publish recovery commands, and lane integration limits
+are documented in [docs/V2_MIGRATION.md](docs/V2_MIGRATION.md). The owner
+release checklist is [docs/V2_RELEASE_CHECKLIST.md](docs/V2_RELEASE_CHECKLIST.md).
+
 ## Execution model
 
 The runner has explicit stages: trends, scripts, audio, assets, render, QA,

@@ -1,6 +1,6 @@
 import json
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import date, timedelta
 from io import StringIO
 from unittest.mock import Mock, patch
@@ -42,6 +42,138 @@ class AnalyticsReportTests(unittest.TestCase):
         cues.assert_called_once()
         build.assert_called_once()
         self.assertIs(build.call_args.kwargs["cues"], cues.return_value)
+
+    def test_script_refreshes_analytics_by_default_before_building(self):
+        from types import SimpleNamespace
+        from pipeline.sideplot import main
+
+        output = StringIO()
+        with patch("pipeline.sideplot.planning_cues", return_value=SimpleNamespace(guidance="Use the opening as a review point.")) as cues, \
+             patch("pipeline.sideplot.refresh_planning_report", return_value={"withCurves": 6, "requested": 8}) as refresh, \
+             patch("pipeline.sideplot.build_from_script", return_value=SimpleNamespace(
+                 package_path="package.json", output_dir="work", research={"warnings": []}
+             )) as build, redirect_stdout(output):
+            result = main(["--script", "draft.txt", "--dry-run"])
+
+        self.assertEqual(result, 0)
+        refresh.assert_called_once()
+        cues.assert_called_once()
+        build.assert_called_once()
+        text = output.getvalue()
+        self.assertLess(text.index("analytics:"), text.index("planning:"))
+        self.assertLess(text.index("planning:"), text.index("package:"))
+        self.assertIs(build.call_args.kwargs["cues"], cues.return_value)
+
+    def test_package_refreshes_analytics_by_default_before_rendering(self):
+        from types import SimpleNamespace
+        from pipeline.sideplot import main
+
+        output = StringIO()
+        with patch("pipeline.sideplot.planning_cues", return_value=SimpleNamespace(guidance="Use the opening as a review point.")) as cues, \
+             patch("pipeline.sideplot.refresh_planning_report", return_value={"withCurves": 6, "requested": 8}) as refresh, \
+             patch("pipeline.sideplot.run_sideplot", return_value="work") as run, \
+             patch("pipeline.sideplot.publish_upload", return_value="upload"), redirect_stdout(output):
+            result = main(["--package", "package.json", "--resume", "20260101_000000_000001"])
+
+        self.assertEqual(result, 0)
+        refresh.assert_called_once()
+        text = output.getvalue()
+        self.assertLess(text.index("analytics:"), text.index("planning:"))
+        run.assert_called_once()
+        self.assertIs(run.call_args.kwargs["cues"], cues.return_value)
+        self.assertNotIn("--refresh-analytics requires --script", text)
+
+    def test_package_accepts_legacy_refresh_flag(self):
+        from types import SimpleNamespace
+        from pipeline.sideplot import main
+
+        output = StringIO()
+        with patch("pipeline.sideplot.planning_cues", return_value=SimpleNamespace(guidance="Use the opening as a review point.")), \
+             patch("pipeline.sideplot.refresh_planning_report", return_value={"withCurves": 6, "requested": 8}) as refresh, \
+             patch("pipeline.sideplot.run_sideplot", return_value="work"), \
+             patch("pipeline.sideplot.publish_upload", return_value="upload"), redirect_stdout(output):
+            result = main(["--package", "package.json", "--refresh-analytics"])
+
+        self.assertEqual(result, 0)
+        refresh.assert_called_once()
+
+    def test_refresh_failure_blocks_package_work(self):
+        from types import SimpleNamespace
+        from pipeline.sideplot import main
+
+        output = StringIO()
+        errors = StringIO()
+        with patch("pipeline.sideplot.planning_cues", return_value=SimpleNamespace(guidance="cached guidance")) as cues, \
+             patch("pipeline.sideplot.refresh_planning_report", side_effect=RuntimeError("offline")), \
+             patch("pipeline.sideplot.run_sideplot", return_value="work") as run, \
+             redirect_stdout(output), redirect_stderr(errors):
+            result = main(["--package", "package.json"])
+
+        self.assertNotEqual(result, 0)
+        self.assertIn("analytics refresh failed", errors.getvalue())
+        self.assertIn("offline", errors.getvalue())
+        cues.assert_not_called()
+        run.assert_not_called()
+        self.assertNotIn("planning:", output.getvalue())
+
+    def test_refresh_failure_blocks_script_work(self):
+        from types import SimpleNamespace
+        from pipeline.sideplot import main
+
+        output = StringIO()
+        errors = StringIO()
+        with patch("pipeline.sideplot.planning_cues", return_value=SimpleNamespace(guidance="cached guidance")) as cues, \
+             patch("pipeline.sideplot.refresh_planning_report", side_effect=RuntimeError("offline")), \
+             patch("pipeline.sideplot.build_from_script", return_value=SimpleNamespace(
+                 package_path="package.json", output_dir="work", research={"warnings": []}
+             )) as build, redirect_stdout(output), redirect_stderr(errors):
+            result = main(["--script", "draft.txt", "--dry-run"])
+
+        self.assertNotEqual(result, 0)
+        self.assertIn("analytics refresh failed", errors.getvalue())
+        self.assertIn("offline", errors.getvalue())
+        cues.assert_not_called()
+        build.assert_not_called()
+        self.assertNotIn("planning:", output.getvalue())
+        self.assertNotIn("package:", output.getvalue())
+        self.assertNotIn("cached guidance", output.getvalue())
+
+    def test_successful_refresh_precedes_script_work(self):
+        from types import SimpleNamespace
+        from pipeline.sideplot import main
+
+        calls = []
+        with patch("pipeline.sideplot.refresh_planning_report",
+                   side_effect=lambda: calls.append("refresh") or {"withCurves": 6, "requested": 8}), \
+             patch("pipeline.sideplot.planning_cues",
+                   side_effect=lambda: calls.append("cues") or SimpleNamespace(guidance="Use the opening.")), \
+             patch("pipeline.sideplot.build_from_script",
+                   side_effect=lambda *a, **k: calls.append("build") or SimpleNamespace(
+                       package_path="package.json", output_dir="work", research={"warnings": []}
+                   )), redirect_stdout(StringIO()):
+            result = main(["--script", "draft.txt", "--dry-run"])
+
+        self.assertEqual(result, 0)
+        self.assertLess(calls.index("refresh"), calls.index("cues"))
+        self.assertLess(calls.index("refresh"), calls.index("build"))
+
+    def test_successful_refresh_precedes_package_work(self):
+        from types import SimpleNamespace
+        from pipeline.sideplot import main
+
+        calls = []
+        with patch("pipeline.sideplot.refresh_planning_report",
+                   side_effect=lambda: calls.append("refresh") or {"withCurves": 6, "requested": 8}), \
+             patch("pipeline.sideplot.planning_cues",
+                   side_effect=lambda: calls.append("cues") or SimpleNamespace(guidance="Use the opening.")), \
+             patch("pipeline.sideplot.run_sideplot",
+                   side_effect=lambda *a, **k: calls.append("run") or "work"), \
+             patch("pipeline.sideplot.publish_upload", return_value="upload"), redirect_stdout(StringIO()):
+            result = main(["--package", "package.json"])
+
+        self.assertEqual(result, 0)
+        self.assertLess(calls.index("refresh"), calls.index("cues"))
+        self.assertLess(calls.index("refresh"), calls.index("run"))
 
     def test_standalone_prewrite_command_can_refresh_without_generating(self):
         from types import SimpleNamespace
@@ -524,6 +656,7 @@ class VideoFeedbackTests(unittest.TestCase):
             "views": 12000,
             "shares": 340,
             "likes": 900,
+            "averageViewDuration": 18.5,
             "averageViewPercentage": 42.0,
         }
         data.update(overrides)
@@ -542,6 +675,7 @@ class VideoFeedbackTests(unittest.TestCase):
         measured = {signal.name: signal for signal in item.signals}
         self.assertEqual(measured["views"].value, "12,000 views")
         self.assertEqual(measured["shares"].value, "340 shares")
+        self.assertEqual(measured["averageViewDuration"].value, "18.5 seconds")
         self.assertEqual(measured["averageViewPercentage"].value, "42%")
         self.assertIn("snapshot 2026-11-13", measured["views"].source)
         self.assertIn("not a completion rate", measured["averageViewPercentage"].source)

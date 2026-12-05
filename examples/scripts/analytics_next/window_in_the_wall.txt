@@ -1,0 +1,14 @@
+VOICE: My floor plan shows a window where my bedroom wall is blank.
+VISUAL: apartment floor plan close up with window marked|blank bedroom wall at night
+
+VOICE: I blamed an old blueprint until moonlight crossed the room from that wall.
+VISUAL: moonlight stripe across dark bedroom|painted apartment wall in blue night light
+
+VOICE: I knocked once. Someone on the other side knocked three times back.
+VISUAL: hand knocking on bedroom wall|dust falling from wall seam
+
+VOICE: Beneath the paint, I found a tiny latch.
+VISUAL: small metal latch under peeling paint|fingers opening hidden wall latch
+
+VOICE: The window opened into a copy of my room. I was asleep in its bed.
+VISUAL: impossible window opening onto duplicate bedroom|sleeping figure seen through glass

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import json
 import math
 import subprocess
@@ -75,6 +77,7 @@ def _probe(path: Path) -> tuple[int, int, float]:
 
 
 class TestMeasureLoudness(unittest.TestCase):
+    @pytest.mark.ffmpeg
     def test_silent_file_measures_about_minus_70_without_raising(self):
         with TemporaryDirectory() as directory:
             silent = _write_wav(Path(directory) / "silent.wav", np.zeros(RATE))
@@ -84,6 +87,7 @@ class TestMeasureLoudness(unittest.TestCase):
         self.assertLessEqual(measurement.integrated_lufs, -69.0)
         self.assertTrue(math.isfinite(measurement.true_peak_db))
 
+    @pytest.mark.ffmpeg
     def test_tone_returns_finite_integrated_loudness(self):
         with TemporaryDirectory() as directory:
             tone = _write_wav(Path(directory) / "tone.wav", _tone(1.5))
@@ -95,6 +99,7 @@ class TestMeasureLoudness(unittest.TestCase):
 
 
 class TestNormalizeLoudness(unittest.TestCase):
+    @pytest.mark.ffmpeg
     def test_two_pass_hits_target_and_peak(self):
         with TemporaryDirectory() as directory:
             tone = _write_wav(Path(directory) / "tone.wav", _tone(3.0))
@@ -112,6 +117,7 @@ class TestNormalizeLoudness(unittest.TestCase):
                                measured.integrated_lufs, delta=0.5)
         self.assertNotEqual(reported.normalization_type, "skipped-silent")
 
+    @pytest.mark.ffmpeg
     def test_output_is_48k_stereo(self):
         with TemporaryDirectory() as directory:
             tone = _write_wav(Path(directory) / "tone.wav", _tone(1.0))
@@ -122,6 +128,7 @@ class TestNormalizeLoudness(unittest.TestCase):
         self.assertEqual(rate, 48000)
         self.assertEqual(channels, 2)
 
+    @pytest.mark.ffmpeg
     def test_near_silent_source_is_skipped_not_amplified(self):
         with TemporaryDirectory() as directory:
             silent = _write_wav(Path(directory) / "silent.wav",
@@ -136,6 +143,7 @@ class TestNormalizeLoudness(unittest.TestCase):
 
 
 class TestBuildMusicBed(unittest.TestCase):
+    @pytest.mark.ffmpeg
     def test_bed_is_looped_to_requested_duration(self):
         with TemporaryDirectory() as directory:
             source = _write_wav(Path(directory) / "loop.wav",
@@ -163,6 +171,7 @@ class TestMixMaster(unittest.TestCase):
         sfx = _write_wav(directory / "sfx.wav", _tone(0.6, 900.0, 0.3))
         return voice, music, sfx
 
+    @pytest.mark.ffmpeg
     def test_voice_only_returns_finite_result(self):
         with TemporaryDirectory() as directory:
             voice, _music, _sfx = self._sources(Path(directory))
@@ -177,6 +186,7 @@ class TestMixMaster(unittest.TestCase):
                                    DEFAULT_TARGET_LUFS, delta=0.5)
             self.assertGreater(result.voice_lufs, -60.0)
 
+    @pytest.mark.ffmpeg
     def test_voice_music_sfx_mix_is_complete(self):
         with TemporaryDirectory() as directory:
             voice, music, sfx = self._sources(Path(directory))
@@ -192,6 +202,7 @@ class TestMixMaster(unittest.TestCase):
         self.assertEqual(rate, 48000)
         self.assertEqual(channels, 2)
 
+    @pytest.mark.ffmpeg
     def test_mix_is_not_nine_db_quiet(self):
         """amix normalize=1 would make the music mix ~9.5 dB quieter."""
         with TemporaryDirectory() as directory:
@@ -209,6 +220,7 @@ class TestMixMaster(unittest.TestCase):
         self.assertAlmostEqual(with_music.loudness.integrated_lufs,
                                DEFAULT_TARGET_LUFS, delta=0.5)
 
+    @pytest.mark.ffmpeg
     def test_final_master_is_48k_stereo(self):
         with TemporaryDirectory() as directory:
             voice, _music, _sfx = self._sources(Path(directory), 1.5)

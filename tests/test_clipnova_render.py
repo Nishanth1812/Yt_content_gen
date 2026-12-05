@@ -4,79 +4,56 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from core.subprocess_runner import SubprocessFailed
 from pipeline.clipnova.highlights import HighlightWindow
 from pipeline.clipnova.render import (
     _extract_audio_segment,
     _mux_video_audio,
     _segment_bounds,
+    RenderError,
 )
 
 
-def _fake_run(frames=0):
-    return type(
-        "R",
-        (),
-        {"returncode": frames, "stdout": b"", "stderr": b""},
-    )()
+def _write_output(command, **kwargs):
+    Path(command[-1]).write_bytes(b"media")
 
 
 class TestFfmpegAudioExtract(unittest.TestCase):
     def test_extracts_audio_segment(self):
-        with (
-            patch("shutil.which", return_value="ffmpeg"),
-            patch(
-                "subprocess.run",
-                return_value=_fake_run(frames=0),
-            ) as run,
-        ):
-            out = Path("out.mp3")
-            with patch.object(Path, "exists", return_value=True):
-                ok = _extract_audio_segment(
-                    Path("source.mp4"), 1.0, 5.0, out
-                )
-
-        self.assertTrue(ok)
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch("shutil.which", return_value="ffmpeg"), patch("pipeline.clipnova.render.run_checked", side_effect=_write_output) as run:
+            out = Path(directory) / "out.mp3"
+            self.assertTrue(_extract_audio_segment(Path("source.mp4"), 1.0, 5.0, out))
+            self.assertEqual(out.read_bytes(), b"media")
         self.assertEqual(run.call_args.args[0][8], "1.000")
         self.assertEqual(run.call_args.args[0][10], "4.000")
+        self.assertEqual(run.call_args.kwargs["timeout_s"], 300)
 
     def test_fails_when_ffmpeg_missing(self):
-        with patch("shutil.which", return_value=None):
-            self.assertFalse(
-                _extract_audio_segment(Path("s.mp4"), 0, 1, Path("o.mp3"))
-            )
+        with patch("shutil.which", return_value=None), self.assertRaisesRegex(RenderError, "ffmpeg"):
+            _extract_audio_segment(Path("s.mp4"), 0, 1, Path("o.mp3"))
 
     def test_fails_on_nonzero_return(self):
-        with (
-            patch("shutil.which", return_value="ffmpeg"),
-            patch("subprocess.run", return_value=_fake_run(frames=1)),
-        ):
-            self.assertFalse(
-                _extract_audio_segment(Path("s.mp4"), 0, 1, Path("o.mp3"))
-            )
+        with patch("shutil.which", return_value="ffmpeg"), patch("pipeline.clipnova.render.run_checked", side_effect=SubprocessFailed("audio extraction", 1, "bad audio")), self.assertRaisesRegex(RenderError, "bad audio"):
+            _extract_audio_segment(Path("s.mp4"), 0, 1, Path("o.mp3"))
 
 
 class TestFfmpegMux(unittest.TestCase):
     def test_muxes_with_audio(self):
-        with (
-            patch("shutil.which", return_value="ffmpeg"),
-            patch("subprocess.run", return_value=_fake_run(frames=0)),
-            patch.object(Path, "exists", return_value=True),
-        ):
-            ok = _mux_video_audio(Path("v.mp4"), Path("a.mp3"), Path("out.mp4"))
-
-        self.assertTrue(ok)
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch("shutil.which", return_value="ffmpeg"), patch("pipeline.clipnova.render.run_checked", side_effect=_write_output) as run:
+            out = Path(directory) / "out.mp4"
+            self.assertTrue(_mux_video_audio(Path("v.mp4"), Path("a.mp3"), out))
+            self.assertEqual(out.read_bytes(), b"media")
+            self.assertIn("1:a:0", run.call_args.args[0])
 
     def test_muxes_without_audio(self):
-        with (
-            patch("shutil.which", return_value="ffmpeg"),
-            patch("subprocess.run", return_value=_fake_run(frames=0)) as run,
-            patch.object(Path, "exists", return_value=True),
-        ):
-            ok = _mux_video_audio(Path("v.mp4"), None, Path("out.mp4"))
-
-        self.assertTrue(ok)
-        self.assertNotIn("-map", run.call_args.args[0][3:4])
-        self.assertNotIn("1:a:0", run.call_args.args[0])
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch("shutil.which", return_value="ffmpeg"), patch("pipeline.clipnova.render.run_checked", side_effect=_write_output) as run:
+            out = Path(directory) / "out.mp4"
+            self.assertTrue(_mux_video_audio(Path("v.mp4"), None, out))
+            self.assertEqual(out.read_bytes(), b"media")
+            self.assertNotIn("1:a:0", run.call_args.args[0])
 
 
 def _hl(start: float, end: float) -> HighlightWindow:

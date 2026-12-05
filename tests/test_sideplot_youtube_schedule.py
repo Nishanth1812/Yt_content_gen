@@ -9,6 +9,7 @@ blind retry, no duplicate upload.
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import unittest
@@ -378,7 +379,14 @@ class ScheduleFlowTests(unittest.TestCase):
         self.folder = _make_video_folder(self.root)
         self.qa = _write_work_report(self.root / "build_report.json")
         (self.root / "master.mp4").write_bytes((self.folder / "master.mp4").read_bytes())
+        # One merged file, as the production writer (_SideplotQaReport) produces:
+        # gate-schema fields for require_publishable plus the legacy keys.
         (self.root / "qa_report.json").write_text(json.dumps({
+            "run_id": "fixture", "lane": "Sideplot", "generated_at": "2030-01-01T00:00:00+00:00",
+            "results": [{"gate_id": "render", "status": "PASS", "message": "passed",
+                         "evidence": {"video_path": str((self.folder / "master.mp4").resolve()),
+                                      "video_sha256": sched.sha256_file(self.folder / "master.mp4")},
+                         "blocks_publish": False}],
             "status": "READY_FOR_REVIEW", "summary": {"status": "PASS"}, "errors": [],
             "master_sha256": sched.sha256_file(self.folder / "master.mp4"),
             "production_qa": {"passed": True, "failures": []},
@@ -387,9 +395,14 @@ class ScheduleFlowTests(unittest.TestCase):
         self.token = self.root / "token.json"
 
     def tearDown(self):
+        # The publish queue's sqlite connections are released by the cyclic GC;
+        # on Windows the queue DB file stays locked until then, which breaks the
+        # temporary-directory cleanup. Collect first, then clean up.
+        gc.collect()
         self.tmp.cleanup()
 
-    def _run(self, *, youtube=None, execute=True, publish_at=FUTURE, cover=False, folder=None):
+    def _run(self, *, youtube=None, execute=True, publish_at=FUTURE, cover=False,
+             folder=None, now=NOW):
         return schedule_video(
             str(folder or self.folder),
             publish_at,
@@ -398,9 +411,30 @@ class ScheduleFlowTests(unittest.TestCase):
             cover=cover,
             state_file=self.state,
             token_file=self.token,
-            now=NOW,
+            now=now,
             youtube=youtube,
         )
+
+    def _write_state(self, records):
+        self.state.write_text(
+            json.dumps({"version": 1, "videos": records}), encoding="utf-8"
+        )
+
+    def _record(self, folder, publish_at_z, status="completed"):
+        return {
+            "folder": str(folder),
+            "folder_name": folder.name,
+            "master_sha256": sched.sha256_file(folder / "master.mp4"),
+            "publish_at": publish_at_z,
+            "status": status,
+            "video_id": "VID-other",
+        }
+
+    def _fake(self, publish_at_z):
+        return FakeYouTube(insert_response={
+            "id": "VID123abc",
+            "status": {"privacyStatus": "private", "publishAt": publish_at_z},
+        })
 
     def test_dry_run_makes_no_network_and_writes_no_state(self):
         with patch.object(sched, "build_youtube_service", side_effect=AssertionError("network touched")):
@@ -436,6 +470,15 @@ class ScheduleFlowTests(unittest.TestCase):
         self.assertEqual(result["status"], "already_completed")
         self.assertEqual(fake._videos.insert_calls, 1)
 
+    def test_auto_scheduled_video_is_noop_when_re_run_without_a_slot(self):
+        fake = FakeYouTube()
+        now = datetime(2027, 6, 1, 12, 0, tzinfo=timezone.utc)
+        first = self._run(youtube=fake, publish_at=None, now=now)
+        result = self._run(youtube=fake, publish_at=None, now=now)
+        self.assertEqual(first["status"], "scheduled")
+        self.assertEqual(result["status"], "already_completed")
+        self.assertEqual(fake._videos.insert_calls, 1)
+
     def test_completed_with_different_publish_at_refuses_duplicate(self):
         fake = FakeYouTube()
         self._run(youtube=fake)
@@ -463,6 +506,18 @@ class ScheduleFlowTests(unittest.TestCase):
         with self.assertRaises(ScheduleError):
             self._run(youtube=fake)
         self.assertEqual(fake._videos.insert_calls, 0)
+
+    def test_active_record_without_publish_date_blocks_all_daily_slots(self):
+        for publish_at in (None, FUTURE):
+            self.state.write_text(
+                json.dumps({
+                    "version": 1,
+                    "videos": {"another-folder": {"status": "upload_uncertain"}},
+                }),
+                encoding="utf-8",
+            )
+            with self.subTest(publish_at=publish_at), self.assertRaises(ScheduleError):
+                self._run(youtube=FakeYouTube(), publish_at=publish_at, execute=False)
 
     def test_upload_error_marks_uncertain_and_second_run_does_not_retry(self):
         fake = FakeYouTube(insert_exc=RuntimeError("connection reset"))
@@ -589,6 +644,7 @@ class ScheduleFlowTests(unittest.TestCase):
                 "--work-report", str(self.qa),
                 "--state-file", str(self.state),
                 "--token-file", str(self.token),
+                "--queue-db", str(self.root / "publish.db"),
             ])
         self.assertEqual(rc, 0)
         self.assertFalse(self.state.exists())
@@ -603,12 +659,128 @@ class ScheduleFlowTests(unittest.TestCase):
                 "--state-file", str(self.state),
                 "--token-file", str(self.token),
                 "--execute",
+                "--queue-db", str(self.root / "publish.db"),
             ])
         self.assertEqual(rc, 2)
 
     def test_past_publish_at_rejected(self):
         with self.assertRaises(ScheduleError):
             self._run(youtube=FakeYouTube(), publish_at=PAST)
+
+
+class DailySchedulingTests(unittest.TestCase):
+    """One active Sideplot upload per IST calendar day (18:30 +05:30)."""
+
+    # Reuse the offline video folder / QA-report fixture without inheriting the
+    # whole ScheduleFlowTests test set a second time.
+    setUp = ScheduleFlowTests.setUp
+    tearDown = ScheduleFlowTests.tearDown
+    _run = ScheduleFlowTests._run
+    _write_state = ScheduleFlowTests._write_state
+    _record = ScheduleFlowTests._record
+    _fake = ScheduleFlowTests._fake
+
+    TODAY_SLOT = "2026-11-14T13:00:00Z"       # 18:30 IST on NOW's IST date
+    TOMORROW_SLOT = "2026-11-15T13:00:00Z"
+    EXPLICIT = "2026-11-14T19:00:00+05:30"    # 13:30Z, same IST date as TODAY_SLOT
+    EXPLICIT_Z = "2026-11-14T13:30:00Z"
+
+    def test_auto_slot_uses_today_1830_ist_when_future_and_unused(self):
+        result = self._run(publish_at=None, execute=False)
+        self.assertEqual(result["status"], "dry_run")
+        self.assertTrue(result["auto_slot"])
+        self.assertEqual(result["publish_at"], self.TODAY_SLOT)
+        self.assertFalse(self.state.exists())
+
+    def test_auto_slot_skips_today_when_a_completed_record_owns_it(self):
+        other = _make_video_folder(self.root, "Video_98")
+        self._write_state({str(other.resolve()): self._record(other, self.TODAY_SLOT)})
+        result = self._run(publish_at=None, execute=False)
+        self.assertEqual(result["publish_at"], self.TOMORROW_SLOT)
+
+    def test_auto_slot_skips_an_uncertain_record_too(self):
+        other = _make_video_folder(self.root, "Video_98")
+        self._write_state({
+            str(other.resolve()): self._record(other, self.TODAY_SLOT, status="upload_uncertain")
+        })
+        result = self._run(publish_at=None, execute=False)
+        self.assertEqual(result["publish_at"], self.TOMORROW_SLOT)
+
+    def test_auto_slot_advances_past_the_latest_active_day(self):
+        first = _make_video_folder(self.root, "Video_98")
+        latest = _make_video_folder(self.root, "Video_97")
+        self._write_state({
+            str(first.resolve()): self._record(first, self.TODAY_SLOT),
+            str(latest.resolve()): self._record(latest, "2026-11-16T13:00:00Z"),
+        })
+        result = self._run(publish_at=None, execute=False)
+        self.assertEqual(result["publish_at"], "2026-11-17T13:00:00Z")
+
+    def test_auto_slot_ignores_abandoned_records(self):
+        other = _make_video_folder(self.root, "Video_98")
+        self._write_state({
+            str(other.resolve()): self._record(other, self.TODAY_SLOT, status="abandoned")
+        })
+        result = self._run(publish_at=None, execute=False)
+        self.assertEqual(result["publish_at"], self.TODAY_SLOT)
+
+    def test_auto_slot_moves_to_tomorrow_when_todays_slot_has_passed(self):
+        # 14:00Z is 19:30 IST, past the 18:30 IST slot on the same IST date.
+        later_now = datetime(2026, 11, 14, 14, 0, 0, tzinfo=timezone.utc)
+        result = self._run(publish_at=None, execute=False, now=later_now)
+        self.assertEqual(result["publish_at"], self.TOMORROW_SLOT)
+
+    def test_explicit_slot_collides_with_another_active_record_same_ist_day(self):
+        other = _make_video_folder(self.root, "Video_98")
+        self._write_state({str(other.resolve()): self._record(other, self.TODAY_SLOT)})
+        fake = self._fake(self.EXPLICIT_Z)
+        with self.assertRaises(ScheduleError) as ctx:
+            self._run(youtube=fake, publish_at=self.EXPLICIT)
+        self.assertIn("already occupies", str(ctx.exception))
+        self.assertEqual(fake._videos.insert_calls, 0)
+
+    def test_uncertain_record_collides_on_same_ist_day(self):
+        other = _make_video_folder(self.root, "Video_98")
+        self._write_state({
+            str(other.resolve()): self._record(other, self.TODAY_SLOT, status="upload_uncertain")
+        })
+        fake = self._fake(self.EXPLICIT_Z)
+        with self.assertRaises(ScheduleError):
+            self._run(youtube=fake, publish_at=self.EXPLICIT)
+        self.assertEqual(fake._videos.insert_calls, 0)
+
+    def test_abandoned_record_does_not_block_explicit_slot(self):
+        other = _make_video_folder(self.root, "Video_98")
+        self._write_state({
+            str(other.resolve()): self._record(other, self.TODAY_SLOT, status="abandoned")
+        })
+        result = self._run(youtube=self._fake(self.EXPLICIT_Z), publish_at=self.EXPLICIT)
+        self.assertEqual(result["status"], "scheduled")
+        self.assertEqual(result["publish_at"], self.EXPLICIT_Z)
+
+    def test_same_folder_same_file_same_time_is_noop_even_when_day_is_occupied(self):
+        fake = self._fake(self.EXPLICIT_Z)
+        self._run(youtube=fake, publish_at=self.EXPLICIT)
+        other = _make_video_folder(self.root, "Video_98")
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        state["videos"][str(other.resolve())] = self._record(other, self.EXPLICIT_Z)
+        self.state.write_text(json.dumps(state), encoding="utf-8")
+
+        result = self._run(youtube=fake, publish_at=self.EXPLICIT)
+        self.assertEqual(result["status"], "already_completed")
+        self.assertEqual(fake._videos.insert_calls, 1)
+
+    def test_cli_without_publish_at_returns_zero(self):
+        with patch.object(sched, "build_youtube_service", side_effect=AssertionError("network touched")):
+            rc = sched.main([
+                str(self.folder),
+                "--work-report", str(self.qa),
+                "--state-file", str(self.state),
+                "--token-file", str(self.token),
+                "--queue-db", str(self.root / "publish.db"),
+            ])
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.state.exists())
 
 
 class _FakeCredentials:

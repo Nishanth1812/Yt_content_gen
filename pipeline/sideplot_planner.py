@@ -471,8 +471,9 @@ def plan_script(
             f"Estimated narration is {target_duration:.1f}s; the Sideplot minimum is {profile.min_duration_seconds:.0f}s."
         )
     resolved_id = _clean(content_id) or f"{slugify(resolved_topic, 40)}_{_script_digest(full_text)}"
-    # Series/part info drives the "(Part N)" title suffix and the "Part N of M"
-    # description line, so it is resolved once here and handed to _metadata.
+    # Series/part info drives the "(Part N)" title suffix, so it is resolved
+    # once here and handed to _metadata. YouTube descriptions no longer carry
+    # a part/series line.
     display_series, plan_part, plan_total = _series_parts(
         _clean(series) or profile.series, resolved_id, resolved_topic
     )
@@ -1318,28 +1319,45 @@ def _instagram_hashtags(nouns: tuple[str, ...], info: Mapping[str, Any]) -> list
     return tags[:8]
 
 
-def _description_hashtags(ig_tags: list[str]) -> list[str]:
-    """Exactly three hashtags for the description's last line, #shorts first."""
-    tags: list[str] = ["#shorts", *BRAND_TAGS]
-    for tag in ig_tags:
+#: Formats and reach guesses never describe the story, so they are excluded
+#: from the three YouTube description hashtags.
+_DESCRIPTION_HASHTAG_BAIT = frozenset({"#reels", "#viral", "#foryou", "#truestory"})
+
+
+def _description_hashtags(
+    ig_tags: list[str], preferred: tuple[str, ...] = ()
+) -> list[str]:
+    """Exactly three hashtags for the description's last line, #shorts first.
+
+    ``preferred`` lets the metadata writer put relevant story/genre tags ahead
+    of generic brand tags. Callers that pass only ``ig_tags`` keep the original
+    #shorts-then-brand shape. #reels and reach bait (#viral/#foryou/...) are
+    never selected.
+    """
+    tags: list[str] = ["#shorts"]
+
+    def add(tag: str) -> None:
         if len(tags) >= _DESCRIPTION_TAG_COUNT:
-            break
-        if tag.lower() == "#reels":
-            continue
-        if tag.lower() not in {existing.lower() for existing in tags}:
-            tags.append(tag)
-    # No #truestory/#viral filler: a guessed reach tag can also mislabel
-    # fiction as fact. The three format/brand tags above are enough.
+            return
+        slug = re.sub(r"[^A-Za-z0-9]+", "", str(tag)).lower()
+        if not slug or f"#{slug}" in _DESCRIPTION_HASHTAG_BAIT:
+            return
+        if any(slug == existing[1:].lower() for existing in tags):
+            return
+        tags.append(f"#{slug}")
+
+    for tag in preferred:
+        add(tag)
+    for tag in ig_tags:
+        add(tag)
     return tags[:_DESCRIPTION_TAG_COUNT]
 
 
 def _series_line(series: str, part: int | None, total_parts: int | None) -> str:
     """A neutral 'Part N of M in the <series> series' label.
 
-    Series info is only a descriptor for the viewer. When a real total is in
-    the series data, 'Part N of M' is the only future reference allowed; it
-    never names a date or an unseen episode. The follow/subscribe invitation
-    is separate platform copy, added in ``_metadata``, not here.
+    Kept for callers that still need the label; YouTube descriptions no longer
+    include it. Series/part info on Sideplot copy lives in the title instead.
     """
     if part is None:
         return ""
@@ -1385,8 +1403,9 @@ def _metadata(
     ig_hashtags = _instagram_hashtags(nouns, genre)
     question = str(genre.get("question") or _QUESTION_DEFAULT)
 
-    # YouTube description: hook + series line + story context + subscribe
-    # invitation + question, with its own hashtags on the final line.
+    # YouTube description: hook + story context + fiction disclosure + subscribe
+    # invitation + question, with its own hashtags on the final line. Series and
+    # part info stays in the title only; it is not repeated in the description.
     yt_parts = [hook or _clean(topic) or "A new Sideplot story."]
     if nouns:
         yt_parts.append(f"A {display} short story about {', '.join(nouns[:3])}.")
@@ -1394,14 +1413,12 @@ def _metadata(
         yt_parts.append(f"A {display} short story.")
     if is_fiction:
         yt_parts.append(_FICTION_DISCLOSURE)
-    series_line = _series_line(_clean(series) or _clean(topic), part, total_parts)
-    if series_line:
-        yt_parts.append(series_line)
     # YouTube copy invites subscriptions; the story still ends on its payoff,
     # and this invitation only ever lives in the description.
     yt_parts.append(_YOUTUBE_FOLLOW_CTA)
     yt_parts.append(question)
-    yt_parts.append(" ".join(_description_hashtags(ig_hashtags)))
+    preferred_hashtags = tuple(genre.get("ig", ())) + tuple(f"#{word}" for word in nouns[:2])
+    yt_parts.append(" ".join(_description_hashtags(ig_hashtags, preferred_hashtags)))
     description = "\n".join(part for part in yt_parts if part)
 
     # Instagram caption: hook, the same fiction disclosure as YouTube, a follow

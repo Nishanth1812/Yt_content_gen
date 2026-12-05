@@ -12,6 +12,7 @@ from typing import List, Tuple
 from core.archetypes import StoryArchetype
 from core.constraints import ContentConstraints
 from pipeline.story_generator import StoryOutput, StoryBlueprint
+from pipeline.variant_history import choose_variant
 
 #: Exactly the seed values ``random.Random`` accepts: integer-like values,
 #: float, str, bytes and bytearray. ``None`` means "unseeded, vary per run".
@@ -859,10 +860,11 @@ def _build_beats(
             ]
 
     bank = CATEGORY_BANKS.get(category, CATEGORY_BANKS["mystery"])
+    local_rng = random.Random(seed)
 
     lines = []
     for stage in STAGE_ORDER:
-        text = random.choice(bank[stage])
+        text = choose_variant(name or category, bank[stage], (), (), local_rng)
         lines.append((text, stage))
 
     return [

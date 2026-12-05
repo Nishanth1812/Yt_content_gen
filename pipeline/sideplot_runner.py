@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from core.run_lock import run_lock
 from core.config import (
     SIDELPLOT_PROFILE,
     SIDEPLOT_DEFAULT_TTS_PROVIDER,
@@ -25,6 +26,9 @@ from core.config import (
     sideplot_tts_provider,
 )
 from pipeline.artifacts import atomic_write_json, atomic_write_text, file_hash, slugify
+from pipeline.qa.gates import QaReport
+from pipeline.run_state import RunState, StaleOperationError, inputs_fingerprint
+from pipeline.stage_executor import execute_stage, execute_stages_parallel
 from pipeline.sideplot_media import (
     download_verified_url as _download,
 )
@@ -36,6 +40,10 @@ from pipeline.sideplot_media import (
     run_command as _run,
 )
 from pipeline.sideplot_package import load_package
+
+
+# Bump when output-affecting code constants or algorithms change.
+SIDEPLOT_RUN_STATE_VERSION = 1
 
 
 #: The whole-script ElevenLabs take is the only paid narration request, so one
@@ -93,6 +101,82 @@ def _ffconcat_quote(path: Path) -> str:
 
 def _filter_path(path: Path) -> str:
     return path.as_posix().replace("\\", "\\\\").replace(":", r"\:").replace("'", r"\'")
+
+
+def _asset_source_inputs(package: dict[str, Any]) -> list[dict[str, Any]]:
+    """Fingerprint local sources with streaming SHA-256, regardless of size."""
+    sources = []
+    for asset in package.get("assets", []):
+        record = {key: asset.get(key) for key in ("id", "type", "acquisition", "license", "author", "provider")}
+        if asset.get("acquisition") == "supplied":
+            path = Path(asset["resolved_path"]).resolve()
+            stat = path.stat()
+            record.update(path=str(path), size=stat.st_size)
+            record["sha256"] = file_hash(path, chunk_size=1024 * 1024)
+        else:
+            raw = {key: asset.get(key) for key in ("source_url", "search_queries", "type", "acquisition")}
+            record["cache_key"] = hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()
+            for key in ("source_url", "page_url", "author_url"):
+                if asset.get(key):
+                    record[key] = _manifest_url(str(asset[key]))
+        sources.append(record)
+    return sources
+
+
+def _verify_legacy_asset_evidence(work: Path, package: dict[str, Any]) -> None:
+    """Refuse migration when the old run cannot prove its asset sources."""
+    assets = package.get("assets", [])
+    if not assets:
+        return
+    try:
+        records = json.loads((work / "asset_manifest.json").read_text(encoding="utf-8"))["assets"]
+        by_id = {record["id"]: record for record in records}
+        for asset in assets:
+            record = by_id[asset["id"]]
+            source = Path(asset["resolved_path"] if asset.get("acquisition") == "supplied" else record["path"])
+            if not source.is_file() or file_hash(source) != record["sha256"]:
+                raise ValueError("source changed")
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise ValueError("Cannot resume legacy run: asset source evidence is missing or unverifiable") from error
+
+
+def _sideplot_stage_inputs(package: dict[str, Any], provider: str) -> dict[str, dict[str, Any]]:
+    """Output inputs only; credentials and request timeouts are excluded."""
+    voice = package.get("voice", {})
+    narration = {"version": SIDEPLOT_RUN_STATE_VERSION, "provider": provider, "voice": voice,
+                 "scenes": package.get("scenes", [])}
+    if provider == "openrouter":
+        from pipeline.audio.openrouter_tts import OpenRouterTTSConfig
+        config = OpenRouterTTSConfig.from_env()
+        reference = _reference_audio(package, config.reference_audio)
+        reference_path = Path(reference) if reference else None
+        narration.update(model=voice.get("model", config.model), voice_id=voice.get("voice", config.voice),
+                         response_format=config.response_format, reference_text=voice.get("reference_text", config.reference_text),
+                         reference_sha256=file_hash(reference_path) if reference_path and reference_path.is_file() else "")
+    elif provider == "elevenlabs":
+        config = _elevenlabs_config(package)
+        narration["settings"] = {name: getattr(config, name) for name in (
+            "voice_id", "model", "output_format", "stability", "similarity_boost", "use_speaker_boost",
+            "language_code", "apply_text_normalization", "seed")}
+    stage_values = {
+        "assets": {"version": SIDEPLOT_RUN_STATE_VERSION, "sources": _asset_source_inputs(package)},
+        "narration": narration,
+        "audio": {"version": SIDEPLOT_RUN_STATE_VERSION, "sound_design": package.get("sound_design", {}), "loop": package.get("loop", {}),
+                  "hook": package.get("hook", {}), "cta": package.get("cta", {}), "scenes": package.get("scenes", []),
+                  "target_duration": package.get("target_duration"), "max_duration_seconds": SIDELPLOT_PROFILE.max_duration_seconds},
+        "visuals": {"version": SIDEPLOT_RUN_STATE_VERSION, "scenes": package.get("scenes", []), "format": package.get("format", {}), "profile": repr(SIDELPLOT_PROFILE)},
+        "render": {"version": SIDEPLOT_RUN_STATE_VERSION, "captions": package.get("captions", {}), "branding": package.get("branding", {}),
+                   "hook": package.get("hook", {}), "cta": package.get("cta", {}), "cover": package.get("cover", {}),
+                   "profile": repr(SIDELPLOT_PROFILE)},
+    }
+
+    logo = package.get("branding", {}).get("resolved_logo")
+    timing = package.get("captions", {}).get("word_timing_file")
+    for label, path in (("logo", Path(logo) if logo else None),
+                        ("timing", Path(package.get("_package_path", ".")).parent / timing if timing else None)):
+        if path and path.is_file():
+            stage_values["render"][label + "_sha256"] = file_hash(path)
+    return {name: {"digest": inputs_fingerprint(values)} for name, values in stage_values.items()}
 
 
 def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False, cache_dir: Path | None = None) -> tuple[dict[str, Path], list[dict[str, Any]]]:
@@ -218,6 +302,15 @@ def _delivery_script(package: dict[str, Any], text: str, style_tag: str) -> str:
         parts.append(narration if tag == previous else f"[{tag}] {narration}")
         previous = tag
     return " ".join(parts)
+
+
+def _tts_input(model: str, package: dict[str, Any], text: str, style_tag: str, emotion: str | None) -> str:
+    """Keep Fish-only direction tags away from TTS models that do not support them."""
+    if not str(model).startswith("fish-audio/"):
+        return text
+    if emotion is not None:
+        return f"[{emotion}] {_add_prosody(text)}"
+    return _delivery_script(package, text, style_tag)
 
 
 def _add_prosody(text: str) -> str:
@@ -381,7 +474,8 @@ def _narration_model(package: dict[str, Any], provider: str) -> str:
     """The model the selected provider will request, for run reports."""
     voice = package.get("voice") or {}
     explicit = str(voice.get("model") or "").strip()
-    if explicit:
+    package_provider = str(voice.get("provider") or "").strip().lower()
+    if explicit and (not package_provider or package_provider == provider):
         return explicit
     if provider == "elevenlabs":
         from pipeline.audio.elevenlabs_tts import ElevenLabsTTSConfig
@@ -484,9 +578,9 @@ def _elevenlabs_config(package: dict[str, Any]) -> Any:
 def _generate_narration(package: dict[str, Any], destination: Path, *, force: bool) -> tuple[list[tuple[Path, float]], int]:
     scenes = package["scenes"]
     provider = _narration_provider(package)
-    # ElevenLabs is one whole-script request: a per-scene split would pay for
-    # (and re-roll) the voice once per beat, which the credit budget forbids.
-    if provider == "elevenlabs" or package.get("voice", {}).get("single_take", False):
+    # Keep paid ElevenLabs to one request; other providers default to one
+    # continuous take, with per-scene synthesis as an explicit opt-in.
+    if provider == "elevenlabs" or package.get("voice", {}).get("single_take", True):
         full_path, _, cached = _tts_segment(" ".join(s["narration"] for s in scenes), destination, package, force=force)
         return _split_narration(full_path, [s["narration"] for s in scenes], destination / "slices" / full_path.stem), int(cached)
     style_tag = next((tag for tag in ("calm", "neutral", "serious", "whispering") if tag in str(package.get("voice", {}).get("style", "calm documentary")).casefold()), "calm")
@@ -529,14 +623,19 @@ def _tts_segment(text: str, destination: Path, package: dict[str, Any], *, force
     reference_hash = file_hash(reference) if reference and Path(reference).is_file() else ""
     # The provider only accepts the formats it documents, so the configured
     # format is used rather than an assumed one.
-    config = OpenRouterTTSConfig(model=voice_cfg.get("model", environment.model), voice=voice_cfg.get("voice", environment.voice), response_format=environment.response_format, timeout_seconds=environment.timeout_seconds, reference_audio=reference, reference_text=voice_cfg.get("reference_text", environment.reference_text))
+    config = OpenRouterTTSConfig(model=_narration_model(package, "openrouter"), voice=voice_cfg.get("voice", environment.voice), response_format=environment.response_format, timeout_seconds=environment.timeout_seconds, reference_audio=reference, reference_text=voice_cfg.get("reference_text", environment.reference_text))
     requested_style = str(voice_cfg.get("style", "calm documentary")).casefold()
     style_tag = next((tag for tag in ("calm", "neutral", "serious", "whispering") if tag in requested_style), "calm")
-    spoken_input = _delivery_script(package, text, style_tag)
-    if emotion is not None:
-        spoken_input = f"[{emotion}] {_add_prosody(text)}"
+    spoken_input = _tts_input(config.model, package, text, style_tag, emotion)
     key = hashlib.sha256(json.dumps([spoken_input, emotion, config.model, config.voice, style_tag, reference_hash, config.reference_text, config.response_format], ensure_ascii=False).encode()).hexdigest()
     output = destination / f"{key}.{config.response_format}"
+    # Raw-PCM responses are wrapped in a WAV by the provider, which removes the
+    # headerless .pcm after the call. Look for the persisted artefact so a
+    # re-render reuses the cached narration instead of calling the provider.
+    if config.response_format == "pcm" and not output.is_file():
+        wrapped = output.with_suffix(".wav")
+        if wrapped.is_file():
+            output = wrapped
     if output.is_file() and not force:
         try:
             return output, measure_audio_duration(output), True
@@ -712,6 +811,46 @@ def _compress_narration(segment, *, threshold: float, ratio: float, attack: floa
     return segment._spawn(data=values.tobytes())
 
 
+def _duck_bed(bed, scenes: list[dict[str, Any]], duck_db: float, ramp_ms: int = 180):
+    """Lower the bed under narration with short ramps instead of hard steps."""
+    intervals: list[tuple[int, int]] = []
+    for scene in scenes:
+        begin = round(float(scene["start"]) * 1000)
+        end = round(float(scene["narration_end"]) * 1000)
+        if intervals and begin <= intervals[-1][1] + 2 * ramp_ms:
+            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], end))
+        else:
+            intervals.append((begin, end))
+
+    parts = []
+    cursor = 0
+    for begin, end in intervals:
+        fade_start = max(cursor, begin - ramp_ms)
+        if fade_start > cursor:
+            parts.append(bed[cursor:fade_start])
+        if begin > fade_start:
+            parts.append(
+                bed[fade_start:begin].fade(
+                    to_gain=duck_db, from_gain=0, start=0, end=begin - fade_start
+                )
+            )
+        parts.append(bed[begin:end].apply_gain(duck_db))
+        fade_end = min(len(bed), end + ramp_ms)
+        if fade_end > end:
+            parts.append(
+                bed[end:fade_end].fade(
+                    to_gain=0, from_gain=duck_db, start=0, end=fade_end - end
+                )
+            )
+        cursor = fade_end
+    if cursor < len(bed):
+        parts.append(bed[cursor:])
+    result = bed[:0]
+    for part in parts:
+        result += part
+    return result
+
+
 def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: dict[str, Path], duration: float, output: Path, narration_output: Path | None = None) -> Path:
     from pydub import AudioSegment
     mix = AudioSegment.silent(duration=round(duration * 1000), frame_rate=48000).set_channels(2)
@@ -721,8 +860,6 @@ def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: di
             clip = AudioSegment.from_file(source_file).set_frame_rate(48000).set_channels(2)
         at = round(scene["start"] * 1000)
         narration_bus = narration_bus.overlay(clip, position=at)
-    # Cut rumble, then level the voice so whispers stay audible next to the loud lines.
-    narration_bus = _compress_narration(narration_bus.high_pass_filter(80), threshold=-22.0, ratio=3.0, attack=5.0, release=60.0)
     sound = package.get("sound_design", {})
     bed = AudioSegment.silent(duration=len(mix), frame_rate=48000).set_channels(2)
     for event in sound.get("source_events", []):
@@ -744,13 +881,14 @@ def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: di
             with assets[sound[kind]].open("rb") as source_file:
                 clip = AudioSegment.from_file(source_file).set_frame_rate(48000).set_channels(2)
             clip = (clip * (len(bed) // max(1, len(clip)) + 1))[:len(bed)]
-            bed = bed.overlay(clip.apply_gain(float(sound.get("music_gain_db" if kind.startswith("music") else "ambience_gain_db", -24))))
-    # Narration ducks declared beds; a marked solo source intentionally replaces narration during its interval.
-    duck_db = float(sound.get("duck_db", -12))
-    for scene in scenes:
-        begin = round(scene["start"] * 1000)
-        end = round(scene["narration_end"] * 1000)
-        bed = bed[:begin] + bed[begin:end].apply_gain(duck_db) + bed[end:]
+            if kind == "music_asset_id" and clip.rms:
+                # Keep different source assets at a stable, restrained level.
+                clip = clip.apply_gain(min(12.0, -28.0 - clip.dBFS))
+            gain_key = "music_gain_db" if kind.startswith("music") else "ambience_gain_db"
+            gain_default = SIDELPLOT_PROFILE.music_gain_db if kind.startswith("music") else SIDELPLOT_PROFILE.ambience_gain_db
+            bed = bed.overlay(clip.apply_gain(float(sound.get(gain_key, gain_default))))
+    # A marked solo source intentionally replaces narration during its interval.
+    bed = _duck_bed(bed, scenes, float(sound.get("duck_db", -6)))
     for event in sound.get("source_events", []):
         if event.get("solo"):
             begin, end = round(float(event["start"]) * 1000), round(float(event["end"]) * 1000)
@@ -777,6 +915,20 @@ def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: di
     output.parent.mkdir(parents=True, exist_ok=True)
     with mix.export(output, format="wav"):
         pass
+    from pipeline.audio.mixdown import normalize_loudness
+    normalized = output.with_name(f".{output.stem}.normalized.wav")
+    normalize_loudness(
+        output,
+        normalized,
+        # The linear true-peak ceiling makes FFmpeg's dynamic loudnorm
+        # undershoot on this short mix; a small offset keeps the delivered
+        # master inside the production-QA loudness tolerance.
+        target_lufs=SIDELPLOT_PROFILE.target_lufs + 0.25,
+        true_peak_db=SIDELPLOT_PROFILE.true_peak_db,
+        lra=SIDELPLOT_PROFILE.loudness_range,
+        apply_voice_chain=False,
+    )
+    normalized.replace(output)
     return output
 
 
@@ -950,20 +1102,27 @@ def _write_ass(
     # sign-off above y=1250 on the reference frame, scaling with frame height.
     scale = profile.height / _REFERENCE_HEIGHT
     hook_margin_v = round(_SAFE_TOP_Y * scale)
-    cta_margin_v = round((profile.height - _SAFE_BOTTOM_Y) * scale)
+    # The caption style bottom-anchors its band at caption_margin_v, so the
+    # sign-off must end at or above that band's top: at full overlay size a
+    # bottom-aligned card would otherwise overlap the caption strip now that
+    # captions sit just above the platform UI. It still never drops below the
+    # bottom safe line, so the CTA band always clears the caption band.
+    caption_band_top = profile.height - profile.caption_margin_v - profile.caption_size
+    cta_bottom_y = min(round(_SAFE_BOTTOM_Y * scale), caption_band_top)
+    cta_margin_v = round(profile.height - cta_bottom_y)
     styles = [
         f"Style: Caption,{profile.caption_font},{profile.caption_size},{profile.caption_primary},&H000000FF,"
-        f"{profile.caption_outline},&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,90,90,{profile.caption_margin_v},1",
+        f"{profile.caption_outline},&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,180,180,{profile.caption_margin_v},1",
         f"Style: OverlayTop,{profile.overlay_font},{profile.overlay_size},{profile.overlay_primary},&H000000FF,"
         f"{profile.overlay_outline},&H00000000,1,0,0,0,100,100,0,0,1,2,1,8,90,90,{hook_margin_v},1",
         f"Style: OverlayCenter,{profile.overlay_font},{profile.overlay_size},{profile.overlay_primary},&H000000FF,"
         f"{profile.overlay_outline},&H00000000,1,0,0,0,100,100,0,0,1,2,1,5,90,90,{margins['center']},1",
         f"Style: OverlayBottom,{profile.overlay_font},{profile.overlay_size},{profile.overlay_primary},&H000000FF,"
         f"{profile.overlay_outline},&H00000000,1,0,0,0,100,100,0,0,1,2,1,2,90,90,{margins['bottom']},1",
-        # Full readable size, bottom-aligned above the platform UI strip
-        # (baseline y<=1250 on the reference frame). At this size the sign-off
-        # still clears the caption band by >300px and never shares a region with
-        # the top hook; it appears only after the last spoken word.
+        # Full readable size, bottom-aligned in the lower safe band (baseline
+        # y<=1250 on the reference frame) and entirely above the caption band.
+        # At this size the sign-off never shares a region with the top hook and
+        # appears only after the last spoken word.
         f"Style: CTA,{profile.overlay_font},{cta_size},{profile.overlay_primary},&H000000FF,"
         f"{profile.overlay_outline},&H00000000,1,0,0,0,100,100,0,0,1,2,1,2,90,90,{cta_margin_v},1",
     ]
@@ -1374,24 +1533,19 @@ def _quality_report(
     except Exception as error:
         errors.append(f"output does not decode cleanly: {error}")
 
-    # Shared production-QA gate, measured from the delivered file. By default a
-    # failure is a warning (the render's own checks above already gate the build);
-    # SIDEPLOT_STRICT_QA=1 promotes the objective failures to hard errors.
+    # Shared production-QA gate, measured from the delivered file.
+    # The shared production gate (run_sideplot) owns every blocking decision on
+    # these results. Here they are display-only warnings for the build report.
     production_qa = _production_qa(package, scenes, captions, master, duration, audio, profile)
     if "error" in production_qa:
         warnings.append(production_qa["error"])
         production_status = "unmeasured"
     else:
         production_status = "passed" if production_qa.get("passed") else "warnings"
-        strict = os.getenv("SIDEPLOT_STRICT_QA", "").lower() in {"1", "true", "yes"}
-        for gate in production_qa["failures"]:
+        for gate in production_qa["failures"] + production_qa["warnings"]:
             if gate["name"] not in _QA_SURFACED_GATES:
                 continue
-            message = f"production QA {gate['name']}: {gate['measured']} — {gate['detail']}".strip(" —")
-            if strict:
-                errors.append(message)
-            else:
-                warnings.append(message)
+            warnings.append(f"production QA {gate['name']}: {gate['measured']} — {gate['detail']}".strip(" —"))
 
     summary = {
         "duration": round(probe["duration_seconds"], 2),
@@ -1422,7 +1576,7 @@ def _repeated_visuals(scenes: list[dict[str, Any]]) -> list[str]:
 
 #: Sideplot masters are loudness-normalised to this integrated target, so any
 #: shared gate that judges loudness must compare against the same number.
-_SIDEPLOT_TARGET_LUFS = -16.0
+_SIDEPLOT_TARGET_LUFS = SIDELPLOT_PROFILE.target_lufs
 
 #: Objective production-QA gates surfaced to the Sideplot report. These are the
 #: value-add checks the render's own QA does not already make (caption overlap and
@@ -1446,6 +1600,165 @@ _QA_SURFACED_GATES = frozenset(
         "policy.banned_phrases",
     }
 )
+
+
+def _sideplot_strict_qa() -> bool:
+    return os.getenv("SIDEPLOT_STRICT_QA", "").lower() in {"1", "true", "yes"}
+
+
+#: Editorial judgement gates. A failure here is blocking only under
+#: SIDEPLOT_STRICT_QA; otherwise it is a warning and the render keeps its old
+#: status. Every other error-severity production gate is objective and always
+#: blocks READY_FOR_REVIEW, as does any gate whose checker crashed.
+_EDITORIAL_QA_GATES = frozenset(
+    {
+        "captions.hook_present",
+        "captions.hook_readable",
+        "captions.max_lines",
+        "captions.text_share",
+        "captions.safe_area",
+        "audio.alignment",
+        "audio.voice_drift",
+    }
+)
+_CHECKER_CRASH_EXPECTED = "gate raised an exception; see detail"
+
+
+def _is_checker_crash(gate: Mapping[str, Any]) -> bool:
+    """``production_qa._gate`` marks a gate whose checker raised this way."""
+    return gate.get("expected") == _CHECKER_CRASH_EXPECTED
+
+
+def _shared_qa_gate(production_qa: dict[str, Any], master: Path, *, strict: bool = False):
+    """Shared production-QA verdict for the delivered master.
+
+    * The checker could not run, or a gate's checker raised -> ERROR, hard.
+    * Any objective (non-editorial) error-severity failure -> FAIL, hard, in
+      both modes.
+    * Editorial failures and surfaced warning-severity failures -> WARN
+      (reviewable and admissible) unless ``strict``, which makes them FAIL, hard.
+    * Otherwise PASS.
+
+    Only ERROR and FAIL with ``evidence["hard"]`` stop READY_FOR_REVIEW. Any
+    non-pass result with ``blocks_publish`` also refuses queue admission.
+    """
+    from pipeline.qa.gates import GateResult, Status
+
+    digest = file_hash(master)
+    base = {"video_path": str(master), "sha256": digest}
+    if "error" in production_qa:
+        return GateResult("production", Status.ERROR, str(production_qa["error"]), {**base, "hard": True}, True)
+
+    failures = list(production_qa.get("failures", []))
+    crashed = [gate["name"] for gate in failures if _is_checker_crash(gate)]
+    hard = [gate["name"] for gate in failures if _is_checker_crash(gate) or gate["name"] not in _EDITORIAL_QA_GATES]
+    soft = [
+        gate["name"] for gate in failures
+        if not _is_checker_crash(gate) and gate["name"] in _EDITORIAL_QA_GATES
+    ]
+    soft += [gate["name"] for gate in production_qa.get("warnings", []) if gate.get("name") in _QA_SURFACED_GATES]
+    evidence = {**base, "hard": False, "failed_gates": hard, "warned_gates": soft}
+
+    if crashed:
+        details = "; ".join(f"{gate['name']}: {gate.get('detail', '')}" for gate in failures if _is_checker_crash(gate))
+        return GateResult("production", Status.ERROR, "production checker crashed: " + details,
+                          {**evidence, "hard": True}, True)
+    if hard:
+        return GateResult("production", Status.FAIL, "objective production QA failed: " + ", ".join(hard),
+                          {**evidence, "hard": True}, True)
+    if soft and strict:
+        return GateResult("production", Status.FAIL,
+                          "production QA failed under SIDEPLOT_STRICT_QA: " + ", ".join(soft),
+                          {**evidence, "hard": True}, True)
+    if soft:
+        return GateResult("production", Status.WARN, "warn-only production QA: " + ", ".join(soft),
+                          evidence, False)
+    return GateResult("production", Status.PASS, "objective production QA passed", evidence, False)
+
+
+class _SideplotQaReport(QaReport):
+    """The admission QaReport plus the legacy summary keys the scheduler reads.
+
+    ``backend/sideplot_youtube_schedule.py`` reads ``status``, ``summary``,
+    ``production_qa`` and ``master_sha256`` from this file. ``QaReport.load``
+    ignores extra keys, so admission and the scheduler both see what they expect.
+    """
+
+    legacy: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**self.legacy, **super().to_dict()}
+
+
+def _write_qa_report(work: Path, shared_report, legacy: dict[str, Any]) -> None:
+    """The one write of this run's ``qa_report.json``, through ``finalize_qa_report``.
+
+    Callers invoke it only after every gate has run, and at most once per attempt.
+    """
+    from pipeline.qa.gates import finalize_qa_report
+
+    report = _SideplotQaReport(shared_report.run_id, shared_report.lane,
+                               list(shared_report.results), shared_report.generated_at)
+    report.legacy = dict(legacy)
+    finalize_qa_report(report, work)
+
+
+def _deliverables_gate(paths: Mapping[str, Path]):
+    """Early gate: every file the upload ships is recorded with its size and SHA-256.
+
+    A missing, empty or non-JPEG ``.jpg`` raises, so run_gates records a blocking ERROR.
+    """
+    from pipeline.qa.admission import record_deliverables
+    from pipeline.qa.gates import GateResult, Status
+
+    records = record_deliverables(paths)
+    return GateResult("deliverables", Status.PASS, "deliverables recorded", {"deliverables": records}, False)
+
+
+def _render_gate(qa_errors: list[str], master: Path):
+    """Early gate: the technical render checks. Its verdict is recorded before production QA runs."""
+    from pipeline.qa.gates import GateResult, Status
+
+    evidence = {"video_path": str(master), "sha256": file_hash(master), "hard": bool(qa_errors)}
+    if qa_errors:
+        return GateResult("render", Status.FAIL, "; ".join(qa_errors), evidence, True)
+    return GateResult("render", Status.PASS, "render QA passed", evidence, False)
+
+
+def _invalidate_qa_report(work: Path) -> None:
+    """Remove a QA verdict left by an earlier attempt in this work directory.
+
+    If the file cannot be removed it is overwritten with a blocking report, so
+    admission refuses it either way. Raises ``RuntimeError`` only if neither works.
+    """
+    from pipeline.qa.gates import GateResult, QaReport, Status
+
+    path = work / "qa_report.json"
+    try:
+        path.unlink(missing_ok=True)
+        return
+    except OSError as unlink_error:
+        blocking = QaReport(
+            "qa_invalidated", "sideplot",
+            [GateResult(
+                "qa_invalidated", Status.ERROR,
+                "QA report invalidated by a new run or resume; QA must run again",
+                {"reason": str(unlink_error)}, True,
+            )],
+            datetime.now(timezone.utc).isoformat(),
+        )
+        try:
+            blocking.write(path)
+        except OSError as write_error:
+            raise RuntimeError(f"cannot invalidate stale QA report {path}: {write_error}") from write_error
+
+
+def _remove_stale_build_report(work: Path) -> None:
+    path = work / "build_report.json"
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        raise RuntimeError(f"cannot remove stale build report {path}: {error}") from error
 
 
 def _production_qa(
@@ -1496,6 +1809,13 @@ def _production_qa(
             min_duration=float(profile.min_duration_seconds),
             max_duration=float(profile.max_duration_seconds),
             max_static_shot_seconds=float(profile.max_shot_seconds),
+            caption_style={
+                "block_centre_y": profile.height - profile.caption_margin_v - profile.caption_size,
+                "block_height": profile.caption_size * 2,
+                "max_height": _SAFE_BOTTOM_Y,
+                "left_x": 180,
+                "right_x": profile.width - 180,
+            },
             frame_rate=int(profile.fps),
             width=int(profile.width),
             height=int(profile.height),
@@ -1527,6 +1847,11 @@ KEPT_OUTPUTS = frozenset(
         "build_report.json",
         "qa_report.json",
         "manifest.json",
+        "manifest.json.v1.bak",
+        "run_state.json",
+        ".run.lock",
+        ".checkpoints",
+        "events.jsonl",
         "edl.json",
         "research_report.json",
     }
@@ -1649,223 +1974,375 @@ def run_sideplot(
     run_id = resume_run_id or (datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f") + "_" + slugify(package["content_id"], 24))
     work = root / slugify(package["content_id"]) / run_id
     package_digest = file_hash(package["_package_path"])
-    if resume_run_id:
+    global_inputs = {"version": SIDEPLOT_RUN_STATE_VERSION, "package_sha256": package_digest}
+    def check_resume() -> None:
+        # Validate any shared checkpoint before touching reports or legacy state.
+        previous_state = RunState.peek(work, lane="sideplot")
+        if previous_state:
+            stored_hash = previous_state.metadata.get("package_sha256")
+            if stored_hash is None:
+                verified = previous_state.run_fingerprint == inputs_fingerprint(global_inputs)
+            else:
+                verified = stored_hash == package_digest
+            if not verified:
+                raise ValueError("Cannot resume: production package changed or cannot be verified")
         manifest_path = work / "manifest.json"
-        if not manifest_path.is_file():
+        if manifest_path.is_file():
+            prior = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if prior.get("package_sha256") != package_digest:
+                raise ValueError("Cannot resume: production package changed since the run started")
+            if prior.get("status") in {"READY_FOR_REVIEW", "TEST_ONLY_RENDER"}:
+                raise ValueError("Run is already complete; start a new run to render changes")
+        elif previous_state is None:
             raise ValueError(f"Cannot resume {run_id}: run manifest is missing")
-        prior = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if prior.get("package_sha256") != package_digest:
-            raise ValueError("Cannot resume: production package changed since the run started")
-        if prior.get("status") in {"READY_FOR_REVIEW", "TEST_ONLY_RENDER"}:
+        elif previous_state.status == "complete":
             raise ValueError("Run is already complete; start a new run to render changes")
+        if previous_state is None:
+            RunState.peek_legacy(work, lane="sideplot")
+            _verify_legacy_asset_evidence(work, package)
+    if resume_run_id:
+        check_resume()
     else:
         work.mkdir(parents=True, exist_ok=False)
-    atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": "RUNNING", "package": package["_package_path"], "package_sha256": package_digest})
-    report: dict[str, Any] = {"content_id": package["content_id"], "run_id": run_id, "stages": {}, "stage_seconds": {}, "status": "RUNNING", "warnings": [], "analytics": _run_analytics_block(cues)}
-    current_stage = "asset_acquisition"
-    try:
-        phase_started = time.monotonic()
-        assets, asset_manifest = acquire_assets(package, work, force=force_refresh, cache_dir=cache / "cache" / "assets" / slugify(package["content_id"]))
-        report["stages"]["assets"] = "complete"
-        report["stage_seconds"]["assets"] = round(time.monotonic() - phase_started, 2)
-        for asset in asset_manifest:
-            if str(asset.get("license", "")).casefold() == "unknown":
-                report["warnings"].append(f"Asset {asset['id']} has unknown license information; verify rights before publishing.")
-        narration = []
-        cache_hits = 0
-        tts_dir = cache / "cache" / "voice" / slugify(package["content_id"])
-        current_stage = "voice_generation"
-        phase_started = time.monotonic()
-        narration, cache_hits = _generate_narration(package, tts_dir, force=force_refresh)
-        report["stages"]["voice"] = "complete"
-        report["stage_seconds"]["voice"] = round(time.monotonic() - phase_started, 2)
-        report["voice_cache_hits"] = cache_hits
-        report["voice_provider"] = provider
-        report["voice_model"] = _narration_model(package, provider)
-        if provider == "elevenlabs":
-            # ``cache_hit`` is a reliable per-request flag (set inside the cache
-            # lock): a hit reused the paid take, a miss bought a new one. Report
-            # that fact only; never infer a price from the character count.
-            report["voice_request"] = "cached" if cache_hits else "paid"
-            narrator = _elevenlabs_config(package)
-            report["voice_identity"] = {
-                "voice_id": narrator.voice_id,
-                "model": narrator.model,
-                "voice_settings": narrator.voice_settings(),
-                "seed": narrator.seed,
-                # Provenance: only the directives actually present in the text
-                # that was submitted (and paid for), not a beat-map inference.
-                "delivery_tags": _submitted_directives(package, narrator),
-            }
-        scenes, duration = _timeline(package, narration)
-        if abs(duration - float(package["target_duration"])) > 3:
-            report["warnings"].append(f"Measured duration {duration:.1f}s differs from target {float(package['target_duration']):.1f}s; target is advisory.")
-        duration = _reserve_ending(package, scenes, duration, profile=SIDELPLOT_PROFILE)
-        for scene in scenes:
-            if abs(scene["duration_hint_delta"]) > 1:
-                report["warnings"].append(f"Scene {scene['id']} duration hint differs from measured narration by {scene['duration_hint_delta']:+.1f}s.")
-            span = scene["end"] - scene["start"]
-            kept = []
-            for overlay in scene["overlays"]:
-                # Measured narration can run shorter than the estimate: trim the overlay to the scene, drop it if too short to read.
-                end = min(float(overlay.get("end", 1.5)), span)
-                if end - float(overlay.get("start", 0.0)) < 0.4:
-                    report["warnings"].append(f"Scene {scene['id']} overlay dropped: scene too short.")
-                    continue
-                kept.append({**overlay, "end": end})
-            scene["overlays"] = kept
-        _resolve_audio_events(package, scenes, duration, assets)
-        if package.get("loop", {}).get("enabled"):
-            loop_events = [event for event in package["sound_design"].get("source_events", []) if event.get("loop")]
-            if len(loop_events) < 2 or abs(float(loop_events[-1]["end"]) - duration) > .5:
-                raise ValueError("Loop audio events must match the same source at the start and end of the measured timeline")
-            if loop_events[0]["start"] > .01:
-                raise ValueError("Loop opening source audio must start at the beginning of the timeline")
-        edit = {"schema_version": 1, "content_id": package["content_id"], "duration_seconds": duration, "scenes": scenes}
-        atomic_write_json(work / "edl.json", edit)
-        atomic_write_text(work / "script.txt", "\n\n".join(scene["narration"] for scene in package["scenes"]) + "\n")
-        scratch = work / ".work"
-        scratch.mkdir(exist_ok=True)
-        # Visual rendering (ffmpeg subprocesses) and the audio mix (single-threaded
-        # pydub maths) write disjoint scratch files; only the final mux needs both.
-        # Start the render on its own thread now so its ffmpeg workers use the
-        # cores the pure-Python mix leaves idle, and join it at the render stage.
-        visuals_result: dict[str, Any] = {}
+    with run_lock(work):
+        # The first read is advisory: recheck once ownership is acquired.
+        if resume_run_id:
+            check_resume()
+        state = RunState.load_or_create(
+            work, lane="sideplot",
+            inputs=global_inputs,
+            stage_inputs=_sideplot_stage_inputs(package, provider),
+            roots={"work": work},
+            independent_groups=({"audio", "visuals"},),
+        )
+        state.set_metadata("package_sha256", package_digest)
+        # Guards passed: this attempt replaces any verdict an earlier attempt left.
+        try:
+            _invalidate_qa_report(work)
+        finally:
+            _remove_stale_build_report(work)
+        atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": "RUNNING", "package": package["_package_path"], "package_sha256": package_digest})
+        report: dict[str, Any] = {"content_id": package["content_id"], "run_id": run_id, "stages": {}, "stage_seconds": {}, "status": "RUNNING", "warnings": [], "analytics": _run_analytics_block(cues)}
+        current_stage = "asset_acquisition"
+        qa_verdict_written = False
+        active_checkpoint = None
+        try:
+            phase_started = time.monotonic()
+            checkpoint = work / ".checkpoints" / "assets"
+            def acquire_work() -> list[Path]:
+                resolved, records = acquire_assets(package, work, force=force_refresh, cache_dir=cache / "cache" / "assets" / slugify(package["content_id"]))
+                checkpoint.mkdir(parents=True, exist_ok=True)
+                paths = {}
+                artifacts = []
+                for index, (asset_id, source) in enumerate(resolved.items()):
+                    destination = checkpoint / (str(index) + Path(source).suffix)
+                    shutil.copyfile(source, destination)
+                    paths[asset_id] = destination.name
+                    artifacts.append(destination)
+                snapshot = checkpoint / "assets.json"
+                atomic_write_json(snapshot, {"paths": paths, "manifest": records})
+                return [snapshot, *artifacts]
+            execute_stage(state, "assets", acquire_work)
+            snapshot_data = json.loads((checkpoint / "assets.json").read_text(encoding="utf-8"))
+            assets = {key: checkpoint / name for key, name in snapshot_data["paths"].items()}
+            asset_manifest = snapshot_data["manifest"]
+            report["stages"]["assets"] = "complete"
+            report["stage_seconds"]["assets"] = round(time.monotonic() - phase_started, 2)
+            for asset in asset_manifest:
+                if str(asset.get("license", "")).casefold() == "unknown":
+                    report["warnings"].append(f"Asset {asset['id']} has unknown license information; verify rights before publishing.")
+            narration = []
+            cache_hits = 0
+            tts_dir = cache / "cache" / "voice" / slugify(package["content_id"])
+            current_stage = "voice_generation"
+            phase_started = time.monotonic()
+            narration_dir = work / ".checkpoints" / "narration"
+            def narration_work() -> list[Path]:
+                segments, hits = _generate_narration(package, tts_dir, force=force_refresh)
+                narration_dir.mkdir(parents=True, exist_ok=True)
+                recorded = []
+                entries = []
+                for index, (source, seconds) in enumerate(segments):
+                    target = narration_dir / (str(index) + Path(source).suffix)
+                    shutil.copyfile(source, target)
+                    recorded.append(target)
+                    entries.append({"path": target.name, "duration": seconds})
+                snapshot = narration_dir / "narration.json"
+                atomic_write_json(snapshot, {"segments": entries, "cache_hits": hits})
+                return [snapshot, *recorded]
+            execute_stage(state, "narration", narration_work)
+            narration_data = json.loads((narration_dir / "narration.json").read_text(encoding="utf-8"))
+            narration = [(narration_dir / entry["path"], entry["duration"]) for entry in narration_data["segments"]]
+            cache_hits = narration_data["cache_hits"]
+            report["stages"]["voice"] = "complete"
+            report["stage_seconds"]["voice"] = round(time.monotonic() - phase_started, 2)
+            report["voice_cache_hits"] = cache_hits
+            report["voice_provider"] = provider
+            report["voice_model"] = _narration_model(package, provider)
+            if provider == "elevenlabs":
+                # ``cache_hit`` is a reliable per-request flag (set inside the cache
+                # lock): a hit reused the paid take, a miss bought a new one. Report
+                # that fact only; never infer a price from the character count.
+                report["voice_request"] = "cached" if cache_hits else "paid"
+                narrator = _elevenlabs_config(package)
+                report["voice_identity"] = {
+                    "voice_id": narrator.voice_id,
+                    "model": narrator.model,
+                    "voice_settings": narrator.voice_settings(),
+                    "seed": narrator.seed,
+                    # Provenance: only the directives actually present in the text
+                    # that was submitted (and paid for), not a beat-map inference.
+                    "delivery_tags": _submitted_directives(package, narrator),
+                }
+            scenes, duration = _timeline(package, narration)
+            if abs(duration - float(package["target_duration"])) > 3:
+                report["warnings"].append(f"Measured duration {duration:.1f}s differs from target {float(package['target_duration']):.1f}s; target is advisory.")
+            duration = _reserve_ending(package, scenes, duration, profile=SIDELPLOT_PROFILE)
+            for scene in scenes:
+                if abs(scene["duration_hint_delta"]) > 1:
+                    report["warnings"].append(f"Scene {scene['id']} duration hint differs from measured narration by {scene['duration_hint_delta']:+.1f}s.")
+                span = scene["end"] - scene["start"]
+                kept = []
+                for overlay in scene["overlays"]:
+                    # Measured narration can run shorter than the estimate: trim the overlay to the scene, drop it if too short to read.
+                    end = min(float(overlay.get("end", 1.5)), span)
+                    if end - float(overlay.get("start", 0.0)) < 0.4:
+                        report["warnings"].append(f"Scene {scene['id']} overlay dropped: scene too short.")
+                        continue
+                    kept.append({**overlay, "end": end})
+                scene["overlays"] = kept
+            _resolve_audio_events(package, scenes, duration, assets)
+            if package.get("loop", {}).get("enabled"):
+                loop_events = [event for event in package["sound_design"].get("source_events", []) if event.get("loop")]
+                if len(loop_events) < 2 or abs(float(loop_events[-1]["end"]) - duration) > .5:
+                    raise ValueError("Loop audio events must match the same source at the start and end of the measured timeline")
+                if loop_events[0]["start"] > .01:
+                    raise ValueError("Loop opening source audio must start at the beginning of the timeline")
+            edit = {"schema_version": 1, "content_id": package["content_id"], "duration_seconds": duration, "scenes": scenes}
+            atomic_write_json(work / "edl.json", edit)
+            atomic_write_text(work / "script.txt", "\n\n".join(scene["narration"] for scene in package["scenes"]) + "\n")
+            scratch = work / ".work"
+            scratch.mkdir(exist_ok=True)
+            # Workers produce files only; state changes are serialized by the executor.
+            current_stage = "audio_mix"
+            phase_started = time.monotonic()
+            profile = SIDELPLOT_PROFILE
+            parallel_dir = work / ".checkpoints" / "media"
+            parallel_dir.mkdir(parents=True, exist_ok=True)
+            visual_error = []
 
-        def _render_visuals_worker() -> None:
+            def audio_work() -> list[Path]:
+                mix = parallel_dir / "final_mix.wav"
+                stem = parallel_dir / "narration.wav"
+                _mix_audio(package, scenes, assets, duration, mix, stem)
+                return [mix, stem]
+
+            def visuals_work() -> list[Path]:
+                try:
+                    source = _render_visuals(package, scenes, assets, scratch, duration)
+                    target = parallel_dir / "visuals.mp4"
+                    shutil.copyfile(source, target)
+                    return [target]
+                except BaseException as error:
+                    visual_error.append(error)
+                    raise
+
             try:
-                visuals_result["visuals"] = _render_visuals(package, scenes, assets, scratch, duration)
-            except BaseException as error:  # re-raised at the join point
-                visuals_result["error"] = error
-
-        visuals_thread = threading.Thread(target=_render_visuals_worker, name="sideplot-visuals", daemon=True)
-        visuals_thread.start()
-        current_stage = "audio_mix"
-        phase_started = time.monotonic()
-        profile = SIDELPLOT_PROFILE
-        _mix_audio(package, scenes, assets, duration, scratch / "final_mix.wav", scratch / "narration.wav")
-        if package.get("loop", {}).get("enabled"):
-            boundary_delta = _loop_boundary_delta(scratch / "final_mix.wav")
-            report["loop_boundary_delta"] = round(boundary_delta, 4)
-            if boundary_delta > .25:
-                report["warnings"].append("Loop boundary has an audible sample jump; review the final buzz-to-opening transition.")
-        report["stages"]["audio_mix"] = "complete"
-        report["stage_seconds"]["audio_mix"] = round(time.monotonic() - phase_started, 2)
-        if profile.keep_audio_stems:
-            stems = work / "audio"
-            stems.mkdir(exist_ok=True)
-            shutil.copyfile(scratch / "narration.wav", stems / "narration.wav")
-            shutil.copyfile(scratch / "final_mix.wav", stems / "final_mix.wav")
-        current_stage = "captions"
-        captions, caption_source = _caption_events(package, scenes, duration, scratch, profile=profile)
-        if any(start < 0 or end <= start or end > duration + .05 for _, start, end in captions):
-            raise ValueError("Caption timings must stay within the measured video timeline")
-        captions = [(text, max(0, start), min(duration, end)) for text, start, end in captions]
-        overlays = []
-        for scene in scenes:
-            for event in scene["overlays"]:
-                position = event.get("position", "center")
-                overlays.append((str(event.get("text", "")), scene["start"] + float(event.get("start", 0)), scene["start"] + float(event.get("end", 1.5)), position))
-        hook = _hook_overlay(package, scenes)
-        if hook:
-            overlays.append(hook)
-        cta = _cta_overlay(package, scenes, duration, profile=profile)
-        if cta:
-            overlays.append(cta)
-            report["cta"] = {"text": cta[0], "start": cta[1], "end": cta[2], "position": cta[3], "visible_seconds": round(cta[2] - cta[1], 3)}
-        elif package.get("_cta_decision", {}).get("reason") == "ceiling":
-            report["warnings"].append(
-                f"CTA omitted: the measured edit is {duration:.1f}s, so adding the {_CTA_HOLD_SECONDS:.1f}s "
-                f"sign-off hold would breach the under-{_CHANNEL_DURATION_CEILING_SECONDS:.0f}s Sideplot brief; "
-                f"narration and its measured timings were left unchanged. Shorten the script (or the final "
-                f"scene's hold) by at least {_CTA_HOLD_SECONDS:.1f}s to restore the sign-off, or keep the "
-                f"invitation in platform copy."
+                media = execute_stages_parallel(state, {"audio": audio_work, "visuals": visuals_work}, max_workers=2)
+            except BaseException as error:
+                if visual_error and error is visual_error[0]:
+                    current_stage = "render"
+                raise
+            shutil.copyfile(media["audio"][0], scratch / "final_mix.wav")
+            shutil.copyfile(media["audio"][1], scratch / "narration.wav")
+            visuals = media["visuals"][0]
+            if package.get("loop", {}).get("enabled"):
+                boundary_delta = _loop_boundary_delta(scratch / "final_mix.wav")
+                report["loop_boundary_delta"] = round(boundary_delta, 4)
+                if boundary_delta > .25:
+                    report["warnings"].append("Loop boundary has an audible sample jump; review the final buzz-to-opening transition.")
+            report["stages"]["audio_mix"] = "complete"
+            report["stage_seconds"]["audio_mix"] = round(time.monotonic() - phase_started, 2)
+            if profile.keep_audio_stems:
+                stems = work / "audio"
+                stems.mkdir(exist_ok=True)
+                shutil.copyfile(scratch / "narration.wav", stems / "narration.wav")
+                shutil.copyfile(scratch / "final_mix.wav", stems / "final_mix.wav")
+            current_stage = "captions"
+            captions, caption_source = _caption_events(package, scenes, duration, scratch, profile=profile)
+            if any(start < 0 or end <= start or end > duration + .05 for _, start, end in captions):
+                raise ValueError("Caption timings must stay within the measured video timeline")
+            captions = [(text, max(0, start), min(duration, end)) for text, start, end in captions]
+            overlays = []
+            for scene in scenes:
+                for event in scene["overlays"]:
+                    position = event.get("position", "center")
+                    overlays.append((str(event.get("text", "")), scene["start"] + float(event.get("start", 0)), scene["start"] + float(event.get("end", 1.5)), position))
+            hook = _hook_overlay(package, scenes)
+            if hook:
+                overlays.append(hook)
+            cta = _cta_overlay(package, scenes, duration, profile=profile)
+            if cta:
+                overlays.append(cta)
+                report["cta"] = {"text": cta[0], "start": cta[1], "end": cta[2], "position": cta[3], "visible_seconds": round(cta[2] - cta[1], 3)}
+            elif package.get("_cta_decision", {}).get("reason") == "ceiling":
+                report["warnings"].append(
+                    f"CTA omitted: the measured edit is {duration:.1f}s, so adding the {_CTA_HOLD_SECONDS:.1f}s "
+                    f"sign-off hold would breach the under-{_CHANNEL_DURATION_CEILING_SECONDS:.0f}s Sideplot brief; "
+                    f"narration and its measured timings were left unchanged. Shorten the script (or the final "
+                    f"scene's hold) by at least {_CTA_HOLD_SECONDS:.1f}s to restore the sign-off, or keep the "
+                    f"invitation in platform copy."
+                )
+            atomic_write_text(scratch / "captions.srt", _srt(captions))
+            atomic_write_text(work / "captions.srt", _srt(captions))
+            ass_path = scratch / "captions.ass"
+            _write_ass(
+                captions,
+                overlays,
+                ass_path,
+                emphasis_words=list(package.get("captions", {}).get("emphasis_words", [])),
+                profile=profile,
             )
-        atomic_write_text(scratch / "captions.srt", _srt(captions))
-        atomic_write_text(work / "captions.srt", _srt(captions))
-        ass_path = scratch / "captions.ass"
-        _write_ass(
-            captions,
-            overlays,
-            ass_path,
-            emphasis_words=list(package.get("captions", {}).get("emphasis_words", [])),
-            profile=profile,
-        )
-        current_stage = "render"
-        phase_started = time.monotonic()
-        visuals_thread.join()
-        if "error" in visuals_result:
-            raise visuals_result["error"]
-        visuals = visuals_result["visuals"]
-        master = work / "master.mp4"
-        sub_path = _filter_path(ass_path)
-        video_inputs = ["-i", str(visuals)]
-        logo = package.get("branding", {}).get("resolved_logo")
-        if logo:
-            video_inputs += ["-loop", "1", "-framerate", "30", "-i", logo]
-            position = package["branding"].get("logo_position", "top_left")
-            x, y = ("w-overlay_w-80", "h-overlay_h-300") if position == "bottom_right" else ("80", "140")
-        subtitles = f"ass='{sub_path}'" if captions or overlays else "null"
-        if logo:
-            filter_graph = f"[1:v]scale=w=180:h=100:force_original_aspect_ratio=decrease[logo];[0:v][logo]overlay=x={x}:y={y}:eof_action=repeat[brand];[brand]{subtitles}[v]"
-            video_map = "[v]"
-            audio_index = 2
-        else:
-            filter_graph = f"[0:v]{subtitles}[v]"
-            video_map = "[v]"
-            audio_index = 1
-        _run(["ffmpeg", "-y", "-v", "error", *video_inputs, "-i", str(scratch / "final_mix.wav"), "-filter_complex", filter_graph, "-map", video_map, "-map", f"{audio_index}:a:0", "-c:v", "libx264", "-preset", profile.video_preset, "-crf", str(profile.video_crf), "-af", profile.target_loudness, "-c:a", "aac", "-b:a", profile.audio_bitrate, "-shortest", "-movflags", "+faststart", str(master)])
-        report["stages"]["render"] = "complete"
-        report["stage_seconds"]["render"] = round(time.monotonic() - phase_started, 2)
-        current_stage = "package"
-        if profile.keep_platform_copies:
-            for name in ("instagram_reel.mp4", "youtube_short.mp4"):
-                shutil.copyfile(master, work / name)
-        if profile.keep_preview:
-            _run([
-                "ffmpeg", "-y", "-v", "error", "-i", str(master), "-vf", f"scale={profile.width // 2}:{profile.height // 2}",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "30", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
-                str(work / "preview.mp4"),
-            ])
-        # The cover comes from the pre-caption picture, never the burned-in master.
-        cover_record = _cover_frame(package, visuals, duration, work, profile=profile)
-        report["cover"] = cover_record
-        _write_cut_review(master, scenes, work / "cut_review.jpg")
-        metadata = _metadata_payload(package)
-        atomic_write_json(work / "metadata.json", metadata)
-        atomic_write_json(work / "asset_manifest.json", {"assets": asset_manifest})
-        probe = probe_media(master)
-        current_stage = "qa"
-        phase_started = time.monotonic()
-        qa_errors, qa = _quality_report(
-            package, scenes, captions, assets, probe, master, duration,
-            caption_source=caption_source, profile=profile,
-        )
-        report["warnings"].extend(qa["warnings"])
-        if qa_errors:
-            report.update({"status": "FAILED_QA", "qa_errors": qa_errors})
-            atomic_write_json(work / "qa_report.json", {"status": "FAILED_QA", **qa})
-            raise RuntimeError("QA failed: " + "; ".join(qa_errors))
-        report["stage_seconds"]["qa"] = round(time.monotonic() - phase_started, 2)
-        outputs = ["master.mp4", "cover.jpg", "cut_review.jpg", "script.txt", "captions.srt", "metadata.json", "asset_manifest.json", "build_report.json", "qa_report.json", "manifest.json", "edl.json", "research_report.json"]
-        if profile.keep_platform_copies:
-            outputs += ["instagram_reel.mp4", "youtube_short.mp4"]
-        if profile.keep_preview:
-            outputs.append("preview.mp4")
-        if profile.keep_audio_stems:
-            outputs += ["audio/narration.wav", "audio/final_mix.wav"]
-        report.update({"status": "TEST_ONLY_RENDER" if package.get("test_only") else "READY_FOR_REVIEW", "duration_seconds": probe["duration_seconds"], "media": probe, "qa": qa["summary"]["production_qa_status"], "output_files": sorted(outputs), "tts_characters": sum(len(scene["narration"]) for scene in package["scenes"]), "tts_model": _narration_model(package, provider), "elapsed_seconds": round(time.monotonic() - started, 2)})
-        atomic_write_json(work / "qa_report.json", {"status": report["status"], **qa, "master_sha256": file_hash(master), "timeline_duration_seconds": duration, "scene_count": len(scenes), "caption_count": len(captions), "asset_count": len(asset_manifest)})
-        atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": report["status"], "package": package["_package_path"], "package_sha256": package_digest})
-        atomic_write_json(work / "build_report.json", report)
-        shutil.rmtree(scratch, ignore_errors=True)
-        _prune_outputs(work)
-        return work
-    except Exception as error:
-        status = "FAILED_QA" if current_stage == "qa" else "FAILED_STAGE"
-        report.update({"status": status, "failed_stage": current_stage, "error": str(error), "elapsed_seconds": round(time.monotonic() - started, 2)})
-        if status == "FAILED_QA" and not (work / "qa_report.json").exists():
-            atomic_write_json(work / "qa_report.json", {"status": status, "errors": [str(error)]})
-        atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": status, "failed_stage": current_stage, "package": package["_package_path"], "package_sha256": package_digest, "error": str(error)})
-        atomic_write_json(work / "build_report.json", report)
-        raise
+            current_stage = "render"
+            phase_started = time.monotonic()
+            master = work / "master.mp4"
+            sub_path = _filter_path(ass_path)
+            video_inputs = ["-i", str(visuals)]
+            logo = package.get("branding", {}).get("resolved_logo")
+            if logo:
+                video_inputs += ["-loop", "1", "-framerate", "30", "-i", logo]
+                position = package["branding"].get("logo_position", "top_left")
+                x, y = ("w-overlay_w-80", "h-overlay_h-300") if position == "bottom_right" else ("80", "140")
+            subtitles = f"ass='{sub_path}'" if captions or overlays else "null"
+            if logo:
+                filter_graph = f"[1:v]scale=w=180:h=100:force_original_aspect_ratio=decrease[logo];[0:v][logo]overlay=x={x}:y={y}:eof_action=repeat[brand];[brand]{subtitles}[v]"
+                video_map = "[v]"
+                audio_index = 2
+            else:
+                filter_graph = f"[0:v]{subtitles}[v]"
+                video_map = "[v]"
+                audio_index = 1
+            render_metadata = work / ".checkpoints" / "render.json"
+            def render_work() -> list[Path]:
+                _run(["ffmpeg", "-y", "-v", "error", *video_inputs, "-i", str(scratch / "final_mix.wav"), "-filter_complex", filter_graph, "-map", video_map, "-map", f"{audio_index}:a:0", "-c:v", "libx264", "-preset", profile.video_preset, "-crf", str(profile.video_crf), "-ar", "48000", "-c:a", "aac", "-b:a", profile.audio_bitrate, "-shortest", "-movflags", "+faststart", str(master)])
+                cover_record = _cover_frame(package, visuals, duration, work, profile=profile)
+                atomic_write_json(render_metadata, cover_record)
+                return [master, work / "cover.jpg", render_metadata]
+            execute_stage(state, "render", render_work)
+            report["cover"] = json.loads(render_metadata.read_text(encoding="utf-8"))
+            report["stages"]["render"] = "complete"
+            report["stage_seconds"]["render"] = round(time.monotonic() - phase_started, 2)
+            current_stage = "package"
+            if profile.keep_platform_copies:
+                for name in ("instagram_reel.mp4", "youtube_short.mp4"):
+                    shutil.copyfile(master, work / name)
+            if profile.keep_preview:
+                _run([
+                    "ffmpeg", "-y", "-v", "error", "-i", str(master), "-vf", f"scale={profile.width // 2}:{profile.height // 2}",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "30", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                    str(work / "preview.mp4"),
+                ])
+            _write_cut_review(master, scenes, work / "cut_review.jpg")
+            metadata = _metadata_payload(package)
+            atomic_write_json(work / "metadata.json", metadata)
+            atomic_write_json(work / "asset_manifest.json", {"assets": asset_manifest})
+            probe = probe_media(master)
+            current_stage = "qa"
+            phase_started = time.monotonic()
+            state.begin_stage("qa")
+            active_checkpoint = "qa"
+            qa_errors, qa = _quality_report(
+                package, scenes, captions, assets, probe, master, duration,
+                caption_source=caption_source, profile=profile,
+            )
+            from pipeline.qa.gates import GateContext, Status, run_gates
+            strict_qa = _sideplot_strict_qa()
+            # Every gate runs here; the verdict is written once, after the last one.
+            shared_report = run_gates(
+                [
+                    ("render", lambda ctx: _render_gate(qa_errors, master)),
+                    ("deliverables", lambda ctx: _deliverables_gate({
+                        "master.mp4": master,
+                        "cover.jpg": work / "cover.jpg",
+                        "metadata.json": work / "metadata.json",
+                        "asset_manifest.json": work / "asset_manifest.json",
+                    })),
+                    ("production", lambda ctx: _shared_qa_gate(qa["production_qa"], master, strict=strict_qa)),
+                ],
+                GateContext(run_id, "sideplot", work, master, {}),
+            )
+            report["warnings"].extend(qa["warnings"])
+            # Hard = checker ERROR (incl. exception) or a FAIL that strict mode made
+            # blocking. A warn-only FAIL is still reviewable; it is only refused queue admission.
+            hard_failures = [
+                result for result in shared_report.results
+                if result.status == Status.ERROR or (result.status == Status.FAIL and result.evidence.get("hard"))
+            ]
+            if hard_failures:
+                messages = [result.message for result in hard_failures]
+                report.update({"status": "FAILED_QA", "qa_errors": messages})
+                _write_qa_report(work, shared_report, {"status": "FAILED_QA", **qa})
+                qa_verdict_written = True
+                raise RuntimeError("QA failed: " + "; ".join(messages))
+            if shared_report.blocks_publish:
+                report["warnings"].append(
+                    "Warn-only production QA failure: the render stays reviewable but is not queue-admissible."
+                )
+            report["stage_seconds"]["qa"] = round(time.monotonic() - phase_started, 2)
+            current_stage = "finalize"
+            outputs = ["master.mp4", "cover.jpg", "cut_review.jpg", "script.txt", "captions.srt", "metadata.json", "asset_manifest.json", "build_report.json", "qa_report.json", "manifest.json", "edl.json", "research_report.json"]
+            if profile.keep_platform_copies:
+                outputs += ["instagram_reel.mp4", "youtube_short.mp4"]
+            if profile.keep_preview:
+                outputs.append("preview.mp4")
+            if profile.keep_audio_stems:
+                outputs += ["audio/narration.wav", "audio/final_mix.wav"]
+            report.update({"status": "TEST_ONLY_RENDER" if package.get("test_only") else "READY_FOR_REVIEW", "duration_seconds": probe["duration_seconds"], "media": probe, "qa": qa["summary"]["production_qa_status"], "output_files": sorted(outputs), "tts_characters": sum(len(scene["narration"]) for scene in package["scenes"]), "tts_model": _narration_model(package, provider), "elapsed_seconds": round(time.monotonic() - started, 2)})
+            _write_qa_report(work, shared_report, {
+                "status": report["status"], **qa, "master_sha256": file_hash(master),
+                "timeline_duration_seconds": duration, "scene_count": len(scenes),
+                "caption_count": len(captions), "asset_count": len(asset_manifest),
+            })
+            qa_verdict_written = True
+            state.complete_stage("qa", [work / "qa_report.json"])
+            active_checkpoint = None
+            state.begin_stage("build")
+            active_checkpoint = "build"
+            atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": report["status"], "package": package["_package_path"], "package_sha256": package_digest})
+            atomic_write_json(work / "build_report.json", report)
+            state.complete_stage("build", [work / "build_report.json", work / "metadata.json", work / "asset_manifest.json"])
+            active_checkpoint = None
+            state.mark_complete()
+            shutil.rmtree(scratch, ignore_errors=True)
+            _prune_outputs(work)
+            return work
+        except StaleOperationError:
+            # A newer attempt owns the state; never overwrite its reports.
+            raise
+        except Exception as error:
+            if active_checkpoint:
+                try:
+                    state.fail_stage(active_checkpoint, str(error), error_type=type(error).__name__)
+                except StaleOperationError:
+                    raise  # Do not write reports after another attempt takes ownership.
+                except Exception:
+                    pass  # Preserve the original failure when failure recording itself fails.
+            status = "FAILED_QA" if current_stage == "qa" else "FAILED_STAGE"
+            report.update({"status": status, "failed_stage": current_stage, "error": str(error), "elapsed_seconds": round(time.monotonic() - started, 2)})
+            if status == "FAILED_QA" and not qa_verdict_written:
+                # QA failed before its gates produced a verdict: one blocking ERROR report, written once.
+                from pipeline.qa.gates import GateResult, Status
+
+                incomplete = QaReport(run_id, "sideplot", [GateResult(
+                    "qa", Status.ERROR, f"QA could not complete: {error}", {"hard": True}, True)],
+                    datetime.now(timezone.utc).isoformat())
+                _write_qa_report(work, incomplete, {"status": status, "errors": [str(error)]})
+                qa_verdict_written = True
+            if status == "FAILED_STAGE":
+                try:
+                    _invalidate_qa_report(work)
+                except RuntimeError as invalidate_error:
+                    report["qa_invalidation_error"] = str(invalidate_error)
+            atomic_write_json(work / "manifest.json", {"run_id": run_id, "content_id": package["content_id"], "status": status, "failed_stage": current_stage, "package": package["_package_path"], "package_sha256": package_digest, "error": str(error)})
+            atomic_write_json(work / "build_report.json", report)
+            raise

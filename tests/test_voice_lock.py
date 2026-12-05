@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.util
+import pytest
+
 import json
 import os
 import subprocess
@@ -116,10 +119,14 @@ class ThresholdTests(unittest.TestCase):
 
 
 class SpeakerSimilarityTests(VoiceLockTestBase):
+    @pytest.mark.media
+    @pytest.mark.skipif(importlib.util.find_spec("librosa") is None, reason="optional librosa audio analysis dependency is unavailable")
     def test_same_file_is_a_near_perfect_match(self) -> None:
         self.assertGreaterEqual(speaker_similarity(self.tone220, self.tone220), 0.85)
         self.assertGreaterEqual(speaker_similarity(self.noise, self.noise), 0.85)
 
+    @pytest.mark.media
+    @pytest.mark.skipif(importlib.util.find_spec("librosa") is None, reason="optional librosa audio analysis dependency is unavailable")
     def test_different_voices_score_clearly_lower(self) -> None:
         same = speaker_similarity(self.tone220, self.tone220)
         different = speaker_similarity(self.tone220, self.tone440)
@@ -128,9 +135,13 @@ class SpeakerSimilarityTests(VoiceLockTestBase):
 
 
 class TimbreDistanceTests(VoiceLockTestBase):
+    @pytest.mark.media
+    @pytest.mark.skipif(importlib.util.find_spec("librosa") is None, reason="optional librosa audio analysis dependency is unavailable")
     def test_file_against_itself_is_near_zero(self) -> None:
         self.assertLess(timbre_distance(self.tone220, self.tone220), 0.02)
 
+    @pytest.mark.media
+    @pytest.mark.skipif(importlib.util.find_spec("librosa") is None, reason="optional librosa audio analysis dependency is unavailable")
     def test_different_tones_are_clearly_apart(self) -> None:
         self_distance = timbre_distance(self.tone220, self.tone220)
         tone_distance = timbre_distance(self.tone220, self.tone440)
@@ -146,6 +157,8 @@ class TimbreDistanceTests(VoiceLockTestBase):
 
 
 class MeasureDriftTests(VoiceLockTestBase):
+    @pytest.mark.media
+    @pytest.mark.skipif(importlib.util.find_spec("librosa") is None, reason="optional librosa audio analysis dependency is unavailable")
     def test_matching_anchor_passes(self) -> None:
         report = measure_drift(
             self.tone220, self.tone220, window_seconds=1.0, hop_seconds=1.0
@@ -155,6 +168,8 @@ class MeasureDriftTests(VoiceLockTestBase):
         self.assertGreater(report.score, 0.85)
         self.assertTrue(report.passed)
 
+    @pytest.mark.media
+    @pytest.mark.skipif(importlib.util.find_spec("librosa") is None, reason="optional librosa audio analysis dependency is unavailable")
     def test_mixed_narration_drifts_from_tone_anchor(self) -> None:
         matching = measure_drift(
             self.tone220, self.tone220, window_seconds=0.5, hop_seconds=0.25
@@ -167,6 +182,8 @@ class MeasureDriftTests(VoiceLockTestBase):
         self.assertLess(mixed.min_similarity, DEFAULT_DRIFT_THRESHOLD)
         self.assertFalse(mixed.passed)
 
+    @pytest.mark.media
+    @pytest.mark.skipif(importlib.util.find_spec("librosa") is None, reason="optional librosa audio analysis dependency is unavailable")
     def test_score_is_the_worst_window(self) -> None:
         report = measure_drift(
             self.mixed, self.tone220, window_seconds=0.5, hop_seconds=0.5
@@ -176,6 +193,8 @@ class MeasureDriftTests(VoiceLockTestBase):
         self.assertAlmostEqual(report.score, report.min_similarity)
         self.assertAlmostEqual(report.score, report.max_distance)
 
+    @pytest.mark.media
+    @pytest.mark.skipif(importlib.util.find_spec("librosa") is None, reason="optional librosa audio analysis dependency is unavailable")
     def test_short_narration_compares_whole_file(self) -> None:
         report = measure_drift(self.tone220, self.tone440, window_seconds=5.0)
         self.assertLess(report.score, 0.90)
@@ -185,6 +204,8 @@ class MeasureDriftTests(VoiceLockTestBase):
 
 
 class MeasureSegmentDriftTests(VoiceLockTestBase):
+    @pytest.mark.media
+    @pytest.mark.skipif(importlib.util.find_spec("librosa") is None, reason="optional librosa audio analysis dependency is unavailable")
     def test_consistent_segments_score_higher_than_rotating_voices(self) -> None:
         consistent = measure_segment_drift(
             [self.tone220, self.tone220, self.tone220], threshold=DEFAULT_DRIFT_THRESHOLD
@@ -204,6 +225,8 @@ class MeasureSegmentDriftTests(VoiceLockTestBase):
 
 
 class EnforceConsistentVoiceTests(VoiceLockTestBase):
+    @pytest.mark.media
+    @pytest.mark.skipif(importlib.util.find_spec("librosa") is None, reason="optional librosa audio analysis dependency is unavailable")
     def test_mixed_voices_fail_tight_threshold(self) -> None:
         report = enforce_consistent_voice(
             [self.tone220, self.tone440, self.noise], threshold=_TIGHT_THRESHOLD

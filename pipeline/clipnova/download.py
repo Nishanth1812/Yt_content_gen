@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import tempfile
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from .models import ClipSource
 
@@ -53,18 +56,11 @@ def _http_download(url: str, destination: Path) -> Path:
     return destination
 
 
-def _dlp_download(url: str, destination_dir: Path, clip_id: str) -> Path:
-    """Download via yt-dlp with format preferences and a clip marker."""
-    try:
-        import yt_dlp
-    except ImportError as exc:  # pragma: no cover - guarded at call site
-        raise DownloadError(f"{clip_id}: yt-dlp is required for platform URLs") from exc
-
-    output_template = str(destination_dir / f"{clip_id}.%(ext)s")
-    options = {
+def _youtube_dlp_options(output_template: str | None = None) -> dict:
+    """Shared yt-dlp options for YouTube acquisition and metadata reads."""
+    options: dict[str, object] = {
         "format": "bv*[height<=1080]+ba/b[height<=1080]/best",
         "merge_output_format": "mp4",
-        "outtmpl": output_template,
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
@@ -88,6 +84,171 @@ def _dlp_download(url: str, destination_dir: Path, clip_id: str) -> Path:
         },
         "concurrent_fragment_downloads": 4,
     }
+    if output_template is not None:
+        options["outtmpl"] = output_template
+    return options
+
+
+def _load_yt_dlp(clip_id: str | None = None):
+    try:
+        import yt_dlp
+    except ImportError as exc:  # pragma: no cover - guarded at call site
+        label = f"{clip_id}: " if clip_id else ""
+        raise DownloadError(f"{label}yt-dlp is required for platform URLs") from exc
+    return yt_dlp
+
+
+def _clips_youtube_options(output_template: str | None = None) -> dict:
+    options = _youtube_dlp_options(output_template)
+    # Let yt-dlp select current YouTube clients for this source-driven workflow.
+    options.pop("extractor_args")
+    options.pop("http_headers")
+    if shutil.which("node"):
+        options["js_runtimes"] = {"node": {}, "deno": {}}
+    return options
+
+
+def fetch_youtube_metadata(url: str) -> dict:
+    """Read one video's metadata without downloading any media bytes."""
+    yt_dlp = _load_yt_dlp()
+    options = _clips_youtube_options()
+    options["skip_download"] = True
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        raise DownloadError(f"could not read YouTube metadata for {url}: {exc}") from exc
+    if not isinstance(info, dict):
+        raise DownloadError(f"no metadata found at {url}")
+    return info
+
+
+#: Preferred rendition first, then known smaller renditions for long sources.
+_FORMAT_LADDER: tuple[tuple[str, int], ...] = (
+    ("bv*[height<=1080]+ba/b[height<=1080]/bv*[height<=1080]", 1080),
+    ("bv*[height<=720]+ba/b[height<=720]/bv*[height<=720]", 720),
+    ("bv*[height<=480]+ba/b[height<=480]/bv*[height<=480]", 480),
+)
+
+
+def _format_size(value: Any) -> int | None:
+    try:
+        size = int(value)
+    except (TypeError, ValueError):
+        return None
+    return size if size > 0 else None
+
+
+def select_youtube_format(
+    info: Mapping[str, Any] | None, max_bytes: int
+) -> str | None:
+    """Pick a smaller known rendition when the preferred one will not fit.
+
+    Uses yt-dlp's per-format size estimates from the metadata call, so the
+    fallback happens *before* any media bytes are downloaded.  Returns None
+    when there is no usable estimate (the caller then keeps its default).
+    """
+    if not info:
+        return None
+    try:
+        long_source = float(info.get("duration") or 0.0) > 2 * 60 * 60
+    except (TypeError, ValueError):
+        long_source = False
+    fallback = _FORMAT_LADDER[1][0] if long_source else None
+    formats = info.get("formats")
+    if not isinstance(formats, (list, tuple)):
+        return fallback
+    videos: list[tuple[int, int]] = []
+    audio: list[int] = []
+    for fmt in formats:
+        if not isinstance(fmt, Mapping):
+            continue
+        size = _format_size(fmt.get("filesize"))
+        if size is None:
+            size = _format_size(fmt.get("filesize_approx"))
+        if size is None:
+            continue
+        video_codec = str(fmt.get("vcodec") or "").lower()
+        audio_codec = str(fmt.get("acodec") or "").lower()
+        if video_codec not in ("", "none"):
+            try:
+                height = int(fmt.get("height") or 0)
+            except (TypeError, ValueError):
+                height = 0
+            videos.append((height, size))
+        elif audio_codec not in ("", "none"):
+            audio.append(size)
+    if not videos:
+        return fallback
+    audio_bytes = max(audio) if audio else 0
+    for spec, ceiling in _FORMAT_LADDER:
+        sizes = [size for height, size in videos if 0 < height <= ceiling]
+        if sizes and min(sizes) + audio_bytes <= max_bytes:
+            # Apply the remaining budget to each rendition at this ceiling.
+            # Unknown sizes may still be attempted under the progress guard.
+            remaining = max_bytes - audio_bytes
+            if max(sizes) + audio_bytes <= max_bytes:
+                return spec
+            if any(height == ceiling or ceiling - 24 <= height <= ceiling
+                   for height, size in videos if size <= remaining):
+                return spec.replace(
+                    f"height<={ceiling}]",
+                    f"height<={ceiling}][filesize<=?{remaining}][filesize_approx<=?{remaining}]",
+                )
+    return fallback
+
+
+def download_youtube_video(
+    url: str,
+    destination_dir: Path,
+    video_id: str,
+    *,
+    info: Mapping[str, Any] | None = None,
+    max_bytes: int = 2 * 1024 * 1024 * 1024,
+) -> Path:
+    """Download exactly one YouTube video into ``destination_dir``."""
+    yt_dlp = _load_yt_dlp()
+    destination = Path(destination_dir)
+    destination.mkdir(parents=True, exist_ok=True)
+    options = _clips_youtube_options(str(destination / f"{video_id}.%(ext)s"))
+    chosen = select_youtube_format(info, max_bytes)
+    options["format"] = chosen or _FORMAT_LADDER[0][0]
+    options["max_filesize"] = max_bytes
+    received: dict[str, int] = {}
+
+    def check_budget(update: Mapping[str, Any]) -> None:
+        filename = update.get("filename")
+        size = update.get("downloaded_bytes")
+        if filename and isinstance(size, int):
+            key = str(filename)
+            received[key] = max(received.get(key, 0), size)
+            if sum(received.values()) > max_bytes:
+                raise DownloadError(f"{video_id}: combined video and audio exceed the download budget")
+
+    options["progress_hooks"] = [check_budget]
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if not isinstance(info, dict) or info.get("id") != video_id:
+                raise DownloadError(f"{video_id}: YouTube did not return the requested video")
+            path = Path(ydl.prepare_filename(info))
+            final_candidates = (destination / f"{video_id}.mp4", path)
+            for candidate in final_candidates:
+                if candidate.stem == video_id and candidate.is_file() and candidate.stat().st_size > 0:
+                    return candidate
+            raise DownloadError(f"{video_id}: no complete media file was produced")
+    except DownloadError:
+        raise
+    except Exception as exc:
+        raise DownloadError(f"{video_id}: yt-dlp failed for {url}: {exc}") from exc
+
+
+def _dlp_download(url: str, destination_dir: Path, clip_id: str) -> Path:
+    """Download via yt-dlp with format preferences and a clip marker."""
+    yt_dlp = _load_yt_dlp(clip_id)
+
+    output_template = str(destination_dir / f"{clip_id}.%(ext)s")
+    options = _youtube_dlp_options(output_template)
     try:
         with yt_dlp.YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=True)

@@ -1,0 +1,6 @@
+{
+  "shorts": [
+    {"id": "approved-1", "status": "approved", "title": "Approved item", "youtube_video_id": "remote-123", "approval_hash": "approval-evidence"},
+    {"id": "ambiguous-1", "status": "uploading", "title": "Ambiguous item"}
+  ]
+}

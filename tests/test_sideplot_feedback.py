@@ -26,6 +26,17 @@ from pipeline.sideplot_feedback import (
 from pipeline.sideplot_planner import ScriptPlan, plan_script
 from pipeline.sideplot_runner import run_sideplot
 
+
+def _fake_ffmpeg(argv, *args, **kwargs):
+    """Stand-in for the ffmpeg runner: every command's output is its last argument."""
+    Path(argv[-1]).write_bytes(b"fake-mp4")
+
+
+def _fake_cover_frame(package, visuals, duration, work, **kwargs):
+    """Stand-in for the cover extractor: writes the cover the upload ships, so QA can bind it."""
+    (Path(work) / "cover.jpg").write_bytes(b"\xff\xd8fake-cover")
+    return {"source": "visual.mp4", "frame_time": 0.5, "text": ""}
+
 SCRIPT = """This sound has been broadcasting from Russia for decades.
 
 Twenty-four hours a day, the same strange signal repeats on 4625 kilohertz.
@@ -447,22 +458,31 @@ class DirectRunnerAnalyticsTests(unittest.TestCase):
             stack.enter_context(patch.dict(os.environ, {"ELEVENLABS_API_KEY": "test-key"}, clear=False))
             stack.enter_context(patch("pipeline.sideplot_runner.file_hash", return_value="test-fingerprint"))
             stack.enter_context(patch("pipeline.sideplot_runner.acquire_assets", return_value=({}, [])))
-            stack.enter_context(patch(
-                "pipeline.sideplot_runner._generate_narration",
-                return_value=([(Path(f"voice_{i}.wav"), seconds) for i, seconds in enumerate(scene_seconds)], 1),
-            ))
-            stack.enter_context(patch("pipeline.sideplot_runner._render_visuals", return_value=Path("visual.mp4")))
-            stack.enter_context(patch("pipeline.sideplot_runner._mix_audio", return_value=None))
+            def fake_narration(package, destination, *, force):
+                destination.mkdir(parents=True, exist_ok=True)
+                segments = []
+                for i, seconds in enumerate(scene_seconds):
+                    path = destination / f"voice_{i}.wav"
+                    path.write_bytes(b"voice audio")
+                    segments.append((path, seconds))
+                return segments, 1
+            def fake_visuals(package, scenes, assets, scratch, duration):
+                path = scratch / "visual.mp4"
+                path.write_bytes(b"visual bytes")
+                return path
+            def fake_mix(package, scenes, assets, duration, output, narration):
+                output.write_bytes(b"mix bytes")
+                narration.write_bytes(b"narration bytes")
+            stack.enter_context(patch("pipeline.sideplot_runner._generate_narration", side_effect=fake_narration))
+            stack.enter_context(patch("pipeline.sideplot_runner._render_visuals", side_effect=fake_visuals))
+            stack.enter_context(patch("pipeline.sideplot_runner._mix_audio", side_effect=fake_mix))
             stack.enter_context(patch(
                 "pipeline.sideplot_runner._caption_events",
                 return_value=([("A door opened.", 0.0, 2.0)], "narration"),
             ))
             stack.enter_context(patch("pipeline.sideplot_runner._write_ass", return_value=None))
-            stack.enter_context(patch("pipeline.sideplot_runner._run", return_value=None))
-            stack.enter_context(patch(
-                "pipeline.sideplot_runner._cover_frame",
-                return_value={"source": "visual.mp4", "frame_time": 0.5, "text": ""},
-            ))
+            stack.enter_context(patch("pipeline.sideplot_runner._run", side_effect=_fake_ffmpeg))
+            stack.enter_context(patch("pipeline.sideplot_runner._cover_frame", side_effect=_fake_cover_frame))
             stack.enter_context(patch("pipeline.sideplot_runner._write_cut_review", return_value=None))
             stack.enter_context(patch("pipeline.sideplot_runner.probe_media", return_value=probe))
             stack.enter_context(patch("pipeline.sideplot_runner._quality_report", return_value=([], qa_payload)))

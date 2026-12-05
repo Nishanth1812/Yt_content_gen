@@ -6,6 +6,8 @@ module for audio) so the suite needs no network and no external fixtures.
 
 from __future__ import annotations
 
+import pytest
+
 import tempfile
 import unittest
 import wave
@@ -138,6 +140,7 @@ class FfmpegRendererTestCase(unittest.TestCase):
 
 
 class TestProbeAndRender(FfmpegRendererTestCase):
+    @pytest.mark.ffmpeg
     def test_probe_video_reports_geometry_and_audio(self):
         plan = build_plan(
             [
@@ -158,6 +161,7 @@ class TestProbeAndRender(FfmpegRendererTestCase):
         self.assertEqual(result.shot_count, 3)
         self.assertEqual(result.warnings, ())
 
+    @pytest.mark.ffmpeg
     def test_three_shot_plan_matches_plan_duration_and_geometry(self):
         plan = build_plan(
             [
@@ -172,6 +176,7 @@ class TestProbeAndRender(FfmpegRendererTestCase):
         self.assertAlmostEqual(result.fps, 30.0, places=2)
         self.assertTrue(result.has_audio)
 
+    @pytest.mark.ffmpeg
     def test_crossfade_is_shorter_than_the_sum_of_shots(self):
         plans = [
             {"asset_path": str(self.png_a), "duration": 3.0},
@@ -196,6 +201,7 @@ class TestProbeAndRender(FfmpegRendererTestCase):
         self.assertLess(result.duration_seconds, plan.duration)
         self.assertAlmostEqual(result.duration_seconds, expected, delta=0.3)
 
+    @pytest.mark.ffmpeg
     def test_missing_first_asset_is_skipped_with_a_warning(self):
         plan = build_plan(
             [
@@ -229,6 +235,7 @@ class TestProbeAndRender(FfmpegRendererTestCase):
             )
         self.assertIn("no shot could be rendered", str(caught.exception))
 
+    @pytest.mark.ffmpeg
     def test_captions_are_burned_in_without_changing_duration(self):
         plan = build_plan(
             [
@@ -244,6 +251,7 @@ class TestProbeAndRender(FfmpegRendererTestCase):
         self.assertAlmostEqual(result.duration_seconds, plan.duration, delta=0.15)
         self.assertTrue(result.has_audio)
 
+    @pytest.mark.ffmpeg
     def test_render_without_audio_is_silent(self):
         plan = build_plan(
             [{"asset_path": str(self.png_c), "duration": 2.0}], **FAST
@@ -303,6 +311,7 @@ class TestShotPlanValidation(unittest.TestCase):
 
 
 class TestCoverExtraction(FfmpegRendererTestCase):
+    @pytest.mark.ffmpeg
     def test_extract_cover_writes_a_vertical_jpeg(self):
         plan = build_plan(
             [{"asset_path": str(self.png_a), "duration": 2.0}], **FAST
@@ -362,6 +371,7 @@ class TestFilterStrings(FfmpegRendererTestCase):
             f"crop={width}:{height},fps={FPS},setsar=1,format=yuv420p"
         )
 
+    @pytest.mark.ffmpeg
     def test_every_motion_filter_runs(self):
         width, height = 540, 960
         frames = int(0.5 * FPS)
@@ -372,6 +382,7 @@ class TestFilterStrings(FfmpegRendererTestCase):
                 vf = f"{chain},{built}" if built else chain
                 self._run_filter(vf, f"motion_{motion}")
 
+    @pytest.mark.ffmpeg
     def test_every_grade_filter_runs(self):
         width, height = 540, 960
         for grade in ("default", "warm", "cool", "none"):

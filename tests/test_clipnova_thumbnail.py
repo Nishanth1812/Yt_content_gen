@@ -26,13 +26,13 @@ class TestExtractClipThumbnail(unittest.TestCase):
             out = root / "thumb.jpg"
 
             def _fake_run(cmd, **kwargs):
-                frame = out.with_suffix(".frame.png")
+                frame = Path(cmd[-1])
                 Image.new("RGB", (320, 568), (90, 20, 20)).save(frame)
                 return type("R", (), {"returncode": 0, "stderr": b""})()
 
             with (
                 patch("shutil.which", return_value="ffmpeg"),
-                patch("subprocess.run", side_effect=_fake_run),
+                patch("pipeline.clipnova.thumbnail.run_checked", side_effect=_fake_run),
             ):
                 self.assertTrue(extract_clip_thumbnail(Path("v.mp4"), out, timestamp=1.0))
             self.assertTrue(out.exists())

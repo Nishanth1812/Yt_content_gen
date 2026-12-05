@@ -5,7 +5,8 @@ Optimized for YouTube Shorts algorithm with first-3-second hook effects.
 """
 import os
 import random
-import subprocess
+import tempfile
+import threading
 import time
 import math
 import numpy as np
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 from PIL import Image, ImageFilter, ImageDraw, ImageFont
 from pipeline.effects import create_film_grain, apply_vignette, apply_cinematic_grade
 from pipeline.hooks_config import get_hook_config
+from core.subprocess_runner import SubprocessFailed, run_checked
 
 # Compatibility fix for Pillow 10+ (ANTIALIAS was removed, use LANCZOS)
 if not hasattr(Image, 'ANTIALIAS'):
@@ -75,49 +77,102 @@ class TerminalEncodingLogger:
         self.impl = _LoggerImpl(label)
 
 
-def run_ffmpeg_with_progress(ffmpeg_cmd: list[str], duration: float, label: str, timeout: int = 1800) -> int:
-    """Run ffmpeg with periodic percentage updates in the terminal."""
-    progress_cmd = ffmpeg_cmd[:-1] + ["-progress", "pipe:1", "-nostats", ffmpeg_cmd[-1]]
-    process = subprocess.Popen(
-        progress_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    last_percent = -10
-    start = time.time()
-
+def _read_progress_percent(progress_path: str, duration: float) -> int | None:
+    """Latest percentage from an ffmpeg ``-progress`` file, or None if unknown."""
+    if duration <= 0:
+        return None
     try:
-        if process.stdout:
-            for raw_line in process.stdout:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                if line.startswith("out_time_ms=") and duration > 0:
-                    value = line.split("=", 1)[1] or "0"
-                    try:
-                        current = int(value) / 1_000_000.0
-                    except ValueError:
-                        continue
-                    percent = int((current / duration) * 100)
-                    percent = max(0, min(100, percent))
-                    if percent - last_percent >= 10:
-                        print(f"      {label}: {percent}%")
-                        last_percent = percent
-                elif line == "progress=end":
-                    print(f"      {label}: 100%")
-        return process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        print(f"      Warning: {label} timed out after {int(time.time() - start)}s")
-        return 124
-    finally:
-        if process.stdout:
-            process.stdout.close()
-        if process.poll() is None:
-            process.kill()
+        with open(progress_path, "r", encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return None
+    current = None
+    for line in lines:
+        if line.startswith("out_time_ms="):
+            try:
+                current = int(line.split("=", 1)[1]) / 1_000_000.0
+            except ValueError:
+                continue
+    if current is None:
+        return None
+    return max(0, min(100, int((current / duration) * 100)))
 
+
+def run_ffmpeg_with_progress(ffmpeg_cmd: list[str], duration: float, label: str, timeout: int = 1800) -> int:
+    """Run ffmpeg with periodic percentage updates in the terminal.
+
+    The process runs under ``run_checked``, so ``timeout`` is a hard deadline: on
+    expiry the process group is killed and reaped and ``SubprocessTimeout`` is
+    raised (the caller decides on the fallback). Progress is read by polling
+    ffmpeg's ``-progress`` file from a side thread, so the main thread never
+    blocks on stdout. Returns ffmpeg's exit code (0 on success, non-zero on failure).
+    """
+    fd, progress_path = tempfile.mkstemp(prefix="ffprogress_", suffix=".txt")
+    os.close(fd)
+    progress_cmd = ffmpeg_cmd[:-1] + ["-progress", progress_path, "-nostats", ffmpeg_cmd[-1]]
+    last_percent = {"value": -10}
+    stop = threading.Event()
+
+    def report(percent: int | None) -> None:
+        if percent is not None and percent - last_percent["value"] >= 10:
+            print(f"      {label}: {percent}%", flush=True)
+            last_percent["value"] = percent
+
+    def poll() -> None:
+        while not stop.wait(0.5):
+            report(_read_progress_percent(progress_path, duration))
+
+    poller = threading.Thread(target=poll, daemon=True)
+    poller.start()
+    try:
+        try:
+            run_checked(progress_cmd, timeout_s=timeout, label=label)
+            returncode = 0
+        except SubprocessFailed as exc:
+            returncode = exc.returncode
+        finally:
+            stop.set()
+            poller.join(timeout=2)
+        if returncode == 0:
+            report(_read_progress_percent(progress_path, duration))
+            print(f"      {label}: 100%", flush=True)
+        return returncode
+    finally:
+        try:
+            os.remove(progress_path)
+        except OSError:
+            pass
+
+
+
+def load_requested_audio(audio_path: str):
+    """Load narration audio that the caller explicitly requested.
+
+    Raises instead of returning None: requested-but-unusable audio must fail the
+    render rather than produce a silently muted video.
+    """
+    from moviepy.editor import AudioFileClip
+
+    if not os.path.exists(audio_path):
+        raise FileNotFoundError(f"Requested narration audio not found: {audio_path}")
+    try:
+        return AudioFileClip(audio_path)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Requested narration audio could not be loaded: {audio_path}: {exc}"
+        ) from exc
+
+
+def attach_requested_audio(final, audio_clip):
+    """Attach the loaded narration clip, or mute explicitly when none was requested."""
+    if audio_clip is None:
+        return final.without_audio()
+    try:
+        return final.set_audio(audio_clip)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Requested narration audio could not be attached: {exc}"
+        ) from exc
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1850,7 +1905,7 @@ def assemble_advanced_video(
         Path to assembled video
     """
     from moviepy.editor import (
-        VideoFileClip, AudioFileClip, CompositeVideoClip,
+        VideoFileClip, CompositeVideoClip,
         concatenate_videoclips, vfx
     )
     from core.config import PipelineConfig
@@ -1865,17 +1920,12 @@ def assemble_advanced_video(
     
     print_progress("Loading audio", 1)
     
-    # Get target duration from audio
+    # Get target duration from audio; requested narration audio must load or the render fails.
     duration = story_output.duration_seconds
-    if audio_path and os.path.exists(audio_path):
-        try:
-            audio_clip = AudioFileClip(audio_path)
-            duration = audio_clip.duration
-        except Exception as e:
-            print(f"      Warning: Could not load audio: {e}")
-            audio_clip = None
-    else:
-        audio_clip = None
+    audio_clip = None
+    if audio_path:
+        audio_clip = load_requested_audio(audio_path)
+        duration = audio_clip.duration
     
     print_progress("Processing clips with VIRAL pacing", 2)
     
@@ -2179,11 +2229,8 @@ def assemble_advanced_video(
     final.duration = float(duration + final_hold)
     final.fps = float(target_fps)
     
-    # Add audio
-    if audio_clip:
-        final = final.set_audio(audio_clip)
-    else:
-        final = final.without_audio()
+    # Add audio (explicit mute only when no narration was requested)
+    final = attach_requested_audio(final, audio_clip)
     
     print_progress("Encoding video", 6)
     print("      Encode: MoviePy render starting (single pass, final quality)...")
@@ -2238,7 +2285,7 @@ def assemble_advanced_video(
     for clip in processed_clips:
         clip.close()
     base_clip.close()
-    if audio_clip:
+    if audio_clip is not None:
         audio_clip.close()
     
     elapsed_total = time.time() - start_time

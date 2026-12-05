@@ -6,9 +6,6 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "edge-tts>=7.2.7",
-    "chatterbox-tts>=0.1.7,<0.2.0",
-    "torch>=2.0.0",
-    "torchaudio>=2.0.0",
     "groq>=0.11.0",
     "python-dotenv>=1.0.0",
     "moviepy>=1.0.3,<2.0",
@@ -24,12 +21,26 @@ dependencies = [
     "google-auth>=2.23.0",
     "google-auth-oauthlib>=1.0.0",
     "yt-dlp>=2025.1.1",
-    "faster-whisper>=1.2.1",
-    "resemblyzer>=0.1.4",
     "fonttools>=4.60.0",
-    "librosa>=0.11.0",
     "elevenlabs>=2.77.0",
     "filelock>=3.13.0",
+    # Sideplot 2.0 Phase 1 — pinned additive foundation. No provider SDKs or
+    # new integrations are pulled in; existing model/TTS/asset providers stay
+    # authoritative. Pin exact versions and keep uv.lock in sync.
+    "agno==3.2.1",
+    "pydantic==2.13.5",
+    "openai>=3.59.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-timeout>=2", "librosa>=0.11.0", "soundfile>=0.12"]
+media = [
+    "chatterbox-tts>=0.1.7,<0.2.0",
+    "torch>=2.0.0",
+    "torchaudio>=2.0.0",
+    "faster-whisper>=1.2.1",
+    "resemblyzer>=0.1.4",
+    "librosa>=0.11.0",
 ]
 
 [build-system]
@@ -37,4 +48,16 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["core*", "pipeline*", "backend*"]
+include = ["core*", "pipeline*", "backend*", "intelligence*"]
+
+[tool.pytest.ini_options]
+markers = [
+    "ffmpeg: requires the ffmpeg executable",
+    "slow: slow-running test",
+    "windows: requires Windows",
+    "network: requires network access",
+    "unit: unit test",
+    "contract: contract test",
+    "golden: golden-file test",
+    "media: media-related test",
+]

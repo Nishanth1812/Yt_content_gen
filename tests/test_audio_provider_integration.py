@@ -1,3 +1,4 @@
+import pytest
 """Tests for selecting OpenRouter TTS inside the audio processor."""
 
 import json
@@ -266,6 +267,7 @@ class TestAudioProviderIntegration(unittest.TestCase):
         self.assertEqual(sent["response_format"], "mp3")
         self.assertNotIn('"wav"', json.dumps(sent))
 
+    @pytest.mark.ffmpeg
     def test_pcm_payload_is_converted_to_a_decodable_wav(self):
         response = Mock(status_code=200, content=_pcm_tone(), headers={})
         requester = Mock(return_value=response)
@@ -289,6 +291,24 @@ class TestAudioProviderIntegration(unittest.TestCase):
                 self.assertGreater(decoded.getnframes(), 0)
             self.assertGreater(result.duration_seconds, 0.0)
             self.assertEqual(requester.call_args.kwargs["json"]["response_format"], "pcm")
+
+    def test_heygen_free_pcm_is_read_at_44100_hz(self):
+        model = "heygen/heygen-voice-1-turbo:free"
+        response = Mock(status_code=200, content=_pcm_tone(sample_rate=44100), headers={})
+        requester = Mock(return_value=response)
+
+        with TemporaryDirectory() as directory:
+            provider = OpenRouterTTSProvider(
+                api_key="test-key",
+                config=OpenRouterTTSConfig(model=model),
+                requester=requester,
+            )
+            result = provider.synthesize("Run.", Path(directory) / "voice.mp3")
+
+            self.assertEqual(requester.call_args.kwargs["json"]["response_format"], "pcm")
+            with wave.open(str(result.path), "rb") as decoded:
+                self.assertEqual(decoded.getframerate(), 48000)
+                self.assertAlmostEqual(result.duration_seconds, 0.2, delta=0.01)
 
 
 if __name__ == "__main__":

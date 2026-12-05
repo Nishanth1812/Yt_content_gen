@@ -43,6 +43,35 @@ from pipeline.sideplot_runner import run_sideplot
 from pipeline.sideplot_story_workflow import BRIEF_FILENAME, SCRIPT_SHA256_FIELD, SCHEMA
 
 
+def load_approved_script(handoff: str | Path) -> Path:
+    """Return a script only when its adjacent approval record binds its bytes."""
+    candidate = Path(handoff).expanduser().resolve()
+    approval_path = candidate / "approval.json" if candidate.is_dir() else candidate
+    try:
+        approval = json.loads(approval_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"approved script handoff is unreadable: {approval_path}") from exc
+    if not isinstance(approval, dict) or (
+        approval.get("schema") != "approved_script/v1"
+        or approval.get("status") != "approved"
+    ):
+        raise ValueError("script handoff is not marked approved")
+    production_id = approval.get("production_id")
+    script_path = approval_path.parent / "script.txt"
+    if not isinstance(production_id, str) or script_path.parent.name != production_id:
+        raise ValueError("approved script handoff production ID does not match its folder")
+    try:
+        script_bytes = script_path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"approved script is missing: {script_path}") from exc
+    actual_hash = hashlib.sha256(script_bytes).hexdigest()
+    if approval.get("script_sha256") != actual_hash:
+        raise ValueError("approved script content has changed since approval")
+    if not script_bytes.strip():
+        raise ValueError("approved script is empty")
+    return script_path
+
+
 # Licences that are documented well enough to publish a real recording.
 _PUBLISHABLE_LICENSES = {"public_domain", "cc_by", "cc_by_sa"}
 _SFX_RECIPES: dict[str, str] = {

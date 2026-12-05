@@ -26,6 +26,13 @@ Safety contract:
 * **The token is separate.** ``~/.sideplot_youtube_schedule_token.json`` with
   only ``youtube.upload`` + ``youtube.readonly`` scopes. It is never printed,
   never shared with the analytics token, and never logged.
+* **One video per IST calendar day.** ``--publish-at`` is optional. When it is
+  omitted the tool picks the next free 18:30 +05:30 slot: today's slot if it is
+  still in the future and unclaimed, otherwise the first unused IST day after
+  the latest active state record. An explicit ``--publish-at`` is refused when
+  any *other* active record already occupies that IST date. Abandoned records
+  never reserve a day. Slot choice happens under the same state lock as the
+  idempotency check, so two concurrent runs cannot claim the same day.
 * **Durable, atomic, locked local state.** ``~/.sideplot_youtube_schedule_state.json``
   records the outcome of every attempt, written atomically under a file lock.
   Before any upload the tool persists an ``upload_uncertain`` marker; if the
@@ -54,15 +61,15 @@ State statuses per video folder:
 Usage::
 
     # Dry run: local checks only, prints what would happen. Nothing is uploaded.
-    python backend/sideplot_youtube_schedule.py "H:/Personal/Yt videos/Content/Sideplot/Videos/Video_19" \\
-        --publish-at 2026-11-21T18:30:00+05:30 \\
+    # --publish-at may be omitted: the tool then claims the next free 18:30 IST slot.
+    python backend/sideplot_youtube_schedule.py "C:/Yt_Videos/Sideplot/Video_19" \\
         --work-report "path/to/build_report.json"
 
     # One-time authorization for the schedule token (scopes: upload + readonly):
     python backend/sideplot_youtube_schedule.py --auth
 
-    # Actually schedule (private, publishes at --publish-at):
-    python backend/sideplot_youtube_schedule.py Video_19 --videos-root "H:/Personal/Yt videos/Content/Sideplot/Videos" \\
+    # Actually schedule on an explicit 18:30 +05:30 slot (private, auto-publishes):
+    python backend/sideplot_youtube_schedule.py Video_19 --videos-root "C:/Yt_Videos/Sideplot" \\
         --publish-at 2026-11-21T18:30:00+05:30 --work-report build_report.json --execute
 
     # After an uncertain upload has been verified/recovered manually:
@@ -78,7 +85,7 @@ import os
 import re
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -91,6 +98,7 @@ __all__ = [
     "SCOPES",
     "ScheduleError",
     "UploadUncertainError",
+    "authorize",
     "build_youtube_service",
     "check_qa_evidence",
     "clear_uncertain",
@@ -100,6 +108,7 @@ __all__ = [
     "schedule_video",
     "verify_brand_channel",
     "verify_insert_response",
+    "verify_reviewed_master",
 ]
 
 #: Minimal scopes: upload the video and read back channels/videos for
@@ -111,6 +120,7 @@ SCOPES = (
 
 DEFAULT_TOKEN_PATH = Path.home() / ".sideplot_youtube_schedule_token.json"
 DEFAULT_STATE_PATH = Path.home() / ".sideplot_youtube_schedule_state.json"
+DEFAULT_QUEUE_PATH = Path.home() / ".publish_queue.sqlite3"
 STATE_VERSION = 1
 STATE_LOCK_TIMEOUT_SECONDS = 10
 
@@ -124,6 +134,12 @@ VIDEO_MAX_BYTES = 256 * 1024**3  # YouTube's hard per-video limit is 256 GB.
 PUBLISH_AT_SKEW_TOLERANCE_SECONDS = 1.0
 
 _UNCERTAIN_STATUSES = frozenset({"upload_uncertain", "upload_started"})
+
+#: Sideplot's publishing clock. IST is a fixed UTC+05:30 offset, so no tzdata
+#: dependency is needed. The scheduled daily slot is 18:30 IST (= 13:00Z).
+IST = timezone(timedelta(hours=5, minutes=30))
+DAILY_PUBLISH_HOUR = 18
+DAILY_PUBLISH_MINUTE = 30
 
 
 class ScheduleError(Exception):
@@ -328,6 +344,99 @@ def format_publish_at(moment: datetime) -> str:
 
 
 # ---------------------------------------------------------------------------
+# one slot per IST day
+# ---------------------------------------------------------------------------
+
+def _ist_day(moment: datetime) -> date:
+    """The IST calendar date an instant falls on."""
+    return moment.astimezone(IST).date()
+
+
+def _daily_slot(day: date) -> datetime:
+    """18:30 IST on ``day``, as an aware UTC datetime."""
+    return datetime(
+        day.year, day.month, day.day, DAILY_PUBLISH_HOUR, DAILY_PUBLISH_MINUTE, tzinfo=IST
+    ).astimezone(timezone.utc)
+
+
+def _is_active_record(record: Any) -> bool:
+    """Completed or uncertain records reserve an IST day; abandoned ones do not."""
+    if not isinstance(record, Mapping):
+        return False
+    status = str(record.get("status", "")).strip().lower()
+    return status == "completed" or status in _UNCERTAIN_STATUSES
+
+
+def _record_ist_day(record: Mapping[str, Any]) -> date | None:
+    """IST calendar date of a state record's publish_at, or None if unusable."""
+    raw = record.get("publish_at")
+    if not raw:
+        return None
+    try:
+        return _ist_day(_parse_aware_datetime(str(raw), what="state publish_at"))
+    except ScheduleError:
+        return None
+
+
+def _active_ist_days(
+    state: Mapping[str, Any], *, exclude_key: str | None = None
+) -> set[date]:
+    videos = state.get("videos", {})
+    days: set[date] = set()
+    for key, record in videos.items():
+        if key == exclude_key:
+            continue
+        if _is_active_record(record):
+            day = _record_ist_day(record)
+            if day is None:
+                raise ScheduleError(
+                    "an active schedule record has no valid publish_at; inspect and recover "
+                    "the local schedule state before scheduling another video"
+                )
+            days.add(day)
+    return days
+
+
+def _choose_daily_publish_at(state: Mapping[str, Any], now: datetime) -> datetime:
+    """Pick the next free 18:30 IST slot.
+
+    Today's slot wins when it is still in the future and no active record owns
+    that IST date. Otherwise start one day after the latest active record (or
+    after today when there is none) and advance to the first unused day.
+    """
+    reference = now.astimezone(timezone.utc)
+    today = _ist_day(reference)
+    used = _active_ist_days(state)
+
+    todays_slot = _daily_slot(today)
+    if todays_slot > reference and today not in used:
+        return todays_slot
+
+    day = max(used | {today}) + timedelta(days=1)
+    while day in used:
+        day += timedelta(days=1)
+    return _daily_slot(day)
+
+
+def _check_same_day_collision(
+    state: Mapping[str, Any], folder_key: str, publish_at_dt: datetime
+) -> None:
+    """Refuse an explicit slot that another active record already occupies.
+
+    The folder's own record is deliberately skipped: ``_check_existing_record``
+    owns that decision (exact same-folder/same-file/same-time is a no-op, and a
+    changed master or time is already refused there).
+    """
+    day = _ist_day(publish_at_dt)
+    if day in _active_ist_days(state, exclude_key=folder_key):
+        raise ScheduleError(
+            f"another active Sideplot upload already occupies {day.isoformat()} IST. "
+            "Pick a different --publish-at date, or omit it to claim the next free "
+            "18:30 IST slot. Abandoned records do not reserve a day."
+        )
+
+
+# ---------------------------------------------------------------------------
 # QA evidence
 # ---------------------------------------------------------------------------
 
@@ -440,8 +549,12 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def verify_reviewed_master(master: Path, report_path: Path) -> None:
-    """Bind upload approval to the reviewed media and the full production QA."""
+def verify_reviewed_master(master: Path, report_path: Path, waived_gates: frozenset[str] = frozenset()) -> list[str]:
+    """Bind upload approval to the reviewed media and the full production QA.
+
+    ``waived_gates`` is an explicit operator waiver: only the named failed gates
+    are accepted. Returns the failed gate names that were waived (empty if none).
+    """
     report_path = Path(report_path)
     reviewed_master = report_path.parent / "master.mp4"
     if not reviewed_master.is_file() or sha256_file(reviewed_master) != sha256_file(master):
@@ -452,8 +565,18 @@ def verify_reviewed_master(master: Path, report_path: Path) -> None:
     if qa.get("master_sha256") != sha256_file(master):
         raise ScheduleError("QA report does not match the upload master")
     production = qa.get("production_qa")
-    if not isinstance(production, Mapping) or production.get("passed") is not True or production.get("failures"):
+    if not isinstance(production, Mapping):
         raise ScheduleError("production QA did not pass; refusing to schedule")
+    failures = [str(f.get("name")) for f in production.get("failures") or [] if isinstance(f, Mapping)]
+    if production.get("passed") is True and not failures:
+        return []
+    unwaived = sorted(set(failures) - set(waived_gates))
+    if not failures or unwaived:
+        raise ScheduleError(
+            "production QA did not pass; refusing to schedule"
+            + (f" (failed gates not waived: {', '.join(unwaived)})" if unwaived else "")
+        )
+    return sorted(failures)
 
 
 # ---------------------------------------------------------------------------
@@ -792,7 +915,7 @@ def verify_insert_response(response: Any, publish_at_rfc3339: str) -> str:
     status = response.get("status") if isinstance(response.get("status"), Mapping) else {}
 
     privacy = str(status.get("privacyStatus") or "").strip().lower()
-    if privacy and privacy != "private":
+    if privacy != "private":
         raise UploadUncertainError(
             f"upload returned privacyStatus={privacy!r}, expected 'private'. The video "
             "exists and may be public now. Check YouTube Studio immediately; do not retry."
@@ -806,12 +929,16 @@ def verify_insert_response(response: Any, publish_at_rfc3339: str) -> str:
             skew = abs((actual - expected).total_seconds())
         except ScheduleError:
             skew = None
-        if skew is not None and skew > PUBLISH_AT_SKEW_TOLERANCE_SECONDS:
+        if skew is None or skew != 0:
             raise UploadUncertainError(
                 f"upload reports publishAt={reported_publish_at!r}, expected "
                 f"{publish_at_rfc3339!r}; the video exists with a different schedule. "
                 "Fix it in YouTube Studio; do not retry."
             )
+    else:
+        raise UploadUncertainError(
+            "upload response omitted publishAt; check YouTube Studio before retrying."
+        )
     return video_id
 
 
@@ -895,19 +1022,153 @@ def _resolve_folder(folder_arg: str, videos_root: Path | None) -> Path:
 
 
 def _default_videos_root() -> Path:
+    from core.config import PipelineConfig
+
     env = os.environ.get("SIDEPLOT_VIDEOS_DIR")
     if env:
-        return Path(env)
-    repo = Path(__file__).resolve().parents[1]
-    sibling = repo.parent / "Content" / "Sideplot" / "Videos"
-    if sibling.is_dir():
-        return sibling
-    return repo / "Content" / "Sideplot" / "Videos"
+        return Path(env).expanduser()
+    return Path(PipelineConfig.sideplot_videos_dir)
+
+
+def _schedule_video_with_queue(
+    *, folder, master, master_sha256, cover_path, snippet, publish_at_dt,
+    publish_at_rfc3339, work_report, queue_db, state_file, execute, cover,
+    expect_channel, expect_channel_id, category_id, token_file, youtube, now,
+    summary_lines,
+) -> dict[str, Any]:
+    """Run the reviewed Sideplot upload through the shared durable queue."""
+    from backend.publish_queue import PublishJobSpec, PublishQueue, UploadState, approval_digest
+    from pipeline.qa.gates import require_publishable
+
+    run_dir = Path(work_report).parent
+    report = require_publishable(run_dir)
+    spec = PublishJobSpec(
+        channel="Sideplot",
+        video_path=master,
+        video_sha256=master_sha256,
+        title=snippet["title"],
+        description=snippet["description"],
+        tags=tuple(snippet["tags"]),
+        publish_at_utc=publish_at_dt,
+        approval_hash="",
+    )
+    spec = PublishJobSpec(
+        spec.channel, spec.video_path, spec.video_sha256, spec.title,
+        spec.description, spec.tags, spec.publish_at_utc,
+        approval_digest(spec, report),
+    )
+    if not execute:
+        print("DRY RUN - nothing was added to the publish queue or uploaded. Re-run with --execute to proceed.\n")
+        for line in summary_lines:
+            print(f"  {line}")
+        return {
+            "status": "dry_run", "folder": str(folder),
+            "publish_at": publish_at_rfc3339, "master_sha256": master_sha256,
+            "queue_db": str(queue_db),
+        }
+
+    # Construct the queue only for real runs: a dry run must not create the
+    # SQLite file or take a write handle on the shared queue.
+    queue = PublishQueue(queue_db)
+    try:
+        job_id = queue.enqueue(spec, run_dir)
+    except Exception as exc:
+        raise ScheduleError(f"shared publish queue rejected Sideplot master: {exc}") from exc
+    job = queue.get(job_id)
+    if job.state == UploadState.SCHEDULED:
+        return {
+            "status": "already_completed", "folder": str(folder),
+            "job_id": job_id, "video_id": job.youtube_video_id,
+            "publish_at": publish_at_rfc3339, "queue_db": str(queue_db),
+        }
+    if job.state == UploadState.UNCERTAIN:
+        raise ScheduleError(
+            f"Sideplot queue job {job_id} has an uncertain upload outcome; "
+            "check YouTube Studio and reconcile it before retrying"
+        )
+    if job.state != UploadState.QUEUED:
+        raise ScheduleError(f"Sideplot queue job {job_id} is {job.state.value}; refusing a second upload")
+
+    service = youtube if youtube is not None else build_youtube_service(token_file)
+    channel = verify_brand_channel(service, expect_channel, expect_channel_id)
+    claim = queue.claim_next(now, "sideplot-youtube-schedule")
+    if claim is None:
+        raise ScheduleError("shared publish queue is paused or has no claimable Sideplot job")
+    if claim.job_id != job_id:
+        queue.release_claim(claim.job_id, claim.claim_token)
+        raise ScheduleError(
+            f"another publish queue job ({claim.job_id}) is ahead of this Sideplot job; "
+            "let the shared worker process the queue"
+        )
+    try:
+        queue.mark_uploading(job_id, claim.claim_token)
+    except Exception as exc:
+        queue.release_claim(job_id, claim.claim_token)
+        raise ScheduleError(f"Sideplot upload intent was not recorded: {exc}") from exc
+
+    try:
+        response = upload_private_with_publish_at(
+            service, master, title=snippet["title"],
+            description=snippet["description"], tags=snippet["tags"],
+            publish_at_rfc3339=publish_at_rfc3339, category_id=category_id,
+        )
+        video_id = verify_insert_response(response, publish_at_rfc3339)
+    except Exception as exc:
+        try:
+            queue.mark_uncertain(job_id, str(exc), claim.claim_token)
+        except Exception:
+            pass  # Persisted upload intent remains fail-closed if the process or DB failed.
+        if isinstance(exc, UploadUncertainError):
+            raise
+        raise UploadUncertainError(
+            f"Sideplot upload outcome is unknown ({exc}); inspect YouTube Studio before reconciliation"
+        ) from exc
+
+    # Persist the remote receipt before thumbnail work or other optional operations.
+    queue.record_receipt(job_id, video_id, claim.claim_token)
+    try:
+        queue.mark_scheduled(job_id, video_id, "private", publish_at_dt, claim.claim_token)
+    except Exception as exc:
+        raise UploadUncertainError(
+            f"video {video_id} exists, but queue verification failed; reconcile job {job_id}"
+        ) from exc
+
+    thumbnail_result = set_cover_thumbnail(service, video_id, cover_path) if cover else None
+    record = {
+        "folder": str(folder), "folder_name": folder.name,
+        "master_sha256": master_sha256, "publish_at": publish_at_rfc3339,
+        "status": "completed", "video_id": video_id,
+        "job_id": job_id, "thumbnail": thumbnail_result,
+        "channel": channel, "uploaded_at": _utc_now_iso(),
+    }
+    _append_event(record, "upload_completed", video_id=video_id)
+    if thumbnail_result is not None:
+        _append_event(record, "thumbnail_attempted", ok=thumbnail_result.get("ok"))
+    try:
+        state = load_state(state_file)
+        state["videos"][_record_key(folder)] = record
+        _atomic_write_json(state_file, state)
+    except Exception as exc:
+        # The SQLite queue already has the durable receipt and SCHEDULED state.
+        print(f"WARNING: Sideplot queue has video {video_id}, but optional state mirror failed: {exc}")
+
+    result = {
+        "status": "scheduled", "folder": str(folder), "job_id": job_id,
+        "video_id": video_id, "publish_at": publish_at_rfc3339,
+        "channel": channel, "thumbnail": thumbnail_result,
+        "queue_db": str(queue_db),
+    }
+    for line in summary_lines:
+        print(f"  {line}")
+    print(f"\nDone. Video {video_id} uploaded as private; publishes at {publish_at_rfc3339}.")
+    if thumbnail_result is not None and not thumbnail_result.get("ok"):
+        print(f"Custom thumbnail NOT set: {thumbnail_result.get('error')}")
+    return result
 
 
 def schedule_video(
     folder_arg: str,
-    publish_at: str,
+    publish_at: str | None,
     work_report: Path,
     *,
     execute: bool = False,
@@ -916,17 +1177,25 @@ def schedule_video(
     expect_channel_id: str | None = None,
     category_id: str = DEFAULT_CATEGORY_ID,
     state_file: Path = DEFAULT_STATE_PATH,
+    queue_db: Path | None = None,
     token_file: Path = DEFAULT_TOKEN_PATH,
     videos_root: Path | None = None,
     now: datetime | None = None,
     youtube=None,
+    waived_gates: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Preflight and (optionally) schedule one Video_N folder.
 
-    Returns a result dict describing what happened. In dry-run mode (the
-    default) no network or token access occurs. Raises ``ScheduleError`` for
-    any preflight failure and ``UploadUncertainError`` for an upload whose
-    outcome could not be verified; in both cases nothing is retried blindly.
+    ``waived_gates`` names failed production-QA gates the operator has explicitly
+    waived for this upload; they are recorded in the state file.
+
+    ``publish_at`` may be ``None``: the next free 18:30 IST slot is then chosen
+    under the state lock. An explicit value is refused when another active
+    record already owns that IST date. Returns a result dict describing what
+    happened. In dry-run mode (the default) no network or token access occurs.
+    Raises ``ScheduleError`` for any preflight failure and
+    ``UploadUncertainError`` for an upload whose outcome could not be verified;
+    in both cases nothing is retried blindly.
     """
     now = now or datetime.now(timezone.utc)
     folder = _resolve_folder(folder_arg, videos_root)
@@ -943,11 +1212,8 @@ def schedule_video(
     fields = parse_metadata_txt(raw_metadata)
     snippet = validate_youtube_metadata(fields)
 
-    publish_at_dt = parse_publish_at(publish_at, now=now)
-    publish_at_rfc3339 = format_publish_at(publish_at_dt)
-
     qa_lines = check_qa_evidence(load_work_report(Path(work_report)))
-    verify_reviewed_master(master, Path(work_report))
+    waived = verify_reviewed_master(master, Path(work_report), frozenset(waived_gates))
 
     cover_path = folder / "cover.jpg"
     if cover and not cover_path.is_file():
@@ -967,7 +1233,74 @@ def schedule_video(
         state = load_state(state_file)
         key = _record_key(folder)
         existing = state["videos"].get(key)
-        noop = _check_existing_record(existing, master_sha256, publish_at_rfc3339)
+
+        # Slot choice and the idempotency check share the state lock, so two
+        # concurrent runs cannot claim the same IST day.
+        if (
+            publish_at is None
+            and isinstance(existing, Mapping)
+            and str(existing.get("status", "")).strip().lower() == "completed"
+            and existing.get("master_sha256") == master_sha256
+            and _record_ist_day(existing) is not None
+        ):
+            # An omitted slot means "use the scheduled slot for this same
+            # completed file" on reruns, even after its publish time passed.
+            publish_at_rfc3339 = str(existing["publish_at"])
+            publish_at_dt = _parse_aware_datetime(
+                publish_at_rfc3339, what="state publish_at"
+            )
+            auto_slot = False
+            noop = dict(existing)
+        elif publish_at is None:
+            publish_at_dt = _choose_daily_publish_at(state, now)
+            auto_slot = True
+            publish_at_rfc3339 = format_publish_at(publish_at_dt)
+            noop = _check_existing_record(existing, master_sha256, publish_at_rfc3339)
+        else:
+            if not str(publish_at).strip():
+                raise ScheduleError(
+                    "--publish-at is empty; omit it to claim the next free 18:30 IST slot"
+                )
+            publish_at_dt = parse_publish_at(str(publish_at), now=now)
+            auto_slot = False
+            publish_at_rfc3339 = format_publish_at(publish_at_dt)
+            noop = _check_existing_record(existing, master_sha256, publish_at_rfc3339)
+
+        if queue_db is not None:
+            return _schedule_video_with_queue(
+                folder=folder,
+                master=master,
+                master_sha256=master_sha256,
+                cover_path=cover_path,
+                snippet=snippet,
+                publish_at_dt=publish_at_dt,
+                publish_at_rfc3339=publish_at_rfc3339,
+                work_report=Path(work_report),
+                queue_db=Path(queue_db),
+                state_file=Path(state_file),
+                execute=execute,
+                cover=cover,
+                expect_channel=expect_channel,
+                expect_channel_id=expect_channel_id,
+                category_id=category_id,
+                token_file=Path(token_file),
+                youtube=youtube,
+                now=now,
+                summary_lines=[
+                    f"folder:            {folder}",
+                    f"master:            {master} ({master.stat().st_size} bytes, sha256 {master_sha256[:12]}…)",
+                    f"title:             {snippet['title']}",
+                    f"description:       {len(snippet['description'])} chars (verbatim, rights disclosures preserved)",
+                    f"tags:              {len(', '.join(snippet['tags']))} chars",
+                    f"publish at:        {publish_at_rfc3339} (UTC)",
+                    "privacy:           private (auto-publishes at publishAt)",
+                    f"category:          {category_id}",
+                    f"expected channel:  {expect_channel!r}" + (f" (id {expect_channel_id!r})" if expect_channel_id else ""),
+                    *qa_lines,
+                    f"queue database:    {queue_db}",
+                ],
+            )
+
         if noop is not None:
             result = {
                 "status": "already_completed",
@@ -982,6 +1315,9 @@ def schedule_video(
             )
             return result
 
+        if not auto_slot:
+            _check_same_day_collision(state, key, publish_at_dt)
+
         summary_lines = [
             f"folder:            {folder}",
             f"master:            {master} ({master.stat().st_size} bytes, sha256 {master_sha256[:12]}…)",
@@ -989,6 +1325,11 @@ def schedule_video(
             f"description:       {len(snippet['description'])} chars (verbatim, rights disclosures preserved)",
             f"tags:              {len(snippet['tags'])} tag(s), {len(', '.join(snippet['tags']))} chars",
             f"publish at:        {publish_at_rfc3339} (UTC)",
+            (
+                "slot:              auto-selected (next free 18:30 IST day)"
+                if auto_slot
+                else "slot:              explicit --publish-at"
+            ),
             "privacy:           private (auto-publishes at publishAt)",
             f"category:          {category_id}",
             "audience:          selfDeclaredMadeForKids=false",
@@ -1009,6 +1350,7 @@ def schedule_video(
                 "status": "dry_run",
                 "folder": str(folder),
                 "publish_at": publish_at_rfc3339,
+                "auto_slot": auto_slot,
                 "master_sha256": master_sha256,
                 "state_file": str(state_file),
             }
@@ -1029,7 +1371,7 @@ def schedule_video(
             "requested_at": _utc_now_iso(),
             "channel": channel,
         }
-        _append_event(record, "upload_started", publish_at=publish_at_rfc3339)
+        _append_event(record, "upload_started", publish_at=publish_at_rfc3339, **({"waived_gates": waived} if waived else {}))
         state["videos"][key] = record
         _atomic_write_json(state_file, state)
 
@@ -1104,6 +1446,7 @@ def schedule_video(
             "folder": str(folder),
             "video_id": video_id,
             "publish_at": publish_at_rfc3339,
+            "auto_slot": auto_slot,
             "channel": channel,
             "thumbnail": thumbnail_result,
             "state_file": str(state_file),
@@ -1138,14 +1481,16 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("folder", nargs="?", help="Video_N folder path, or a bare Video_N name with --videos-root")
-    parser.add_argument("--publish-at", help="RFC 3339 / ISO 8601 timestamp with explicit offset, e.g. 2026-11-21T18:30:00+05:30")
+    parser.add_argument("--publish-at", help="optional RFC 3339 / ISO 8601 timestamp with explicit offset, e.g. 2026-11-21T18:30:00+05:30; omit to claim the next free 18:30 IST day (one active upload per IST date)")
     parser.add_argument("--work-report", type=Path, help="caller-provided work report JSON with QA evidence (build_report.json / qa_report.json); must show QA passed")
     parser.add_argument("--execute", action="store_true", help="actually upload; without this flag the tool only performs local checks")
+    parser.add_argument("--waive-gate", action="append", default=[], metavar="GATE", help="operator waiver for one failed production-QA gate (e.g. video.frozen_frames); repeatable; only the named gates are accepted and they are recorded in the state file")
     parser.add_argument("--cover", action="store_true", help="after upload, best-effort set cover.jpg as the custom thumbnail (needs a verified channel)")
     parser.add_argument("--expect-channel", default="Sideplot", help="expected Brand channel title (exact, case-insensitive); default: Sideplot")
     parser.add_argument("--expect-channel-id", default=None, help="expected Brand channel id (exact); overrides --expect-channel")
     parser.add_argument("--category-id", default=DEFAULT_CATEGORY_ID, help="YouTube category id; default: 24 (Entertainment)")
     parser.add_argument("--state-file", type=Path, default=DEFAULT_STATE_PATH, help="durable state file; default: ~/.sideplot_youtube_schedule_state.json")
+    parser.add_argument("--queue-db", type=Path, default=DEFAULT_QUEUE_PATH, help="shared SQLite publish queue; default: ~/.publish_queue.sqlite3")
     parser.add_argument("--token-file", type=Path, default=DEFAULT_TOKEN_PATH, help="schedule token file; default: ~/.sideplot_youtube_schedule_token.json")
     parser.add_argument("--videos-root", type=Path, default=None, help="root used to resolve a bare Video_N folder name (or SIDEPLOT_VIDEOS_DIR)")
     parser.add_argument("--auth", action="store_true", help="one-time OAuth flow: create/refresh the schedule token (youtube.upload + youtube.readonly), then exit")
@@ -1166,8 +1511,6 @@ def main(argv: list[str] | None = None) -> int:
             clear_uncertain(Path(args.state_file), folder)
             return 0
 
-        if not args.publish_at:
-            parser.error("--publish-at is required")
         if not args.work_report:
             parser.error("--work-report is required")
 
@@ -1177,10 +1520,12 @@ def main(argv: list[str] | None = None) -> int:
             args.work_report,
             execute=args.execute,
             cover=args.cover,
+            waived_gates=tuple(args.waive_gate),
             expect_channel=args.expect_channel,
             expect_channel_id=args.expect_channel_id,
             category_id=args.category_id,
             state_file=Path(args.state_file),
+            queue_db=Path(args.queue_db),
             token_file=Path(args.token_file),
             videos_root=Path(args.videos_root) if args.videos_root else None,
         )

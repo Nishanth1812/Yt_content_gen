@@ -132,16 +132,31 @@ class DescriptionTests(unittest.TestCase):
         self.assertEqual(last[0], "#shorts")
         self.assertEqual(sum(line.count("#") for line in lines), 3)
 
-    def test_series_part_line_present_with_info_and_absent_without(self):
-        with_info = self._description(series="Photo From Tomorrow", part=2, total_parts=10)
-        self.assertIn("Part 2 of 10 in the Photo From Tomorrow series.", with_info)
-        without = self._description()
-        self.assertNotIn("Part 2 of 10", without)
-        self.assertNotIn("follow", without.lower())
+    def test_three_hashtags_lead_with_shorts_then_story_genre(self):
+        tags = self._description().splitlines()[-1].split()
+        self.assertEqual(tags[0], "#shorts")
+        lowered = {tag.lower() for tag in tags}
+        self.assertTrue(
+            lowered & {"#creepystory", "#scarystories", "#horrorstorytime", "#storytime"}
+        )
+        for bait in ("#reels", "#viral", "#foryou"):
+            self.assertNotIn(bait, lowered)
 
-    def test_part_without_total_still_names_the_series(self):
-        description = self._description(series="Photo From Tomorrow", part=4)
-        self.assertIn("Part 4 in the Photo From Tomorrow series", description)
+    def test_no_part_or_series_wording_in_youtube_description(self):
+        with_info = self._description(series="Photo From Tomorrow", part=2, total_parts=10)
+        self.assertIsNone(re.search(r"\bpart\b", with_info, re.IGNORECASE))
+        self.assertNotIn("series", with_info.lower())
+        self.assertNotIn("follow", with_info.lower())
+        # Series info still belongs in the title metadata.
+        title = _metadata(
+            "topic", REGRESSION_SCENES, (), series="Photo From Tomorrow", part=2, total_parts=10
+        )["youtube_title"]
+        self.assertTrue(title.endswith(" (Part 2)"))
+
+    def test_part_without_total_stays_in_title_not_description(self):
+        metadata = _metadata("topic", REGRESSION_SCENES, (), series="Photo From Tomorrow", part=4)
+        self.assertIsNone(re.search(r"\bpart\b", metadata["youtube_description"], re.IGNORECASE))
+        self.assertTrue(metadata["youtube_title"].endswith(" (Part 4)"))
 
     def test_fiction_line_for_horror_and_hook_leads(self):
         description = self._description()
@@ -192,7 +207,8 @@ class RegressionTests(unittest.TestCase):
         self.assertNotIn("am", tags)
 
         description = metadata["youtube_description"]
-        self.assertIn("Part 3 of 10 in the Photo From Tomorrow series.", description)
+        self.assertNotIn("Part 3 of 10", description)
+        self.assertNotIn("series", description.lower())
         self.assertIn("A work of fiction.", description)
         last_line = description.splitlines()[-1].split()
         self.assertEqual(len(last_line), 3)
@@ -212,7 +228,10 @@ class RegressionTests(unittest.TestCase):
             path = Path(folder) / "story.txt"
             path.write_text(REGRESSION_SCRIPT, encoding="utf-8")
             plan = plan_from_file(path, content_id="photo_from_tomorrow_part-02")
-        self.assertIn("Part 2 in the", plan.metadata["youtube_description"])
+        self.assertIsNone(
+            re.search(r"\bpart\b", plan.metadata["youtube_description"], re.IGNORECASE)
+        )
+        self.assertTrue(plan.metadata["youtube_title"].endswith(" (Part 2)"))
 
 
 class AdditionalVerificationTests(unittest.TestCase):
@@ -235,7 +254,8 @@ class PlatformCopySafetyTests(unittest.TestCase):
             "topic", REGRESSION_SCENES, (), series="Photo From Tomorrow", part=2, total_parts=10
         )
         copy = (metadata["youtube_description"] + metadata["instagram_caption"]).lower()
-        self.assertIn("part 2 of 10 in the photo from tomorrow series.", copy)
+        self.assertNotIn("part 2 of 10", copy)
+        self.assertNotIn("series", copy)
         # A general follow/subscribe invitation is allowed; a promised next
         # part, a DM or a deadline is not.
         for bait in ("dm", "direct message", "don't miss", "next one", "next episode", "tonight"):
@@ -319,7 +339,8 @@ class PlatformCtaTests(unittest.TestCase):
             "topic", REGRESSION_SCENES, (), series="Photo From Tomorrow", part=1, total_parts=3
         )
         description = metadata["youtube_description"]
-        self.assertIn("Part 1 of 3 in the Photo From Tomorrow series.", description)
+        self.assertNotIn("Part 1 of 3", description)
+        self.assertTrue(metadata["youtube_title"].endswith(" (Part 1)"))
         self.assertNotIn("next", description.lower())
         self.assertIn("Subscribe for more Sideplot stories.", description)
 

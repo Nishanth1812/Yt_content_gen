@@ -15,12 +15,12 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from core.subprocess_runner import SubprocessFailed, SubprocessTimeout, run_checked
 from pipeline.artifacts import slugify
 from pipeline.sideplot_build import sideplot_dirs
 from pipeline.sideplot_planner import _detect_genre
@@ -63,12 +63,18 @@ def _attempts(cmd: list[str], part: int, retries: int, providers: str) -> Path:
     if providers:
         env["SIDEPLOT_SEARCH_PROVIDERS"] = providers
     for attempt in range(1, retries + 1):
-        run = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        try:
+            run = run_checked(cmd, env=env, timeout_s=3600, label="sideplot series")
+        except (SubprocessFailed, SubprocessTimeout) as error:
+            # A non-zero exit or a timeout is one failed attempt; retry, and raise after the last one.
+            tail = error.stderr_tail.splitlines()
+            print(f"part {part:02d}: attempt {attempt}/{retries} failed: {(tail or ['no output'])[-1][:160]}", flush=True)
+            continue
         lines = [line.strip() for line in run.stdout.splitlines() if line.strip()]
         out = Path(lines[-1]) if lines else None
-        if run.returncode == 0 and out and (out / "master.mp4").is_file():
+        if out and (out / "master.mp4").is_file():
             return out
-        print(f"part {part:02d}: attempt {attempt}/{retries} failed: {(lines or run.stderr.splitlines() or ['no output'])[-1][:160]}", flush=True)
+        print(f"part {part:02d}: attempt {attempt}/{retries} failed: {(lines or run.stderr_tail.splitlines() or ['no output'])[-1][:160]}", flush=True)
     raise RuntimeError(f"part {part:02d} failed after {retries} attempts")
 
 

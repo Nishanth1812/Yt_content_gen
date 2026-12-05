@@ -13,6 +13,8 @@ advances.
 
 from __future__ import annotations
 
+import pytest
+
 import shutil
 import subprocess
 import tempfile
@@ -320,6 +322,8 @@ class TestFonts(unittest.TestCase):
     def test_caption_family_is_montserrat(self):
         self.assertEqual(font_family_name(get_theme("default").caption), "Montserrat")
 
+    @pytest.mark.media
+    @pytest.mark.skipif(not (Path(__file__).resolve().parents[1] / "assets/fonts").exists() or not list((Path(__file__).resolve().parents[1] / "assets/fonts").glob("*Montserrat*")), reason="Montserrat fonts are unavailable; run scripts/fetch_fonts.py")
     def test_resolve_font_finds_a_real_file(self):
         path = resolve_font("Montserrat ExtraBold")
         self.assertIsNotNone(path)

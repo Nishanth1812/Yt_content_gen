@@ -10,12 +10,15 @@ from __future__ import annotations
 import ipaddress
 import json
 import socket
+import tempfile
 import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+from core.subprocess_runner import RunResult, SubprocessFailed, SubprocessTimeout, run_checked
 
 MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024
 MAX_REDIRECTS = 6
@@ -24,22 +27,32 @@ DOWNLOAD_TIMEOUT_SECONDS = 30
 DOWNLOAD_USER_AGENT = "SideplotShorts/1.0 (vertical documentary research pipeline)"
 
 
+def _media_failure(error: SubprocessFailed | SubprocessTimeout) -> RuntimeError:
+    """HEAD's exception contract: callers catch RuntimeError("Command failed (...)")."""
+    code = error.returncode if isinstance(error, SubprocessFailed) else "timeout"
+    return RuntimeError(f"Command failed ({code}) [{error.label}]: {error.stderr_tail[-1600:]}")
+
+
 def run_command(command: list[str], *, timeout: int = 600) -> subprocess.CompletedProcess[str]:
-    """Run a media command and surface its tail output on failure."""
-    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
-    if result.returncode:
-        detail = (result.stderr or result.stdout)[-1600:]
-        raise RuntimeError(f"Command failed ({result.returncode}): {detail}")
-    return result
+    """Run a bounded media command; failures raise RuntimeError with the stderr tail."""
+    try:
+        result = run_checked(command, timeout_s=timeout, label="media command")
+    except (SubprocessFailed, SubprocessTimeout) as exc:
+        raise _media_failure(exc) from exc
+    return subprocess.CompletedProcess(command, result.returncode, result.stdout, result.stderr_tail)
 
 
 def run_command_bytes(command: list[str], *, timeout: int = 600) -> bytes:
-    """Run a media command that writes binary output to stdout."""
-    result = subprocess.run(command, capture_output=True, timeout=timeout, check=False)
-    if result.returncode:
-        detail = (result.stderr or b"")[-1600:].decode("utf-8", "ignore")
-        raise RuntimeError(f"Command failed ({result.returncode}): {detail}")
-    return result.stdout
+    """Capture binary ffmpeg output in a temporary file."""
+    if not command or command[-1] not in ("-", "pipe:1"):
+        raise ValueError("binary media command must write to stdout")
+    with tempfile.TemporaryDirectory() as temp_dir:
+        output = Path(temp_dir) / "output"
+        try:
+            run_checked([*command[:-1], str(output)], timeout_s=timeout, label="binary media command")
+        except (SubprocessFailed, SubprocessTimeout) as exc:
+            raise _media_failure(exc) from exc
+        return output.read_bytes()
 
 
 def probe_media(path: str | Path) -> dict[str, Any]:

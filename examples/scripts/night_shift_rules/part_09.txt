@@ -4,17 +4,11 @@ VISUAL: security camera monitors dark room
 VOICE: At 5:41 AM, I looked.
 VISUAL: man looking at monitor night
 
-VOICE: A man in a booth. My jacket. My face. Smiling up at the camera.
-VISUAL: security camera footage man booth|man smiling dark camera
+VOICE: On the monitor, a man wore my jacket and smiled at the camera.
+VISUAL: security camera footage man booth, man smiling at camera
 
-VOICE: I threw my jacket over the screen. The speaker crackled, in my voice.
-VISUAL: jacket covering monitor screen|speaker close up
+VOICE: I covered the screen. The speaker crackled in my voice.
+VISUAL: jacket covering monitor screen, speaker close up
 
-VOICE: "Rule ten isn't blank."
+VOICE: Rule ten isn't blank.
 VISUAL: flashlight beam dark concrete wall
-
-VOICE: It wasn't. Whoever sees six AM writes the next rule.
-VISUAL: hand gripping marker close up dark
-
-VOICE: 5:58.
-VISUAL: wall clock early morning close up
