@@ -879,7 +879,12 @@ class BriefNarrationTests(unittest.TestCase):
     def test_brief_preflight_checks_the_selected_provider_key(self):
         with patch.dict(
             os.environ,
-            {"ELEVENLABS_API_KEY": "", "PEXELS_API_KEY": "p", "NVIDIA_API_KEY": "n"},
+            {
+                "ELEVENLABS_API_KEY": "",
+                "OPENROUTER_API_KEY": "o",
+                "PEXELS_API_KEY": "p",
+                "NVIDIA_API_KEY": "n",
+            },
             clear=False,
         ), patch("pipeline.brief_runner.shutil.which", return_value="/ffmpeg"):
             with self.assertRaisesRegex(RuntimeError, "ELEVENLABS_API_KEY"):
