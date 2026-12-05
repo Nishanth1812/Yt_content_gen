@@ -484,7 +484,8 @@ def test_cli_reports_a_qa_refused_upload_clearly_and_exits_nonzero(tmp_path, cap
     package.write_text("{}", encoding="utf-8")
     work = tmp_path / "work"
     work.mkdir()
-    with patch.object(cli, "planning_cues", return_value=SimpleNamespace(guidance="none")), \
+    with patch.object(cli, "refresh_planning_report", return_value={"withCurves": 6, "requested": 8}), \
+            patch.object(cli, "planning_cues", return_value=SimpleNamespace(guidance="none")), \
             patch.object(cli, "run_sideplot", return_value=work), \
             patch.object(cli, "publish_upload", side_effect=PublishBlocked("build status 'TEST_ONLY_RENDER'")):
         code = cli.main(["--package", str(package), "--publish"])

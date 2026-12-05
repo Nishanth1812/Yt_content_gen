@@ -352,7 +352,11 @@ def run_clips(options: RunOptions) -> RunSummary:
         )
     working_root, videos_root = _roots(options)
     videos_root.mkdir(parents=True, exist_ok=True)
-    lock_path = videos_root / "clips.lock"
+    working_root.mkdir(parents=True, exist_ok=True)
+    # The channel lock belongs to the work tree, never the delivery folder: a
+    # native POSIX lock keeps its pathname after release, so a lock in the
+    # export root would leave a stray file beside the finished Video_N folders.
+    lock_path = working_root / "clips.lock"
     try:
         with FileLock(str(lock_path), timeout=CHANNEL_LOCK_TIMEOUT_SECONDS):
             return _run_locked(options, working_root, videos_root)

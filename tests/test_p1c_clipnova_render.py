@@ -55,6 +55,8 @@ def test_render_failure_never_returns_source(monkeypatch, tmp_path):
     clip.resize.return_value = clip
     clip.fl_image.return_value = clip
     clip.crop.return_value = clip
+    clip.set_position.return_value = clip
+    clip.set_duration.return_value = clip
     clip.__enter__.return_value = clip
     composite = MagicMock()
     composite.write_videofile.side_effect = RuntimeError('encode failed')

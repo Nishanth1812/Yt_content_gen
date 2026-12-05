@@ -1102,7 +1102,14 @@ def _write_ass(
     # sign-off above y=1250 on the reference frame, scaling with frame height.
     scale = profile.height / _REFERENCE_HEIGHT
     hook_margin_v = round(_SAFE_TOP_Y * scale)
-    cta_margin_v = round((profile.height - _SAFE_BOTTOM_Y) * scale)
+    # The caption style bottom-anchors its band at caption_margin_v, so the
+    # sign-off must end at or above that band's top: at full overlay size a
+    # bottom-aligned card would otherwise overlap the caption strip now that
+    # captions sit just above the platform UI. It still never drops below the
+    # bottom safe line, so the CTA band always clears the caption band.
+    caption_band_top = profile.height - profile.caption_margin_v - profile.caption_size
+    cta_bottom_y = min(round(_SAFE_BOTTOM_Y * scale), caption_band_top)
+    cta_margin_v = round(profile.height - cta_bottom_y)
     styles = [
         f"Style: Caption,{profile.caption_font},{profile.caption_size},{profile.caption_primary},&H000000FF,"
         f"{profile.caption_outline},&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,180,180,{profile.caption_margin_v},1",
@@ -1112,10 +1119,10 @@ def _write_ass(
         f"{profile.overlay_outline},&H00000000,1,0,0,0,100,100,0,0,1,2,1,5,90,90,{margins['center']},1",
         f"Style: OverlayBottom,{profile.overlay_font},{profile.overlay_size},{profile.overlay_primary},&H000000FF,"
         f"{profile.overlay_outline},&H00000000,1,0,0,0,100,100,0,0,1,2,1,2,90,90,{margins['bottom']},1",
-        # Full readable size, bottom-aligned above the platform UI strip
-        # (baseline y<=1250 on the reference frame). At this size the sign-off
-        # still clears the caption band by >300px and never shares a region with
-        # the top hook; it appears only after the last spoken word.
+        # Full readable size, bottom-aligned in the lower safe band (baseline
+        # y<=1250 on the reference frame) and entirely above the caption band.
+        # At this size the sign-off never shares a region with the top hook and
+        # appears only after the last spoken word.
         f"Style: CTA,{profile.overlay_font},{cta_size},{profile.overlay_primary},&H000000FF,"
         f"{profile.overlay_outline},&H00000000,1,0,0,0,100,100,0,0,1,2,1,2,90,90,{cta_margin_v},1",
     ]

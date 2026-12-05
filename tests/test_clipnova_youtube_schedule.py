@@ -82,9 +82,19 @@ class IsolationTests(unittest.TestCase):
         self.assertTrue(clip.DEFAULT_STATE_PATH.name.startswith(".clipnova_"))
         self.assertNotEqual(clip.DEFAULT_TOKEN_PATH, sched.DEFAULT_TOKEN_PATH)
         self.assertNotEqual(clip.DEFAULT_STATE_PATH, sched.DEFAULT_STATE_PATH)
-        self.assertEqual(clip.EXPECT_CHANNEL, "ClipNova")
+        self.assertEqual(clip.EXPECT_CHANNEL, "Clip Nova")
         self.assertEqual(clip.DEFAULT_CLIENT_SECRET.name, clip.CLIENT_SECRET_FILENAME)
-        self.assertEqual(clip.SCOPES, sched.SCOPES)
+        # ClipNova owns a wider grant (force-ssl is needed for videos.update), so
+        # its scopes must be a strict superset of the narrower Sideplot scopes.
+        self.assertEqual(
+            set(clip.SCOPES),
+            {
+                "https://www.googleapis.com/auth/youtube.upload",
+                "https://www.googleapis.com/auth/youtube.readonly",
+                "https://www.googleapis.com/auth/youtube.force-ssl",
+            },
+        )
+        self.assertTrue(set(sched.SCOPES) < set(clip.SCOPES))
 
     def test_sideplot_defaults_are_unchanged(self):
         self.assertEqual(sched.DEFAULT_TOKEN_PATH.name, ".sideplot_youtube_schedule_token.json")
@@ -210,12 +220,12 @@ class ChannelGuardTests(unittest.TestCase):
 
     def test_exact_channel_id_override(self):
         clip.verify_clipnova_channel(
-            FakeYouTube(channel_title="ClipNova", channel_id="UC-clipnova"),
+            FakeYouTube(channel_title="Clip Nova", channel_id="UC-clipnova"),
             expect_id="UC-clipnova",
         )
         with self.assertRaises(ScheduleError):
             clip.verify_clipnova_channel(
-                FakeYouTube(channel_title="ClipNova", channel_id="UC-clipnova"),
+                FakeYouTube(channel_title="Clip Nova", channel_id="UC-clipnova"),
                 expect_id="UC-other",
             )
 
@@ -278,7 +288,7 @@ class ScheduleFlowTests(unittest.TestCase):
         )
 
     def _fake(self, **kwargs):
-        kwargs.setdefault("channel_title", "ClipNova")
+        kwargs.setdefault("channel_title", "Clip Nova")
         kwargs.setdefault("channel_id", "UC-clipnova")
         return FakeYouTube(**kwargs)
 
@@ -294,7 +304,7 @@ class ScheduleFlowTests(unittest.TestCase):
         result = self._run(youtube=fake, cover=True, work_report=self.qa)
         self.assertEqual(result["status"], "scheduled")
         self.assertEqual(result["video_id"], "VID123abc")
-        self.assertEqual(result["channel"]["title"], "ClipNova")
+        self.assertEqual(result["channel"]["title"], "Clip Nova")
 
         body = fake._videos.last_body
         self.assertEqual(body["status"]["privacyStatus"], "private")
@@ -310,7 +320,7 @@ class ScheduleFlowTests(unittest.TestCase):
         record = _state_for(self.state, self.folder)
         self.assertEqual(record["status"], "completed")
         self.assertEqual(record["video_id"], "VID123abc")
-        self.assertEqual(record["channel"]["title"], "ClipNova")
+        self.assertEqual(record["channel"]["title"], "Clip Nova")
 
     def test_sideplot_channel_is_refused_before_upload(self):
         fake = FakeYouTube(channel_title="Sideplot", channel_id="UC-sideplot")

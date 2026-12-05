@@ -540,7 +540,8 @@ class CliPublishTests(unittest.TestCase):
                 "--videos-root",
                 str(videos),
             ]
-            with patch.object(cli, "build_from_script", return_value=result), patch.object(
+            with patch.object(cli, "refresh_planning_report", return_value={"withCurves": 6, "requested": 8}), patch.object(
+                cli, "build_from_script", return_value=result), patch.object(
                 cli, "planning_cues", return_value=SimpleNamespace(guidance="")
             ):
                 code = cli.main(argv)

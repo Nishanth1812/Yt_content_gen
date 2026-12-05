@@ -26,7 +26,7 @@ def preserve_sideplot_attribute():
 def test_startup_displays_export_roots(monkeypatch, tmp_path, capsys, explicit, preserve_sideplot_attribute):
     monkeypatch.setenv('YT_OUTPUT_ROOT', str(tmp_path / 'export root'))
     modules = {
-        'backend.youtube_analytics': {'refresh_planning_report': lambda: None},
+        'backend.youtube_analytics': {'refresh_planning_report': lambda: {"withCurves": 6, "requested": 8}},
         'pipeline.sideplot_build': {'build_from_script': lambda *a, **kw: None},
         'pipeline.sideplot_feedback': {'planning_cues': lambda: SimpleNamespace(guidance='ready')},
         'pipeline.sideplot_runner': {'run_sideplot': lambda *a, **kw: tmp_path / 'run'},

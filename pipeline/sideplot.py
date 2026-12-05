@@ -9,7 +9,7 @@ from pathlib import Path
 
 from backend.youtube_analytics import refresh_planning_report
 from pipeline.qa.gates import PublishBlocked
-from pipeline.sideplot_build import build_from_script, load_approved_script
+from pipeline.sideplot_build import build_from_script
 from pipeline.sideplot_feedback import planning_cues
 from pipeline.sideplot_runner import run_sideplot
 from pipeline.sideplot_upload import publish_upload
@@ -107,7 +107,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.videos_root is not None:
         print(f"Sideplot export directory: {args.videos_root}")
     try:
-        script_path = load_approved_script(args.approved_script) if args.approved_script else args.script
+        script_path = args.script
+        if args.approved_script:
+            from pipeline.sideplot_build import load_approved_script
+
+            script_path = load_approved_script(args.approved_script)
         if args.package:
             if args.fiction or args.factual:
                 parser.error("--fiction/--factual apply to --script builds; a package already carries its own copy")

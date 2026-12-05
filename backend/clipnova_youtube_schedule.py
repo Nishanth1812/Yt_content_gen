@@ -16,7 +16,7 @@ ClipNova are implemented here:
   load/refresh/build path, so a Sideplot token never silently supplies the
   authorization for this channel.
 * **Strict ClipNova channel guard.** Before any upload the authorized token
-  must belong to a channel titled exactly ``ClipNova`` (case-insensitive), or
+  must belong to a channel titled exactly ``Clip Nova`` (case-insensitive), or
   to the exact id given by ``--expect-channel-id``. A Sideplot token/channel
   is refused before ``videos.insert`` is called.
 * **ClipNova QA.** The pipeline only exports a folder after its QA gate has
@@ -258,7 +258,7 @@ def verify_clipnova_channel(
         message = str(exc).replace(
             "official Sideplot Brand channel", f"official {expect_name} channel"
         )
-        raise ScheduleError(message) from exc
+        raise ScheduleError(f"ClipNova channel guard: {message}") from exc
     return channel
 
 

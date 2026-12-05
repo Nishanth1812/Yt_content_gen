@@ -9,6 +9,7 @@ blind retry, no duplicate upload.
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import unittest
@@ -394,6 +395,10 @@ class ScheduleFlowTests(unittest.TestCase):
         self.token = self.root / "token.json"
 
     def tearDown(self):
+        # The publish queue's sqlite connections are released by the cyclic GC;
+        # on Windows the queue DB file stays locked until then, which breaks the
+        # temporary-directory cleanup. Collect first, then clean up.
+        gc.collect()
         self.tmp.cleanup()
 
     def _run(self, *, youtube=None, execute=True, publish_at=FUTURE, cover=False,
@@ -772,6 +777,7 @@ class DailySchedulingTests(unittest.TestCase):
                 "--work-report", str(self.qa),
                 "--state-file", str(self.state),
                 "--token-file", str(self.token),
+                "--queue-db", str(self.root / "publish.db"),
             ])
         self.assertEqual(rc, 0)
         self.assertFalse(self.state.exists())

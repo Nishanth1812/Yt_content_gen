@@ -76,6 +76,19 @@ def _child_environment() -> dict[str, str]:
     return env
 
 
+def _remotion_root() -> Path:
+    """The checked-in Remotion project whose locally installed CLI may run."""
+    return Path(__file__).resolve().parents[2] / "remotion"
+
+
+def _local_cli(remotion_root: Path) -> Path:
+    """The locally installed Remotion CLI, or a fail-closed error when absent."""
+    cli = remotion_root / "node_modules" / "@remotion" / "cli" / "remotion-cli.js"
+    if not cli.is_file():
+        raise RemotionRenderError("local Remotion CLI is not installed; run npm ci in remotion/")
+    return cli
+
+
 def render_remotion(
     operation: Literal["still", "preview"],
     *,
@@ -109,11 +122,8 @@ def render_remotion(
     output.parent.mkdir(parents=True, exist_ok=True)
     output = _inside_workspace(output, root, allow_missing=True)
 
-    repo_root = Path(__file__).resolve().parents[2]
-    remotion_root = repo_root / "remotion"
-    cli = remotion_root / "node_modules" / "@remotion" / "cli" / "remotion-cli.js"
-    if not cli.is_file():
-        raise RemotionRenderError("local Remotion CLI is not installed; run npm ci in remotion/")
+    remotion_root = _remotion_root()
+    cli = _local_cli(remotion_root)
     node = shutil.which("node")
     if not node:
         raise RemotionRenderError("Node.js is not available on PATH")

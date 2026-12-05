@@ -1057,7 +1057,6 @@ def _schedule_video_with_queue(
         spec.description, spec.tags, spec.publish_at_utc,
         approval_digest(spec, report),
     )
-    queue = PublishQueue(queue_db)
     if not execute:
         print("DRY RUN - nothing was added to the publish queue or uploaded. Re-run with --execute to proceed.\n")
         for line in summary_lines:
@@ -1068,6 +1067,9 @@ def _schedule_video_with_queue(
             "queue_db": str(queue_db),
         }
 
+    # Construct the queue only for real runs: a dry run must not create the
+    # SQLite file or take a write handle on the shared queue.
+    queue = PublishQueue(queue_db)
     try:
         job_id = queue.enqueue(spec, run_dir)
     except Exception as exc:
@@ -1219,41 +1221,6 @@ def schedule_video(
 
     master_sha256 = sha256_file(master)
 
-    if queue_db is not None:
-        return _schedule_video_with_queue(
-            folder=folder,
-            master=master,
-            master_sha256=master_sha256,
-            cover_path=cover_path,
-            snippet=snippet,
-            publish_at_dt=publish_at_dt,
-            publish_at_rfc3339=publish_at_rfc3339,
-            work_report=Path(work_report),
-            queue_db=Path(queue_db),
-            state_file=Path(state_file),
-            execute=execute,
-            cover=cover,
-            expect_channel=expect_channel,
-            expect_channel_id=expect_channel_id,
-            category_id=category_id,
-            token_file=Path(token_file),
-            youtube=youtube,
-            now=now,
-            summary_lines=[
-                f"folder:            {folder}",
-                f"master:            {master} ({master.stat().st_size} bytes, sha256 {master_sha256[:12]}…)",
-                f"title:             {snippet['title']}",
-                f"description:       {len(snippet['description'])} chars (verbatim, rights disclosures preserved)",
-                f"tags:              {len(', '.join(snippet['tags']))} chars",
-                f"publish at:        {publish_at_rfc3339} (UTC)",
-                "privacy:           private (auto-publishes at publishAt)",
-                f"category:          {category_id}",
-                f"expected channel:  {expect_channel!r}" + (f" (id {expect_channel_id!r})" if expect_channel_id else ""),
-                *qa_lines,
-                f"queue database:    {queue_db}",
-            ],
-        )
-
     state_file = Path(state_file)
     lock = _state_lock(state_file)
     try:
@@ -1279,6 +1246,9 @@ def schedule_video(
             # An omitted slot means "use the scheduled slot for this same
             # completed file" on reruns, even after its publish time passed.
             publish_at_rfc3339 = str(existing["publish_at"])
+            publish_at_dt = _parse_aware_datetime(
+                publish_at_rfc3339, what="state publish_at"
+            )
             auto_slot = False
             noop = dict(existing)
         elif publish_at is None:
@@ -1295,6 +1265,42 @@ def schedule_video(
             auto_slot = False
             publish_at_rfc3339 = format_publish_at(publish_at_dt)
             noop = _check_existing_record(existing, master_sha256, publish_at_rfc3339)
+
+        if queue_db is not None:
+            return _schedule_video_with_queue(
+                folder=folder,
+                master=master,
+                master_sha256=master_sha256,
+                cover_path=cover_path,
+                snippet=snippet,
+                publish_at_dt=publish_at_dt,
+                publish_at_rfc3339=publish_at_rfc3339,
+                work_report=Path(work_report),
+                queue_db=Path(queue_db),
+                state_file=Path(state_file),
+                execute=execute,
+                cover=cover,
+                expect_channel=expect_channel,
+                expect_channel_id=expect_channel_id,
+                category_id=category_id,
+                token_file=Path(token_file),
+                youtube=youtube,
+                now=now,
+                summary_lines=[
+                    f"folder:            {folder}",
+                    f"master:            {master} ({master.stat().st_size} bytes, sha256 {master_sha256[:12]}…)",
+                    f"title:             {snippet['title']}",
+                    f"description:       {len(snippet['description'])} chars (verbatim, rights disclosures preserved)",
+                    f"tags:              {len(', '.join(snippet['tags']))} chars",
+                    f"publish at:        {publish_at_rfc3339} (UTC)",
+                    "privacy:           private (auto-publishes at publishAt)",
+                    f"category:          {category_id}",
+                    f"expected channel:  {expect_channel!r}" + (f" (id {expect_channel_id!r})" if expect_channel_id else ""),
+                    *qa_lines,
+                    f"queue database:    {queue_db}",
+                ],
+            )
+
         if noop is not None:
             result = {
                 "status": "already_completed",

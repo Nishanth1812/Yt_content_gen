@@ -314,7 +314,10 @@ class ClipsRunnerTests(unittest.TestCase):
         self.assertEqual(set(os.listdir(self.videos_root)), {"Video_2"})
 
     def test_concurrent_invocation_is_blocked(self):
-        lock_path = self.videos_root / "clips.lock"
+        # The channel lock lives in the work tree, so the export root stays a
+        # clean list of finished video folders on every platform.
+        lock_path = self.working_root / "clips.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(str(lock_path), timeout=1):
             with patch.object(runner, "CHANNEL_LOCK_TIMEOUT_SECONDS", 0.2):
                 with self.assertRaises(RuntimeError):

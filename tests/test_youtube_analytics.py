@@ -71,7 +71,8 @@ class AnalyticsReportTests(unittest.TestCase):
         output = StringIO()
         with patch("pipeline.sideplot.planning_cues", return_value=SimpleNamespace(guidance="Use the opening as a review point.")) as cues, \
              patch("pipeline.sideplot.refresh_planning_report", return_value={"withCurves": 6, "requested": 8}) as refresh, \
-             patch("pipeline.sideplot.run_sideplot", return_value="work") as run, redirect_stdout(output):
+             patch("pipeline.sideplot.run_sideplot", return_value="work") as run, \
+             patch("pipeline.sideplot.publish_upload", return_value="upload"), redirect_stdout(output):
             result = main(["--package", "package.json", "--resume", "20260101_000000_000001"])
 
         self.assertEqual(result, 0)
@@ -89,7 +90,8 @@ class AnalyticsReportTests(unittest.TestCase):
         output = StringIO()
         with patch("pipeline.sideplot.planning_cues", return_value=SimpleNamespace(guidance="Use the opening as a review point.")), \
              patch("pipeline.sideplot.refresh_planning_report", return_value={"withCurves": 6, "requested": 8}) as refresh, \
-             patch("pipeline.sideplot.run_sideplot", return_value="work"), redirect_stdout(output):
+             patch("pipeline.sideplot.run_sideplot", return_value="work"), \
+             patch("pipeline.sideplot.publish_upload", return_value="upload"), redirect_stdout(output):
             result = main(["--package", "package.json", "--refresh-analytics"])
 
         self.assertEqual(result, 0)
@@ -165,7 +167,8 @@ class AnalyticsReportTests(unittest.TestCase):
              patch("pipeline.sideplot.planning_cues",
                    side_effect=lambda: calls.append("cues") or SimpleNamespace(guidance="Use the opening.")), \
              patch("pipeline.sideplot.run_sideplot",
-                   side_effect=lambda *a, **k: calls.append("run") or "work"), redirect_stdout(StringIO()):
+                   side_effect=lambda *a, **k: calls.append("run") or "work"), \
+             patch("pipeline.sideplot.publish_upload", return_value="upload"), redirect_stdout(StringIO()):
             result = main(["--package", "package.json"])
 
         self.assertEqual(result, 0)

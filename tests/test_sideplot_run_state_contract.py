@@ -275,6 +275,8 @@ def test_cli_reports_superseded_attempt_without_overwriting_new_state(tmp_path, 
         newer.begin_stage(name)
         state.complete_stage(name, [])
     with patch.object(runner, 'execute_stage', side_effect=supersede), patch(
+        'pipeline.sideplot.refresh_planning_report', return_value={"withCurves": 6, "requested": 8}
+    ), patch(
         'pipeline.sideplot.run_sideplot', side_effect=lambda *a, **kw: _run(tmp_path, _production())
     ), patch('pipeline.sideplot.planning_cues', return_value=unavailable('offline', status='disabled')):
         assert main(['--package', 'unused.json']) == 1
@@ -391,7 +393,7 @@ def test_cli_reports_run_lock_as_nonzero(tmp_path, monkeypatch, capsys):
     with pytest.raises(RuntimeError, match='first failure'):
         _run(tmp_path, _production(), acquire_error=RuntimeError('first failure'))
     work = _work(tmp_path)
-    with run_lock(work), patch('pipeline.sideplot.run_sideplot', side_effect=lambda *a, **kw: _run(tmp_path, _production(), resume_run_id=work.name)), patch('pipeline.sideplot.planning_cues', return_value=unavailable('offline', status='disabled')):
+    with run_lock(work), patch('pipeline.sideplot.refresh_planning_report', return_value={"withCurves": 6, "requested": 8}), patch('pipeline.sideplot.run_sideplot', side_effect=lambda *a, **kw: _run(tmp_path, _production(), resume_run_id=work.name)), patch('pipeline.sideplot.planning_cues', return_value=unavailable('offline', status='disabled')):
         assert main(['--package', 'unused.json']) == 1
     captured = capsys.readouterr()
     assert 'locked' in (captured.out + captured.err).lower()
