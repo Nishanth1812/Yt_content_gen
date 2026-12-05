@@ -461,6 +461,15 @@ def reserve_upload_dir(
             continue
 
 
+def _require_copied(copied: Path, record) -> None:
+    """The uploaded copy must be the QA-verified bytes; a mismatch aborts the upload."""
+    from pipeline.qa.admission import file_matches
+    from pipeline.qa.gates import PublishBlocked
+
+    if not file_matches(copied, record):
+        raise PublishBlocked(f"{copied.name} changed while it was copied for upload")
+
+
 def _load_asset_manifest(run_path: Path) -> list[Mapping[str, Any]] | None:
     """Return the run's ``asset_manifest.json`` records, or ``None`` if absent.
 
@@ -490,6 +499,23 @@ def _load_asset_manifest(run_path: Path) -> list[Mapping[str, Any]] | None:
     return [asset for asset in assets if isinstance(asset, Mapping)]
 
 
+def _require_ready_build(run_path: Path) -> None:
+    """Refuse unless ``build_report.json`` says the run finished READY_FOR_REVIEW.
+
+    TEST_ONLY_RENDER, FAILED_QA and FAILED_STAGE runs are reviewable but never
+    uploadable, even when their QA report happens to read clean.
+    """
+    from pipeline.qa.gates import PublishBlocked
+
+    path = run_path / "build_report.json"
+    try:
+        status = json.loads(path.read_text(encoding="utf-8")).get("status")
+    except (OSError, ValueError, AttributeError) as error:
+        raise PublishBlocked("build report missing or unreadable; the run did not finish") from error
+    if status != "READY_FOR_REVIEW":
+        raise PublishBlocked(f"build status is {status!r}, not READY_FOR_REVIEW")
+
+
 def publish_upload(
     run_dir: str | Path,
     videos_root: str | Path | None = None,
@@ -503,12 +529,12 @@ def publish_upload(
     is supplied) ``metadata.json``. When ``asset_manifest.json`` is present its
     recorded asset credits are carried into ``metadata.txt``; when it is absent
     the upload keeps the research-source credits only. ``videos_root`` defaults
-    to the configured Sideplot videos directory (``Content/Sideplot/Videos``).
+    to the Sideplot channel export directory.
 
     Returns the created folder. On any failure the just-reserved folder is
     removed and the error is re-raised; no existing folder is ever touched.
     """
-    from pipeline.sideplot_build import sideplot_dirs
+    from core.paths import channel_export_dir
 
     run_path = Path(run_dir)
     master = run_path / "master.mp4"
@@ -518,19 +544,35 @@ def publish_upload(
     if not cover.is_file():
         raise FileNotFoundError(f"cover.jpg not found in {run_path}")
 
+    # Queue admission, independent of strict QA: the build must have finished
+    # as READY_FOR_REVIEW, and the QA report must be present, readable,
+    # non-blocking, and must match master.mp4's exact bytes.
+    from pipeline.qa.admission import deliverable_record, require_admission, require_deliverable
+
+    _require_ready_build(run_path)
+    require_admission(run_path, master)
+    # Every file the upload ships or builds from is re-checked against its QA record before it is read or copied.
+    master_record = require_deliverable(run_path, "master.mp4", master)
+    cover_record = require_deliverable(run_path, "cover.jpg", cover)
     if metadata is None:
         metadata_path = run_path / "metadata.json"
         if not metadata_path.is_file():
             raise FileNotFoundError(f"metadata.json not found in {run_path}")
+        require_deliverable(run_path, "metadata.json", metadata_path)
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    manifest_path = run_path / "asset_manifest.json"
+    if manifest_path.is_file() or deliverable_record(run_path, "asset_manifest.json") is not None:
+        require_deliverable(run_path, "asset_manifest.json", manifest_path)
 
     assets = _load_asset_manifest(run_path)
 
-    root = Path(videos_root) if videos_root is not None else sideplot_dirs()["videos"]
+    root = Path(videos_root) if videos_root is not None else channel_export_dir("Sideplot")
     upload = reserve_upload_dir(root, prefix=prefix)
     try:
         shutil.copy2(master, upload / "master.mp4")
+        _require_copied(upload / "master.mp4", master_record)
         shutil.copy2(cover, upload / "cover.jpg")
+        _require_copied(upload / "cover.jpg", cover_record)
         atomic_write_text(upload / "metadata.txt", build_metadata_txt(metadata, assets=assets))
     except Exception:
         # Remove only the folder this call reserved; never delete user data.

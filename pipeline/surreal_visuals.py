@@ -15,7 +15,6 @@ from __future__ import annotations
 import hashlib
 import math
 import shutil
-import subprocess
 import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
@@ -24,6 +23,7 @@ from typing import Any, Iterable, Sequence
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from core.subprocess_runner import run_checked
 
 
 DEFAULT_SIZE = (540, 960)
@@ -1294,18 +1294,13 @@ def assemble_surreal_video(
         str(output),
     ]
     try:
-        completed = subprocess.run(
+        # Raises SubprocessFailed (non-zero exit) or SubprocessTimeout; both carry stderr_tail.
+        run_checked(
             command,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=900,
+            timeout_s=900, label="surreal assembly",
             cwd=str(workdir) if workdir is not None else None,
         )
     finally:
         if workdir is not None:
             shutil.rmtree(workdir, ignore_errors=True)
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "FFmpeg failed")[-2000:]
-        raise RuntimeError(f"Surreal FFmpeg assembly failed: {detail}")
     return str(output)

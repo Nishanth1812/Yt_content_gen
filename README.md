@@ -14,8 +14,20 @@ All lines are **generate-only by default**: nothing is uploaded unless an
 explicit opt-in path is invoked (for example Sideplot's `--publish` copies files
 to a local upload folder; the backend scheduler is a separate, opt-in module).
 
-The default workspace is `H:\Personal\Yt videos\Content`; override it with the
-`CONTENT_ROOT` environment variable.
+The export root defaults to `C:/Yt_Videos` on Windows and `~/Yt_Videos` elsewhere; set `YT_OUTPUT_ROOT` to override it. The workspace defaults to `<output root>/Content` and can be overridden with `CONTENT_ROOT`.
+
+## V2 operator notes
+
+See [V2 migration and current interface status](docs/V2_MIGRATION.md) before
+migrating a workspace or operating the publish queue. Owner-only release checks
+are listed in [V2_RELEASE_CHECKLIST.md](docs/V2_RELEASE_CHECKLIST.md).
+Run state is managed by `pipeline.run_state` with `schema_version` 2. The
+publish queue uses SQLite; legacy queues import once, and uncertain jobs are
+marked `UNCERTAIN` for owner reconciliation. Owner controls are
+`python -m backend.publish_cli status`, `reconcile`, `pause`, and `resume`.
+ClipNova's opt-in `render_shot_plan` route has not replaced existing MoviePy/
+ffmpeg paths; cut-over to `render_timeline` is not complete. Run the documented
+test suite with pytest; `YT_OUTPUT_ROOT` selects the export root.
 
 ---
 
@@ -33,26 +45,30 @@ The default workspace is `H:\Personal\Yt videos\Content`; override it with the
   `PEXELS_API_KEY` (stock visuals), `YOUTUBE_API_KEY` / Twitch credentials
   (ClipNova auto-fetch). Missing optional keys degrade to documented fallbacks.
 
-Install from `pyproject.toml` (setuptools backend, package discovery limited to
-`core*`, `pipeline*`, `backend*`):
+Install from the committed lockfile with [uv](https://docs.astral.sh/uv/). The
+`test` extra provides pytest and audio analysis dependencies; the `media` extra
+adds local speech synthesis, transcription and voice embedding models.
 
-```powershell
-# With uv (uv.lock is committed):
-uv sync
+On Linux, for the lightweight test environment:
 
-# Or into the repo's conventional virtual environment:
-python -m venv .venv-impl
-.\.venv-impl\Scripts\python.exe -m pip install -e .
+```bash
+uv sync --locked --extra test
+uv run --locked python scripts/fetch_fonts.py
+uv run --locked python -m pytest -m "not ffmpeg and not windows and not network"
 ```
 
-The repo consistently invokes the implementation interpreter as
-`.venv-impl\Scripts\python.exe`. One refresh is needed after pulling renderer
-changes:
+Install FFmpeg and ffprobe on PATH for media tests, and fetch the project fonts
+using the command above. On Windows, install the full media environment:
 
 ```powershell
-.\.venv-impl\Scripts\python.exe -m pip install "moviepy>=1.0.3,<2.0"
-# or: uv pip install --python .venv-impl\Scripts\python.exe --upgrade "moviepy>=1.0.3,<2.0"
+uv sync --locked --extra test --extra media
+uv run --locked python scripts/fetch_fonts.py
 ```
+
+To roll back to the previous dependency configuration, restore `pyproject.toml`
+and `uv.lock` from the revision immediately before this change, then recreate
+the environment from those files. Existing output roots (`YT_OUTPUT_ROOT` and
+`CONTENT_ROOT`) are independent of the installation and need not change.
 
 ---
 
@@ -353,3 +369,7 @@ valid/invalid manifests and total video bytes.
   [docs/youtube-analytics.md](docs/youtube-analytics.md) — focused operating notes.
 - `docs/research/` and `docs/superpowers/plans/` — research and the measured
   2026-10 pipeline-overhaul record.
+
+### Offline CI and media smoke
+
+Install with `uv sync --locked --extra test`, then run `uv run python -m pytest -q -m "not ffmpeg and not windows and not network" -rs`. The `ffmpeg`, `windows`, and `network` markers identify environment-dependent tests. CI deselects the documented nodes in `ci/known_failures.txt` and runs them separately for visibility. Run `uv run python scripts/smoke_media.py` with ffmpeg and ffprobe on PATH for a disposable synthetic media check.

@@ -29,7 +29,9 @@ Usage::
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -37,6 +39,8 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+
+from pipeline.qa.gates import GateContext, GateResult, Status
 
 __all__ = [
     "ALL_FRUITS",
@@ -814,7 +818,7 @@ def _motion_check(frames: list[tuple[float, np.ndarray]], error: str | None) -> 
 # ---------------------------------------------------------------------------
 
 
-def check_final_video(run_dir: str | Path, archetype_name: str) -> dict:
+def check_final_video(run_dir: str | Path, archetype_name: str, *, video_path: Path | None = None, raise_errors: bool = False) -> dict:
     """Run the content QA gates over one finished fruit video.
 
     Returns ``{"passed": bool, "checks": [{"name", "passed", "detail"}, ...]}``.
@@ -823,7 +827,7 @@ def check_final_video(run_dir: str | Path, archetype_name: str) -> dict:
     """
     run_path = Path(run_dir)
     fruit = archetype_fruit(archetype_name)
-    video_path = _find_video(run_path)
+    video_path = Path(video_path) if video_path is not None else _find_video(run_path)
 
     checks: list[dict] = [_text_check(run_path, archetype_name, fruit)]
 
@@ -849,6 +853,8 @@ def check_final_video(run_dir: str | Path, archetype_name: str) -> dict:
                 probe["duration"],
             )
         except Exception as exc:  # pragma: no cover - defensive: never crash the gate
+            if raise_errors:
+                raise
             sample_error = f"frame sampling failed: {exc!r}"
         if not frames and sample_error is None:
             sample_error = "no frames could be decoded"
@@ -865,6 +871,8 @@ def check_final_video(run_dir: str | Path, archetype_name: str) -> dict:
         try:
             result = factory()
         except Exception as exc:  # pragma: no cover - defensive: fail loud on internal errors
+            if raise_errors:
+                raise
             internal_errors.append(f"{label}: {exc!r}")
             result = None
         if result is not None:
@@ -885,6 +893,78 @@ def check_final_video(run_dir: str | Path, archetype_name: str) -> dict:
         "run_dir": str(run_path),
         "video": str(video_path) if video_path is not None else None,
     }
+
+
+def _freeze_intervals(video_path: Path) -> list[dict]:
+    """Measure freezes throughout the decoded video using FFmpeg."""
+    ffmpeg = _find_tool("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found")
+    probe = _probe_video(video_path)
+    if not probe or probe.get("error") or not probe.get("duration"):
+        raise RuntimeError("cannot measure video duration")
+    result = subprocess.run([ffmpeg, "-nostdin", "-i", str(video_path), "-vf",
+                             "freezedetect=n=-60dB:d=2", "-an", "-f", "null", "-"],
+                            capture_output=True, text=True, check=True)
+    intervals = []
+    start = None
+    for line in result.stderr.splitlines():
+        match = re.search(r"freeze_(start|end):\s*([0-9.]+)", line)
+        if not match:
+            continue
+        value = float(match.group(2))
+        if match.group(1) == "start":
+            start = value
+        elif start is not None:
+            intervals.append({"start": start, "end": value, "duration": value - start})
+            start = None
+    if start is not None:
+        end = float(probe["duration"])
+        intervals.append({"start": start, "end": end, "duration": end - start})
+    return intervals
+
+
+def content_gate(ctx: GateContext) -> GateResult:
+    """Run content checks on the exact artifact supplied by the caller."""
+    exemptions = ctx.extra.get("intentional_still_intervals", [])
+    if not isinstance(exemptions, list):
+        raise ValueError("intentional_still_intervals must be a list")
+    for exemption in exemptions:
+        if not isinstance(exemption, dict):
+            raise ValueError("intentional still exemption must be an object")
+        start, end, reason = (exemption.get(key) for key in ("start", "end", "reason"))
+        if (any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x)
+                for x in (start, end)) or not 0 <= start < end
+                or not isinstance(reason, str) or not reason.strip()):
+            raise ValueError("intentional still exemption requires 0 <= start < end and a non-empty reason")
+
+    if ctx.video_path is None:
+        raise ValueError("content gate requires video_path")
+    path = Path(ctx.video_path)
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    report = check_final_video(ctx.run_dir, ctx.extra.get("archetype_name", ""),
+                               video_path=path, raise_errors=True)
+    intervals = _freeze_intervals(path)
+    def covered(interval):
+        cursor = interval["start"]
+        for exemption in sorted(exemptions, key=lambda item: item["start"]):
+            if exemption["start"] > cursor:
+                break
+            cursor = max(cursor, exemption["end"])
+            if cursor >= interval["end"]:
+                return True
+        return False
+
+    unexpected = [interval for interval in intervals if not covered(interval)]
+    passed = report["passed"] and not unexpected
+    return GateResult("content", Status.PASS if passed else Status.FAIL,
+                      "content checks passed" if passed else "content checks failed",
+                      {"video_path": str(path), "sha256": digest.hexdigest(),
+                       "checks": report["checks"], "freeze_intervals": intervals,
+                       "intentional_still_intervals": exemptions}, True)
 
 
 # ---------------------------------------------------------------------------

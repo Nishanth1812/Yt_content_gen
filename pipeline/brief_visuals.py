@@ -7,6 +7,7 @@ import os
 import re
 from pathlib import Path
 
+from core.paths import output_root
 from core.config import PipelineConfig
 from pipeline.artifacts import ContentLayout
 from pipeline.video_brief import VideoBrief
@@ -36,7 +37,7 @@ def get_brief_visuals(
         raise RuntimeError("PEXELS_API_KEY is required for automatic stock sourcing")
 
     content_root = getattr(PipelineConfig, "content_root", "") or os.getenv(
-        "CONTENT_ROOT", r"H:\Personal\Yt videos\Content"
+        "CONTENT_ROOT", str(output_root() / "Content")
     )
     manager = AssetManager(str(ContentLayout.from_value(content_root).asset_visuals))
     manager.scan_and_index()

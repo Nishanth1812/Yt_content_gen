@@ -4,6 +4,7 @@ import numpy as np
 from PIL import Image
 from pipeline.effects import create_film_grain, apply_vignette, apply_cinematic_grade
 from pipeline.story_generator import StoryOutput
+from core.subprocess_runner import SubprocessTimeout
 
 if not hasattr(Image, 'ANTIALIAS'):
     Image.ANTIALIAS = Image.LANCZOS
@@ -29,7 +30,9 @@ def assemble_video(
     from core.config import PipelineConfig
     from pipeline.advanced_visual_assembler import (
         TerminalEncodingLogger,
+        attach_requested_audio,
         build_kinetic_subtitle_clips,
+        load_requested_audio,
         run_ffmpeg_with_progress,
     )
 
@@ -47,15 +50,12 @@ def assemble_video(
     print_progress(start_time, "Loading video", total_steps, 1)
     base_clip = VideoFileClip(visual_path)
     
-    # If audio is provided, use its duration
-    if audio_path and os.path.exists(audio_path):
-        try:
-            from moviepy.audio.io.AudioFileClip import AudioFileClip
-            audio_clip = AudioFileClip(audio_path)
-            duration = audio_clip.duration
-            print(f"      Using audio duration: {duration:.1f}s")
-        except Exception as e:
-            print(f"      Warning: Failed to load audio duration: {e}")
+    # Requested narration audio must load; a failure aborts the render.
+    audio_clip = None
+    if audio_path:
+        audio_clip = load_requested_audio(audio_path)
+        duration = audio_clip.duration
+        print(f"      Using audio duration: {duration:.1f}s")
     
     # Loop video if it's shorter than audio duration
     if base_clip.duration < duration:
@@ -141,13 +141,7 @@ def assemble_video(
     final.duration = float(duration)
     final.fps = float(target_fps)
     
-    if audio_path and os.path.exists(audio_path):
-        try:
-            final = final.set_audio(audio_clip)
-        except Exception:
-            pass # audio_clip might not be defined if import failed
-    else:
-        final = final.without_audio()
+    final = attach_requested_audio(final, audio_clip)
     
     from pathlib import Path
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
@@ -205,17 +199,23 @@ def assemble_video(
         else:
             print(f"      Warning: Remux failed, using original")
             if os.path.exists(temp_output):
-                os.rename(temp_output, output_path)
+                os.replace(temp_output, output_path)
+    except SubprocessTimeout as e:
+        # Deadline hit: the child was killed and reaped. The MoviePy encode is complete,
+        # so keep it (only the faststart remux is lost) and say so explicitly.
+        print(f"      Warning: FFmpeg remux timed out after 600s ({e.stderr_tail[-200:]}); using original encoding")
+        if os.path.exists(temp_output):
+            os.replace(temp_output, output_path)
     except Exception as e:
         print(f"      Warning: FFmpeg not available ({e}), using original encoding")
         if os.path.exists(temp_output):
-            os.rename(temp_output, output_path)
+            os.replace(temp_output, output_path)
     
     elapsed_total = time.time() - start_time
     print(f"      Completed in {elapsed_total:.1f}s", flush=True)
     
     base_clip.close()
-    if audio_path and os.path.exists(audio_path):
+    if audio_clip is not None:
         try:
             audio_clip.close()
         except:

@@ -23,10 +23,11 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
+
+from core.subprocess_runner import SubprocessFailed, run_checked
 
 __all__ = [
     "DEFAULT_TARGET_LUFS",
@@ -156,45 +157,19 @@ def _ffprobe_binary() -> str:
     return resolve_ffprobe_binary()
 
 
-def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    """Run a command, capturing text output, raising on failure."""
+def _run(cmd: list[str], label: str = "audio tool"):
+    """Run an audio tool with a bounded deadline; ``label`` names the operation in timeout errors."""
     try:
-        return subprocess.run(
-            cmd,
-            check=True,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except FileNotFoundError as exc:  # pragma: no cover - environment guard
+        return run_checked(cmd, timeout_s=300, label=label)
+    except FileNotFoundError as exc:
         raise RuntimeError(f"Audio tool not found: {cmd[0]}") from exc
-    except subprocess.CalledProcessError as exc:
-        tail = (exc.stderr or exc.stdout or "").strip().splitlines()[-12:]
-        raise RuntimeError(
-            f"ffmpeg failed ({exc.returncode}): " + " | ".join(tail)
-        ) from exc
+    except SubprocessFailed as exc:
+        tail = exc.stderr_tail.strip().splitlines()[-12:]
+        raise RuntimeError(f"ffmpeg failed ({exc.returncode}): " + " | ".join(tail)) from exc
 
 
-def _run_capture_stderr(cmd: list[str]) -> str:
-    """Run ffmpeg, returning stderr even on success (loudnorm prints there)."""
-    try:
-        result = subprocess.run(
-            cmd,
-            check=True,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except FileNotFoundError as exc:  # pragma: no cover - environment guard
-        raise RuntimeError(f"Audio tool not found: {cmd[0]}") from exc
-    except subprocess.CalledProcessError as exc:
-        tail = (exc.stderr or exc.stdout or "").strip().splitlines()[-12:]
-        raise RuntimeError(
-            f"ffmpeg failed ({exc.returncode}): " + " | ".join(tail)
-        ) from exc
-    return result.stderr or ""
+def _run_capture_stderr(cmd: list[str], label: str) -> str:
+    return _run(cmd, label=label).stderr_tail
 
 
 def _atomic_target(dst: Path) -> Path:
@@ -268,7 +243,7 @@ def _probe_duration(path: Path) -> float:
         str(path),
     ]
     try:
-        out = _run(base).stdout.strip()
+        out = _run(base, label="probe duration").stdout.strip()
     except RuntimeError:
         return 0.0
     duration = _to_float(out, 0.0)
@@ -336,7 +311,7 @@ def measure_loudness(path: str | Path) -> LoudnessMeasurement:
         "null",
         "-",
     ]
-    payload = _last_loudnorm_json(_run_capture_stderr(cmd))
+    payload = _last_loudnorm_json(_run_capture_stderr(cmd, "loudnorm measure"))
 
     return LoudnessMeasurement(
         integrated_lufs=_to_float(payload.get("input_i"), SILENT_LUFS),
@@ -394,7 +369,7 @@ def normalize_loudness(
         "null",
         "-",
     ]
-    measured = _last_loudnorm_json(_run_capture_stderr(pass1_cmd))
+    measured = _last_loudnorm_json(_run_capture_stderr(pass1_cmd, "loudnorm pass 1"))
 
     temp = _atomic_target(destination)
     try:
@@ -423,7 +398,7 @@ def normalize_loudness(
             "pcm_s24le",
             str(temp),
         ]
-        pass2_stderr = _run_capture_stderr(cmd)
+        pass2_stderr = _run_capture_stderr(cmd, "loudnorm pass 2")
         try:
             applied = _last_loudnorm_json(pass2_stderr)
         except RuntimeError:
@@ -500,7 +475,7 @@ def build_music_bed(
             "pcm_s24le",
             str(temp),
         ]
-        _run(cmd)
+        _run(cmd, label="build music bed")
         _publish(temp, destination)
     except BaseException:
         _discard(temp)
@@ -560,6 +535,24 @@ def _mix_filter_complex(
         "dropout_transition=0:normalize=0[mix];"
         f"[mix]{FINAL_LIMITER},{OUTPUT_RESAMPLE}[out]"
     )
+
+
+def build_clipnova_mix(source: Path, narration: Path, start_ms: int, end_ms: int) -> list[str]:
+    """Build FFmpeg arguments for highlighted gameplay with speech-driven ducking."""
+    if start_ms < 0 or end_ms <= start_ms:
+        raise ValueError("highlight interval must be non-negative and non-empty")
+    start = start_ms / 1000
+    end = end_ms / 1000
+    graph = (
+        f"[0:a]atrim=start={start:g}:end={end:g},asetpts=PTS-STARTPTS,{BUS_NORMALIZE}[game];"
+        f"[1:a]{BUS_NORMALIZE}[voice];"
+        "[game][voice]sidechaincompress=threshold=0.03:ratio=8:attack=15:"
+        "release=250:knee=2.5:detection=rms:link=average[ducked];"
+        "[ducked][voice]amix=inputs=2:duration=longest:"
+        "dropout_transition=0:normalize=0[mix];"
+        f"[mix]{FINAL_LIMITER},{OUTPUT_RESAMPLE}[out]"
+    )
+    return ["-i", str(source), "-i", str(narration), "-filter_complex", graph, "-map", "[out]"]
 
 
 def mix_master(
@@ -633,7 +626,7 @@ def mix_master(
             "pcm_s24le",
             str(mix_temp),
         ]
-        _run(cmd)
+        _run(cmd, label="master mix")
         mix_duration = _probe_duration(mix_temp)
 
         # Two-pass loudnorm on the MIXED result produces the final master.

@@ -378,7 +378,14 @@ class ScheduleFlowTests(unittest.TestCase):
         self.folder = _make_video_folder(self.root)
         self.qa = _write_work_report(self.root / "build_report.json")
         (self.root / "master.mp4").write_bytes((self.folder / "master.mp4").read_bytes())
+        # One merged file, as the production writer (_SideplotQaReport) produces:
+        # gate-schema fields for require_publishable plus the legacy keys.
         (self.root / "qa_report.json").write_text(json.dumps({
+            "run_id": "fixture", "lane": "Sideplot", "generated_at": "2030-01-01T00:00:00+00:00",
+            "results": [{"gate_id": "render", "status": "PASS", "message": "passed",
+                         "evidence": {"video_path": str((self.folder / "master.mp4").resolve()),
+                                      "video_sha256": sched.sha256_file(self.folder / "master.mp4")},
+                         "blocks_publish": False}],
             "status": "READY_FOR_REVIEW", "summary": {"status": "PASS"}, "errors": [],
             "master_sha256": sched.sha256_file(self.folder / "master.mp4"),
             "production_qa": {"passed": True, "failures": []},
@@ -589,6 +596,7 @@ class ScheduleFlowTests(unittest.TestCase):
                 "--work-report", str(self.qa),
                 "--state-file", str(self.state),
                 "--token-file", str(self.token),
+                "--queue-db", str(self.root / "publish.db"),
             ])
         self.assertEqual(rc, 0)
         self.assertFalse(self.state.exists())
@@ -603,6 +611,7 @@ class ScheduleFlowTests(unittest.TestCase):
                 "--state-file", str(self.state),
                 "--token-file", str(self.token),
                 "--execute",
+                "--queue-db", str(self.root / "publish.db"),
             ])
         self.assertEqual(rc, 2)
 

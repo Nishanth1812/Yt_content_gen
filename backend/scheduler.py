@@ -1,4 +1,5 @@
 import json
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -6,6 +7,9 @@ from pathlib import Path
 class Scheduler:
     def __init__(self, queue_manager, config_file: str = None):
         self.queue_manager = queue_manager
+        self._pause_lock = threading.RLock()
+        self._processing_lock = threading.Lock()
+        self._in_flight = None
         if config_file is None:
             config_file = str(Path(__file__).parent / "scheduler_config.json")
         self.config_file = Path(config_file)
@@ -78,6 +82,21 @@ class Scheduler:
         return count
     
     def process_pending_uploads(self):
+        """Process once; return busy if another processor is running."""
+        if not self._processing_lock.acquire(blocking=False):
+            return "busy"
+        try:
+            return self._process_pending_uploads()
+        finally:
+            self._processing_lock.release()
+
+    def _process_pending_uploads(self):
+        with self._pause_lock:
+            if self.is_paused():
+                return "paused"
+        durable_queue = getattr(self.queue_manager, 'queue', self.queue_manager)
+        if hasattr(durable_queue, 'claim_next'):
+            return self.process_publish_queue_once()
         scheduled_shorts = self.queue_manager.get_scheduled_shorts()
         now = datetime.now()
         
@@ -89,7 +108,15 @@ class Scheduler:
             
             upload_time = datetime.fromisoformat(short['scheduled_upload_time'])
             if upload_time <= now:
-                self._upload_short(short)
+                with self._pause_lock:
+                    if self.is_paused():
+                        return "paused"
+                    self._in_flight = short['id']
+                try:
+                    self._upload_short(short)
+                finally:
+                    with self._pause_lock:
+                        self._in_flight = None
     
     def _upload_short(self, short: dict):
         from backend.youtube_uploader import upload_to_youtube
@@ -116,14 +143,27 @@ class Scheduler:
             )
     
     def pause_uploads(self):
-        self.config['paused'] = True
-        self._save_config()
+        """Stop after the current claimed item; return whether one is in flight."""
+        with self._pause_lock:
+            durable_queue = getattr(self.queue_manager, 'queue', self.queue_manager)
+            if hasattr(durable_queue, 'pause'):
+                durable_queue.pause()
+            self.config['paused'] = True
+            self._save_config()
+            return self._in_flight is not None
     
     def resume_uploads(self):
-        self.config['paused'] = False
-        self._save_config()
-    
+        with self._pause_lock:
+            durable_queue = getattr(self.queue_manager, 'queue', self.queue_manager)
+            if hasattr(durable_queue, 'resume'):
+                durable_queue.resume()
+            self.config['paused'] = False
+            self._save_config()
+
     def is_paused(self) -> bool:
+        durable_queue = getattr(self.queue_manager, 'queue', self.queue_manager)
+        if hasattr(durable_queue, 'is_paused'):
+            return durable_queue.is_paused()
         return self.config.get('paused', False)
     
     def get_upload_status(self) -> dict:
@@ -132,3 +172,89 @@ class Scheduler:
             'max_uploads_per_day': self.config['max_uploads_per_day'],
             'posting_window': f"{self.config['posting_window_start']}:00-{self.config['posting_window_end']}:00"
         }
+
+    def process_publish_queue_once(self, uploader=None, worker_id='scheduler', now_utc=None):
+        """Claim and process one durable publish job, failing closed on uncertainty."""
+        from datetime import timezone
+        from backend.publish_queue import UploadState
+        from backend.retry_policy import PreRequestNetworkError, classify_error
+        from backend.youtube_uploader import UploadOutcomeUncertain, upload_to_youtube
+
+        queue = getattr(self.queue_manager, 'queue', self.queue_manager)
+        if not hasattr(queue, 'claim_next'):
+            raise TypeError('queue manager must expose a durable PublishQueue')
+        if queue.is_paused():
+            return 'paused'
+        if uploader is None:
+            uploader = upload_to_youtube
+        now_utc = now_utc or datetime.now(timezone.utc)
+        job = queue.claim_next(now_utc, worker_id)
+        if job is None:
+            return 'idle'
+        with self._pause_lock:
+            self._in_flight = job.job_id
+        try:
+            return self._finish_claimed_job(queue, job, uploader)
+        finally:
+            with self._pause_lock:
+                self._in_flight = None
+
+    def _finish_claimed_job(self, queue, job, uploader):
+        from backend.publish_queue import UploadState
+        from backend.retry_policy import PreRequestNetworkError, classify_error
+        from backend.youtube_uploader import UploadOutcomeUncertain
+        if queue.is_paused():
+            queue.release_claim(job.job_id, job.claim_token)
+            return 'paused'
+        try:
+            queue.mark_uploading(job.job_id, job.claim_token)
+        except ValueError:
+            if queue.is_paused():
+                queue.release_claim(job.job_id, job.claim_token)
+                return 'paused'
+            raise
+
+        def receipt(remote_id):
+            queue.record_receipt(job.job_id, remote_id, job.claim_token)
+
+        payload = {
+            'id': job.job_id,
+            'titles': [job.title],
+            'description': job.description,
+            'tags': list(job.tags),
+            'video_path': str(job.video_path),
+            'scheduled_upload_time': job.publish_at_utc.isoformat(),
+        }
+        try:
+            outcome = uploader(payload, receipt_callback=receipt)
+            if outcome is False:
+                queue.mark_pre_request_failure(job.job_id, 'upload unavailable before request', job.claim_token)
+                return 'retry' if queue.get(job.job_id).state == UploadState.QUEUED else 'failed'
+            if queue.get(job.job_id).youtube_video_id is None:
+                queue.mark_uncertain(job.job_id, 'upload completed without receipt', job.claim_token)
+                return 'uncertain'
+            queue.mark_scheduled(job.job_id, queue.get(job.job_id).youtube_video_id,
+                                 'private', job.publish_at_utc, job.claim_token)
+            return 'scheduled'
+        except PreRequestNetworkError as exc:
+            queue.mark_pre_request_failure(job.job_id, str(exc), job.claim_token)
+            return 'retry' if queue.get(job.job_id).state == UploadState.QUEUED else 'failed'
+        except UploadOutcomeUncertain as exc:
+            if exc.video_id and not queue.get(job.job_id).youtube_video_id:
+                receipt(exc.video_id)
+            current = queue.get(job.job_id)
+            if current.state == UploadState.UPLOADING:
+                queue.mark_uncertain(job.job_id, str(exc), job.claim_token)
+            return 'uncertain'
+        except Exception as exc:
+            classification = classify_error(exc)
+            if classification == 'fatal':
+                queue.mark_upload_rejected(job.job_id, job.claim_token)
+                return 'failed'
+            if classification == 'retryable':
+                queue.mark_pre_request_failure(job.job_id, str(exc), job.claim_token)
+                return 'retry'
+            current = queue.get(job.job_id)
+            if current.state == UploadState.UPLOADING:
+                queue.mark_uncertain(job.job_id, str(exc), job.claim_token)
+            return 'uncertain'

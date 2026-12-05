@@ -6,8 +6,8 @@ are rendered with PIL to avoid a moviepy ImageMagick dependency.
 """
 
 import shutil
-import subprocess
 import tempfile
+from dataclasses import dataclass
 
 import numpy as np
 from pathlib import Path
@@ -15,21 +15,84 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from pipeline.clipnova.highlights import HighlightWindow
+from core.subprocess_runner import run_checked, SubprocessFailed, SubprocessTimeout
+
+
+class RenderError(Exception):
+    """A media operation failed to produce a usable render."""
+
+
+BUNDLED_HOOK_FONT = Path(__file__).parent / "fonts" / "Montserrat-Variable.ttf"
+
+
+@dataclass(frozen=True)
+class HookLayout:
+    lines: tuple[str, ...]
+    boxes: tuple[tuple[int, int, int, int], ...]
+    font_path: Path
+    font_size: int
+
+
+def layout_hook(text: str, width: int, height: int) -> HookLayout:
+    """Measure a centered hook, splitting long tokens into safe line boxes."""
+    if width <= 0 or height <= 0:
+        raise ValueError("hook dimensions must be positive")
+    font = ImageFont.truetype(str(BUNDLED_HOOK_FONT), 64)
+    from fontTools.ttLib import TTFont
+    cmap = set().union(*(table.cmap.keys() for table in TTFont(str(BUNDLED_HOOK_FONT))["cmap"].tables))
+    for char in text:
+        if char.strip() and ord(char) not in cmap:
+            raise RenderError(f"unsupported glyph: U+{ord(char):04X}")
+    max_width, max_height = int(width * .92), int(height * .9)
+    size = 64
+    while size > 8:
+        font = ImageFont.truetype(str(BUNDLED_HOOK_FONT), size)
+        pieces: list[str] = []
+        for word in text.split():
+            piece = ""
+            for char in word:
+                candidate = piece + char
+                if font.getlength(candidate) <= max_width or not piece:
+                    piece = candidate
+                else:
+                    pieces.append(piece)
+                    piece = char
+            if piece:
+                pieces.append(piece)
+        lines: list[str] = []
+        current = ""
+        for word in pieces:
+            candidate = f"{current} {word}".strip()
+            if font.getlength(candidate) <= max_width:
+                current = candidate
+            else:
+                if current: lines.append(current)
+                current = word
+        if current: lines.append(current)
+        line_h = size + 8
+        if lines and len(lines) * line_h <= max_height:
+            boxes = tuple(((width - int(font.getlength(line))) // 2, i * line_h,
+                           (width + int(font.getlength(line))) // 2, i * line_h + line_h)
+                          for i, line in enumerate(lines))
+            return HookLayout(tuple(lines), boxes, BUNDLED_HOOK_FONT, size)
+        size -= 1
+    raise RenderError("hook text cannot fit safe rectangle")
+
+
+def _run_media(command, output_path, label):
+    try:
+        output_path.unlink(missing_ok=True)
+        run_checked(command, timeout_s=300, label=label)
+    except (SubprocessFailed, SubprocessTimeout, OSError) as exc:
+        raise RenderError(f"{label}: {exc}") from exc
+    if not output_path.is_file() or output_path.stat().st_size == 0:
+        raise RenderError(f"{label}: missing or empty output: {output_path}")
+    return True
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
-    """Load a readable system font or fall back to the default bitmap font."""
-    names = (
-        ["arialbd.ttf", "DejaVuSans-Bold.ttf", "Verdana-Bold.ttf"]
-        if bold
-        else ["arial.ttf", "DejaVuSans.ttf", "Verdana.ttf"]
-    )
-    for name in names:
-        try:
-            return ImageFont.truetype(name, size)
-        except OSError:
-            continue
-    return ImageFont.load_default()
+    """Load bundled typography independent of host-installed fonts."""
+    return ImageFont.truetype(str(BUNDLED_HOOK_FONT), size)
 
 
 def _wrap_text(text: str, font: ImageFont.FreeTypeFont, max_width: int) -> list[str]:
@@ -65,7 +128,9 @@ def _hook_overlay(
     font = _load_font(font_size, bold=True)
     padding = 18
     max_width = int(width * 0.92)
-    lines = _wrap_text(text, font, max_width - padding * 2)
+    layout = layout_hook(text, max_width - padding * 2, max(1, height - top_margin))
+    font = _load_font(layout.font_size, bold=True)
+    lines = list(layout.lines)
     if not lines:
         return np.asarray(overlay)
 
@@ -99,7 +164,7 @@ def _vertical_composite(
     """Stack blurred bg + gameplay + overlays into one composite."""
     from moviepy.editor import CompositeVideoClip
 
-    layers = [background, foreground]
+    layers = ([background] if background is not None else []) + [foreground]
     layers.extend(overlay_clips)
     return CompositeVideoClip(layers, size=foreground.size)
 
@@ -144,8 +209,8 @@ def _extract_audio_segment(
     """Cut the game audio for [start, end) to ``output_path`` via ffmpeg."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
-        return False
-    result = subprocess.run(
+        raise RenderError("audio extraction: ffmpeg not found")
+    return _run_media(
         [
             ffmpeg,
             "-nostdin",
@@ -167,10 +232,8 @@ def _extract_audio_segment(
             "2",
             str(output_path),
         ],
-        capture_output=True,
-        check=False,
+        output_path, "audio extraction",
     )
-    return result.returncode == 0 and output_path.exists()
 
 
 def _mux_video_audio(
@@ -181,7 +244,7 @@ def _mux_video_audio(
     """Mux a rendered video with an optional audio track via ffmpeg."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
-        return False
+        raise RenderError("video mux: ffmpeg not found")
     command = [ffmpeg, "-nostdin", "-loglevel", "error", "-y", "-i", str(video_path)]
     if audio_path is not None:
         command += ["-i", str(audio_path)]
@@ -194,8 +257,7 @@ def _mux_video_audio(
     if audio_path is not None:
         command += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
     command += [str(output_path)]
-    result = subprocess.run(command, capture_output=True, check=False)
-    return result.returncode == 0 and output_path.exists()
+    return _run_media(command, output_path, "video mux")
 
 
 def create_viral_gaming_clip(
@@ -227,8 +289,7 @@ clip_id: str,
         add_engagement_overlays: Whether to include subscribe/watermark bars.
 
     Returns:
-        Path to the rendered clip (``output_path``) or the source when the
-        render fails and no edit is required.
+        Path to the rendered clip (``output_path``).
     """
     from moviepy.editor import VideoFileClip
 
@@ -240,15 +301,9 @@ clip_id: str,
         start, end = _segment_bounds(highlight, source.duration, max_duration)
         segment = source.subclip(start, end)
 
-        # Blurred background: scaled to fill, heavy gaussian blur.
-        background = segment.resize((width, height)).fl_image(
-            lambda frame: np.asarray(
-                Image.fromarray(frame).filter(ImageFilter.GaussianBlur(radius=14))
-            )
-        )
-        background = background.fl_image(
-            lambda frame: (frame * 0.45 + np.zeros_like(frame)).astype(np.uint8)
-        )
+        # Foreground uses a full-cover crop, so a background would be invisible.
+        full_cover = True
+        background = None
 
         # Foreground: center-crop to 9:16 then resize to target.
         fw, fh = segment.size
@@ -293,8 +348,7 @@ clip_id: str,
                         logger=None,
                     )
                 except Exception as exc:
-                    print(f"      Warning: Clip render failed for {clip_id}: {exc}")
-                    return Path(source_path)
+                    raise RenderError(f"Clip render failed for {clip_id}: {exc}") from exc
 
                 # Audio: duck the game audio under the voiceover (if any).
                 has_audio = False
@@ -320,8 +374,7 @@ clip_id: str,
                     temp_audio if has_audio else None,
                     output_path,
                 ):
-                    print(f"      Warning: Clip mux failed for {clip_id}")
-                    return Path(source_path)
+                    raise RenderError(f"Clip mux failed for {clip_id}")
         finally:
             try:
                 composite.close()

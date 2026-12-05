@@ -7,13 +7,13 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
 import requests
+from core.subprocess_runner import run_checked
 
 
 _END_PUNCTUATION = re.compile(r"[.!?][\"'’)]*$")
@@ -64,11 +64,9 @@ def transcribe_audio(audio_path: str | Path, cache_dir: str | Path) -> dict[str,
         raise RuntimeError("ffmpeg is required to prepare audio for NVIDIA Parakeet")
     with tempfile.TemporaryDirectory(prefix="parakeet_asr_") as work:
         prepared_audio = Path(work) / "audio.wav"
-        subprocess.run(
+        run_checked(
             [ffmpeg, "-y", "-v", "error", "-i", str(audio), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(prepared_audio)],
-            check=True,
-            capture_output=True,
-            timeout=300,
+            timeout_s=300, label="prepare transcription audio",
         )
         with prepared_audio.open("rb") as handle:
             response = requests.post(

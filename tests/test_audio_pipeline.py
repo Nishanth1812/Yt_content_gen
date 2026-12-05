@@ -1,6 +1,7 @@
 """Tests for deterministic audio cache inputs and measured audio stages."""
 
 import shutil
+import pytest
 import unittest
 import wave
 from tempfile import TemporaryDirectory
@@ -327,6 +328,7 @@ class TestVoiceAnchorMinting(unittest.TestCase):
         processor.enable_music = False
         return processor
 
+    @pytest.mark.ffmpeg
     def test_missing_anchor_is_minted_and_used_as_reference(self):
         with TemporaryDirectory() as directory:
             task_dir = Path(directory)

@@ -6,7 +6,7 @@ voiceover over the clip's own (ducked) game audio for a reaction-video feel.
 
 import asyncio
 import shutil
-import subprocess
+from core.subprocess_runner import run_checked
 import tempfile
 from pathlib import Path
 
@@ -112,24 +112,34 @@ def mix_audio_files(
     Windows (WinError 32 on ``TEMP_MPY_wvf_snd.mp4``) by doing the mix with a
     single ffmpeg process and writing a standalone audio file.
     """
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        print("      Warning: ffmpeg not found on PATH; skipping audio mix")
-        return False
-
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-
+    game_audio_path = Path(game_audio_path)
     voiceover_path = Path(voiceover_path) if voiceover_path else None
-    if voiceover_path is None or not voiceover_path.exists():
+    if not game_audio_path.exists() or voiceover_path is None or not voiceover_path.exists():
         return False
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found on PATH")
+
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise RuntimeError("ffprobe not found on PATH")
+    for source in (game_audio_path, voiceover_path):
+        probe = run_checked(
+            [ffprobe, "-v", "error", "-select_streams", "a", "-show_entries",
+             "stream=index", "-of", "csv=p=0", str(source)],
+            timeout_s=300, label="audio probe",
+        )
+        if not probe.stdout.strip():
+            return False
 
     with tempfile.TemporaryDirectory(dir=output_path.parent) as temp_dir:
         game_wav = Path(temp_dir) / "game.wav"
         voice_wav = Path(temp_dir) / "voice.wav"
 
         def _to_wav(source: Path, target: Path) -> bool:
-            result = subprocess.run(
+            run_checked(
                 [
                     ffmpeg,
                     "-nostdin",
@@ -147,13 +157,8 @@ def mix_audio_files(
                     "2",
                     str(target),
                 ],
-                capture_output=True,
-                check=False,
+                timeout_s=300, label="audio decode",
             )
-            if result.returncode != 0:
-                message = result.stderr.decode("utf-8", errors="replace").strip()
-                print(f"      Warning: ffmpeg audio decode failed: {message}")
-                return False
             return True
 
         if not _to_wav(game_audio_path, game_wav):
@@ -161,36 +166,38 @@ def mix_audio_files(
         if not _to_wav(voiceover_path, voice_wav):
             return False
 
-        mix = subprocess.run(
-            [
-                ffmpeg,
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-y",
-                "-i",
-                str(game_wav),
-                "-i",
-                str(voice_wav),
-                "-filter_complex",
-                (
-                    f"[0:a]volume={game_volume:.2f}[g];"
-                    f"[1:a]volume={voice_volume:.2f}[v];"
-                    f"[g][v]amix=inputs=2:duration=first:dropout_transition=0[a]"
-                ),
-                "-map",
-                "[a]",
-                "-acodec",
-                "libmp3lame",
-                "-q:a",
-                "2",
-                str(output_path),
-            ],
-            capture_output=True,
-            check=False,
-        )
-        if mix.returncode != 0:
-            message = mix.stderr.decode("utf-8", errors="replace").strip()
-            print(f"      Warning: ffmpeg audio mix failed: {message}")
-            return False
+        output_path.unlink(missing_ok=True)
+        try:
+            run_checked(
+                [
+                    ffmpeg,
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(game_wav),
+                    "-i",
+                    str(voice_wav),
+                    "-filter_complex",
+                    (
+                        f"[0:a]volume={game_volume:.2f}[g];"
+                        f"[1:a]volume={voice_volume:.2f}[v];"
+                        f"[g][v]amix=inputs=2:duration=first:dropout_transition=0[a]"
+                    ),
+                    "-map",
+                    "[a]",
+                    "-acodec",
+                    "libmp3lame",
+                    "-q:a",
+                    "2",
+                    str(output_path),
+                ],
+                timeout_s=300, label="audio mix",
+            )
+            if not output_path.is_file() or output_path.stat().st_size == 0:
+                raise RuntimeError("ffmpeg did not produce a nonempty audio mix")
+        except BaseException:
+            output_path.unlink(missing_ok=True)
+            raise
     return output_path.exists()

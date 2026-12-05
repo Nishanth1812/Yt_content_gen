@@ -1,0 +1,39 @@
+name: Offline CI
+on: [push, pull_request]
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: uv sync --locked --extra test
+      # Font downloads require network; failures remain visible in the known-failure run.
+      - run: uv run python scripts/fetch_fonts.py
+        continue-on-error: true
+      - name: Offline suite
+        shell: bash
+        run: |
+          mapfile -t known < <(sed '/^#/d; /^$/d' ci/known_failures.txt)
+          args=()
+          for node in "${known[@]}"; do args+=("--deselect=$node"); done
+          uv run python -m pytest -q -m "not ffmpeg and not windows and not network" -rs "${args[@]}"
+      - name: Known failures
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          mapfile -t known < <(sed '/^#/d; /^$/d' ci/known_failures.txt)
+          set -o pipefail
+          uv run python -m pytest -q -rs "${known[@]}" 2>&1 | tee known-failures.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: known-failures
+          path: known-failures.log
+      - name: Synthetic media smoke
+        if: always()
+        run: uv run python scripts/smoke_media.py

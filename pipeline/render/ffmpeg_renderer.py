@@ -20,20 +20,23 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from core.subprocess_runner import RunResult, SubprocessFailed, SubprocessTimeout, run_checked
 from ..audio.mixdown import resolve_ffmpeg_binary, resolve_ffprobe_binary
 from .shot_plan import Shot, ShotPlan
+from ..edit_timeline import Timeline, validate_timeline
 
 __all__ = [
     "RenderError",
     "RenderOptions",
     "RenderResult",
+    "build_render_command",
+    "render_timeline",
     "extract_cover",
     "ffmpeg_bin",
     "ffprobe_bin",
@@ -270,28 +273,31 @@ def _run(
     cwd: Path | str | None = None,
     label: str,
     timeout: float = 1800.0,
-) -> subprocess.CompletedProcess[str]:
-    """Run a command list and raise :class:`RenderError` with its stderr tail."""
+) -> RunResult:
+    """Run a media command with a bounded process tree."""
     try:
-        completed = subprocess.run(
-            list(args),
-            cwd=str(cwd) if cwd is not None else None,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=timeout,
+        return run_checked(list(args), cwd=str(cwd) if cwd is not None else None,
+                           label=label, timeout_s=timeout)
+    except SubprocessFailed as exc:
+        error = RenderError(f"{label} failed (exit {exc.returncode}): {_stderr_lines(exc.stderr_tail)}")
+        error.stderr_tail = exc.stderr_tail
+        raise error from exc
+    except SubprocessTimeout as exc:
+        error = RenderError(
+            f"{label}: could not run ffmpeg (timed out after {timeout:g}s): {_stderr_lines(exc.stderr_tail)}"
         )
+        error.stderr_tail = exc.stderr_tail
+        raise error from exc
     except FileNotFoundError as exc:
         raise RenderError(f"{label}: executable not found ({exc})") from exc
-    except (OSError, subprocess.SubprocessError) as exc:
+    except OSError as exc:
         raise RenderError(f"{label}: could not run ffmpeg ({exc})") from exc
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip()
-        tail = " | ".join(detail.splitlines()[-6:]) if detail else "no output"
-        raise RenderError(f"{label} failed (exit {completed.returncode}): {tail}")
-    return completed
+
+
+def _stderr_lines(stderr_tail: str) -> str:
+    """Last six stderr lines joined for a one-line error message (the pre-P1c format)."""
+    lines = (stderr_tail or "").strip().splitlines()
+    return " | ".join(lines[-6:]) if lines else "no output"
 
 
 def _ffprobe_json(path: Path) -> dict[str, Any]:
@@ -869,6 +875,37 @@ def _final_command(
 # --------------------------------------------------------------------------- #
 # Public API
 # --------------------------------------------------------------------------- #
+
+
+def build_render_command(timeline: Timeline, output: Path) -> list[str]:
+    """Build a deterministic FFmpeg argv for a measured visual timeline."""
+    validate_timeline(timeline)
+    if not timeline.visuals:
+        raise RenderError("timeline has no visual intervals")
+    visual_end = max(item.destination_end_ms for item in timeline.visuals)
+    if timeline.duration_ms - visual_end > 50:
+        raise RenderError("visual timeline ends more than 50 ms before audio")
+
+    fps = 30
+    command = [ffmpeg_bin(), "-y", "-v", "error"]
+    for item in timeline.visuals:
+        command += ["-ss", f"{item.source_in_ms / 1000:.3f}", "-t", f"{item.duration_ms / 1000:.3f}", "-i", str(item.asset_path)]
+    if len(timeline.visuals) == 1:
+        filters = "[0:v]setpts=PTS-STARTPTS,fps=30,format=yuv420p[vout]"
+    else:
+        labels = "".join(f"[{i}:v]setpts=PTS-STARTPTS,fps=30,format=yuv420p[v{i}];" for i in range(len(timeline.visuals)))
+        labels += "".join(f"[v{i}]" for i in range(len(timeline.visuals)))
+        filters = labels + f"concat=n={len(timeline.visuals)}:v=1:a=0[vout]"
+    command += ["-filter_complex", filters, "-map", "[vout]", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", str(fps), "-fps_mode", "cfr", "-movflags", "+faststart", str(output)]
+    return command
+
+
+def render_timeline(timeline: Timeline, output: Path) -> Path:
+    """Render a timeline using the shared checked subprocess runner."""
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    _run(build_render_command(timeline, output), label="timeline render")
+    return output
 
 
 def _resolve_audio(audio_path: str | Path | None) -> Path | None:

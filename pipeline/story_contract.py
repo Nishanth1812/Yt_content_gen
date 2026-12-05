@@ -4,10 +4,32 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 
 STAGES = ("declare", "assess", "isolate", "process", "build", "reveal")
+
+
+@dataclass(frozen=True)
+class StoryBrief:
+    topic: str = ""
+    constraints: Any = field(default_factory=dict)
+    author_content: str = ""
+    fiction: bool = False
+
+
+@dataclass(frozen=True)
+class StoryAttempt:
+    provider: str
+    model: str = ""
+    error: str = ""
+
+
+class StoryProviderError(RuntimeError):
+    def __init__(self, message: str, attempts: list[StoryAttempt] | None = None):
+        super().__init__(message)
+        self.attempts = list(attempts or [])
 
 
 def _extract_json_object(raw_text: str) -> Any | None:

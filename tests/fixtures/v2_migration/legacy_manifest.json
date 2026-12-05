@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "run_id": "legacy-demo",
+  "inputs": {"mode": "shorts", "topic": "A test story"},
+  "stages": {
+    "story": {"status": "completed", "artifacts": ["story.json"]},
+    "audio": {"status": "completed", "artifacts": ["audio.wav"]}
+  },
+  "metadata": {"owner": "fixture"}
+}

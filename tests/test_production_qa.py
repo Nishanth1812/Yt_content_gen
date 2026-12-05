@@ -8,6 +8,8 @@ actual bytes rather than mocks.
 
 from __future__ import annotations
 
+import pytest
+
 import json
 import shutil
 import subprocess
@@ -150,6 +152,8 @@ def shot(start: float, end: float, motion: str = "push_in") -> dict:
     }
 
 
+@pytest.mark.ffmpeg
+@pytest.mark.slow
 class QaHarness(unittest.TestCase):
     """Shared synthetic media for the gate tests."""
 

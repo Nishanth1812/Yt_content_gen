@@ -7,9 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List
 
+from core.paths import output_root
+
 
 _CONTENT_ROOT = Path(
-    os.getenv("CONTENT_ROOT", r"H:\Personal\Yt videos\Content")
+    os.getenv("CONTENT_ROOT", str(output_root() / "Content"))
 ).expanduser()
 
 

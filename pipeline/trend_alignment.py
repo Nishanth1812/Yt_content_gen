@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any
+from typing import Any, Callable
+
+from pipeline.topic_check import JudgeConfigurationError, topic_matches
 
 
 _STOP_WORDS = {
@@ -38,16 +40,17 @@ def story_trend_text(story: Any) -> str:
     return _normalize(" ".join(str(value or "") for value in values))
 
 
-def trend_alignment_score(story: Any, required_trend: str | None) -> float:
-    """Return 0..1 alignment, with exact phrase matches receiving full credit."""
+def trend_alignment_score(story: Any, required_trend: str | None, *, judge: Callable[[str, str], float] | None = None) -> float:
+    """Return semantic alignment when judged; otherwise report lexical overlap only."""
     normalized_trend = _normalize(required_trend)
     if not normalized_trend:
         return 1.0
 
     content = story_trend_text(story)
+    if judge is not None:
+        return float(judge(normalized_trend, content))
     if normalized_trend in content:
         return 1.0
-
     tokens = trend_tokens(normalized_trend)
     if not tokens:
         return 0.0
@@ -55,17 +58,21 @@ def trend_alignment_score(story: Any, required_trend: str | None) -> float:
     return hits / len(set(tokens))
 
 
-def trend_alignment_passes(story: Any, required_trend: str | None) -> bool:
-    """Require an exact phrase or meaningful overlap with the selected topic."""
+def trend_alignment_passes(story: Any, required_trend: str | None, *, judge: Callable[[str, str], float] | None = None) -> bool:
+    """Semantic judge when one is injected; otherwise exact phrase or lexical overlap.
+
+    The lexical path is the production behaviour today (no judge is wired into
+    the trend gate yet), so it is kept rather than failing every trend-locked story.
+    """
     normalized_trend = _normalize(required_trend)
     if not normalized_trend:
         return True
+    if judge is not None:
+        return topic_matches(normalized_trend, story_trend_text(story), judge=judge)
     if normalized_trend in story_trend_text(story):
         return True
-
     tokens = set(trend_tokens(normalized_trend))
     if len(tokens) <= 1:
         return bool(tokens) and trend_alignment_score(story, required_trend) >= 1.0
-
     required_hits = max(2, math.ceil(len(tokens) * 0.5))
     return trend_alignment_score(story, required_trend) * len(tokens) >= required_hits

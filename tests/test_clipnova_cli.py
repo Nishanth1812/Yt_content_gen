@@ -14,7 +14,20 @@ class _FakeResult:
     final_videos_dir = Path("unused")
 
 
+def _write_thumbnail(video_path, output_path, **kwargs):
+    from PIL import Image
+    Image.new("RGB", (4, 4), (255, 80, 0)).save(output_path, "JPEG")
+    return True
+
+
 class TestClipNovaCli(unittest.TestCase):
+    def setUp(self):
+        export_root = tempfile.TemporaryDirectory()
+        self.addCleanup(export_root.cleanup)
+        environment = patch.dict("os.environ", {"YT_OUTPUT_ROOT": export_root.name})
+        environment.start()
+        self.addCleanup(environment.stop)
+
     def test_default_mode_remains_shorts(self):
         args = build_argument_parser().parse_args([])
 
@@ -65,7 +78,7 @@ class TestClipNovaCli(unittest.TestCase):
                 ),
                 patch("pipeline.clipnova.runner.synthesize_voiceover", _fake_voiceover),
                 patch("pipeline.clipnova.runner.create_viral_gaming_clip", _fake_render),
-                patch("pipeline.clipnova.runner.extract_clip_thumbnail", return_value=True),
+                patch("pipeline.clipnova.runner.extract_clip_thumbnail", _write_thumbnail),
                 patch("pipeline.clipnova.runner.validate_clipnova_output", return_value={"passed": True, "reason": "ok"}),
                 patch("pipeline.clipnova.runner.record_used_clip"),
             ):
@@ -142,7 +155,7 @@ class TestClipNovaCli(unittest.TestCase):
                 ),
                 patch("pipeline.clipnova.runner.synthesize_voiceover", _fake_voiceover),
                 patch("pipeline.clipnova.runner.create_viral_gaming_clip", _fake_render),
-                patch("pipeline.clipnova.runner.extract_clip_thumbnail", return_value=True),
+                patch("pipeline.clipnova.runner.extract_clip_thumbnail", _write_thumbnail),
                 patch("pipeline.clipnova.runner.validate_clipnova_output", return_value={"passed": True, "reason": "ok"}),
                 patch("pipeline.clipnova.runner.record_used_clip"),
             ):
@@ -221,7 +234,7 @@ class TestClipNovaCli(unittest.TestCase):
                     ),
                     patch("pipeline.clipnova.runner.synthesize_voiceover", _fake_voiceover),
                     patch("pipeline.clipnova.runner.create_viral_gaming_clip", _fake_render),
-                    patch("pipeline.clipnova.runner.extract_clip_thumbnail", return_value=True),
+                    patch("pipeline.clipnova.runner.extract_clip_thumbnail", _write_thumbnail),
                     patch("pipeline.clipnova.runner.validate_clipnova_output", return_value={"passed": True, "reason": "ok"}),
                     patch("pipeline.clipnova.runner.record_used_clip"),
                 ):

@@ -1,3 +1,4 @@
+import pytest
 """Tests for selecting OpenRouter TTS inside the audio processor."""
 
 import json
@@ -266,6 +267,7 @@ class TestAudioProviderIntegration(unittest.TestCase):
         self.assertEqual(sent["response_format"], "mp3")
         self.assertNotIn('"wav"', json.dumps(sent))
 
+    @pytest.mark.ffmpeg
     def test_pcm_payload_is_converted_to_a_decodable_wav(self):
         response = Mock(status_code=200, content=_pcm_tone(), headers={})
         requester = Mock(return_value=response)

@@ -6,10 +6,13 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 import numpy as np
+from pipeline.qa.gates import GateContext, GateResult, Status
 
 
 MIN_LUMINANCE = 12.0
 MAX_DUPLICATE_MEAN_DELTA = 1.0
+FREEZE_MIN_SECONDS = 2.0
+MAX_SAMPLE_SPACING_SECONDS = 1.0
 
 # The procedural lane renders deliberate flat vector art on smooth gradients.
 # The historical low-detail gate timed the *mean* neighbouring-pixel
@@ -50,8 +53,24 @@ class VisualQualityReport:
     duplicate_pairs: tuple[tuple[float, float], ...]
 
     @property
+    def insufficient_temporal_sampling(self) -> bool:
+        times = [t for t, _ in self.samples]
+        return len(times) < 2 or any(not np.isfinite(a) or not np.isfinite(b) or b <= a or b - a > MAX_SAMPLE_SPACING_SECONDS for a, b in zip(times, times[1:]))
+
+    @property
+    def frozen(self) -> bool:
+        start = end = None
+        for left, right in self.duplicate_pairs:
+            if end != left:
+                start = left
+            end = right
+            if end - start >= FREEZE_MIN_SECONDS:
+                return True
+        return False
+
+    @property
     def passed(self) -> bool:
-        return not self.duplicate_pairs and all(
+        return not self.insufficient_temporal_sampling and not self.frozen and all(
             not sample.near_black and not sample.low_detail
             for _, sample in self.samples
         )
@@ -59,6 +78,7 @@ class VisualQualityReport:
     def to_dict(self) -> dict[str, Any]:
         return {
             "passed": self.passed,
+            "insufficient_temporal_sampling": self.insufficient_temporal_sampling,
             "samples": [
                 {"timestamp": timestamp, **quality.to_dict()}
                 for timestamp, quality in self.samples
@@ -118,11 +138,10 @@ def evaluate_visual_samples(
     )
     signatures = [(timestamp, _signature(frame)) for timestamp, frame in normalized]
     duplicates: list[tuple[float, float]] = []
-    for index, (left_time, left_signature) in enumerate(signatures):
-        for right_time, right_signature in signatures[index + 1 :]:
-            delta = float(np.abs(left_signature - right_signature).mean())
-            if delta <= MAX_DUPLICATE_MEAN_DELTA:
-                duplicates.append((left_time, right_time))
+    for (left_time, left_signature), (right_time, right_signature) in zip(signatures, signatures[1:]):
+        delta = float(np.abs(left_signature - right_signature).mean())
+        if 0 < right_time - left_time <= MAX_SAMPLE_SPACING_SECONDS and delta <= MAX_DUPLICATE_MEAN_DELTA:
+            duplicates.append((left_time, right_time))
     return VisualQualityReport(
         samples=measurements,
         duplicate_pairs=tuple(duplicates),
@@ -143,7 +162,7 @@ def evaluate_video_file(
     clip = VideoFileClip(video_path)
     try:
         duration = max(0.0, float(clip.duration or 0.0))
-        count = max(2, int(sample_count))
+        count = max(2, int(sample_count), int(np.ceil(max(0.0, duration - 0.05))) + 1)
         if duration <= 0.0:
             raise ValueError("video has no measurable duration")
         timestamps = np.linspace(0.0, max(0.0, duration - 0.05), count)
@@ -151,3 +170,23 @@ def evaluate_video_file(
         return evaluate_visual_samples(samples)
     finally:
         clip.close()
+
+
+def visual_gate(ctx: GateContext) -> GateResult:
+    """Evaluate the exact requested video with fail-closed evidence."""
+    import hashlib
+    from pathlib import Path
+    from pipeline.qa.gates import GateResult, Status
+    try:
+        path = Path(ctx.video_path)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        report = evaluate_video_file(str(path))
+        evidence = {"sha256": digest, "video_path": str(path), "measurements": report.to_dict()}
+        if not report.samples:
+            return GateResult("visual", Status.FAIL, "no visual samples", evidence, True)
+        if report.insufficient_temporal_sampling:
+            return GateResult("visual", Status.ERROR, "insufficient temporal sampling", evidence, True)
+        return GateResult("visual", Status.PASS if report.passed else Status.FAIL,
+                          "Visual samples passed" if report.passed else "Visual samples failed or insufficient", evidence, True)
+    except Exception as exc:
+        return GateResult("visual", Status.ERROR, str(exc), {"exception": repr(exc)}, True)

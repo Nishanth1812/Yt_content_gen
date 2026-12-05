@@ -2,7 +2,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 
@@ -127,7 +127,49 @@ def get_youtube_credentials(token_path: Optional[str] = None) -> Optional[Creden
         return None
 
 
-def upload_to_youtube(short: dict, creds: Optional[Credentials] = None) -> bool:
+class UploadOutcomeUncertain(Exception):
+    def __init__(self, message, video_id=None):
+        super().__init__(message)
+        self.video_id = video_id
+
+
+def _parse_publish_instant(value):
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise ValueError('publish time must include a timezone')
+    return value.astimezone(timezone.utc)
+
+
+def _utc_publish_at(value):
+    return _parse_publish_instant(value).isoformat().replace('+00:00', 'Z')
+
+
+def _scheduled_publish_at(short):
+    value = short.get('scheduled_upload_time') or short.get('publish_at') or short.get('publishAt')
+    if not value:
+        return None
+    instant = _parse_publish_instant(value)
+    if instant.microsecond:
+        raise ValueError('publish time must use whole seconds')
+    if instant <= datetime.now(timezone.utc):
+        raise ValueError('publish time must be in the future')
+    return _utc_publish_at(instant)
+
+
+def _verify_scheduled_response(response, expected):
+    video_id = response.get('id') if isinstance(response, dict) else None
+    status = response.get('status') if isinstance(response, dict) else None
+    try:
+        valid = (isinstance(status, dict) and status.get('privacyStatus') == 'private'
+                 and _parse_publish_instant(status.get('publishAt')) == _parse_publish_instant(expected) and video_id)
+    except (ValueError, TypeError):
+        valid = False
+    if not valid:
+        raise UploadOutcomeUncertain('Upload outcome uncertain; reconcile with YouTube before retrying', video_id)
+
+
+def upload_to_youtube(short: dict, creds: Optional[Credentials] = None, *, receipt_callback=None) -> bool:
     """
     Upload a video to YouTube using the Google YouTube Data API v3.
     
@@ -151,6 +193,7 @@ def upload_to_youtube(short: dict, creds: Optional[Credentials] = None) -> bool:
     Returns:
         True if upload was successful, False otherwise
     """
+    publish_at = _scheduled_publish_at(short)
     if not _GOOGLE_AVAILABLE:
         print(f"[ERROR] Google API client not available. Install 'google-api-python-client' and 'google-auth-oauthlib'")
         return False
@@ -171,14 +214,16 @@ def upload_to_youtube(short: dict, creds: Optional[Credentials] = None) -> bool:
                 'title': short.get('titles', [''])[0],
                 'description': short.get('description', ''),
                 'tags': short.get('tags', []),
-                'categoryId': '20',  # Entertainment
+                'categoryId': str(short.get('categoryId', short.get('category_id', '24'))),
                 'defaultLanguage': 'en',
             },
             'status': {
-                'privacyStatus': 'unlisted',
+                'privacyStatus': 'private' if publish_at else short.get('privacyStatus', short.get('privacy', 'unlisted')),
                 'selfDeclaredMadeForKids': False
             }
         }
+        if publish_at:
+            body['status']['publishAt'] = publish_at
         
         # Prepare media file
         video_path = short['video_path']
@@ -213,6 +258,11 @@ def upload_to_youtube(short: dict, creds: Optional[Credentials] = None) -> bool:
                 progress = int(status.progress() * 100)
                 print(f"      Upload progress: {progress}% ({status.total_size} bytes)")
         
+        video_id = response.get('id') if isinstance(response, dict) else None
+        if video_id and receipt_callback is not None:
+            receipt_callback(video_id)
+        if publish_at:
+            _verify_scheduled_response(response, publish_at)
         video_id = response['id']
         print(f"[SUCCESS] Upload complete! Video ID: {video_id}")
         
@@ -254,7 +304,11 @@ def upload_to_youtube(short: dict, creds: Optional[Credentials] = None) -> bool:
         
         return True
         
+    except UploadOutcomeUncertain:
+        raise
     except HttpError as e:
+        if receipt_callback is not None:
+            raise
         error_message = f"[ERROR] YouTube API error: {e}"
         print(error_message)
         
@@ -309,8 +363,10 @@ REAL YOUTUBE UPLOAD IMPLEMENTATION TEMPLATE:
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+from backend.youtube_uploader import _scheduled_publish_at, _verify_scheduled_response, UploadOutcomeUncertain
 
 def upload_to_youtube_real(short: dict) -> bool:
+    publish_at = _scheduled_publish_at(short)
     try:
         # Load OAuth2 credentials
         creds = Credentials.from_authorized_user_file('token.json', ['https://www.googleapis.com/auth/youtube.upload'])
@@ -321,15 +377,18 @@ def upload_to_youtube_real(short: dict) -> bool:
         request_body = {
             'snippet': {
                 'title': short.get('titles', ['Untitled'])[0],
-                'description': short.get('script', ''),
-                'tags': ['horror', 'mystery', 'short'],
-                'categoryId': '24'  # Entertainment
+                'description': short.get('description', short.get('script', '')),
+                'tags': short.get('tags', []),
+                'categoryId': str(short.get('categoryId', short.get('category_id', '24')))
             },
             'status': {
-                'privacyStatus': 'public',
+                'privacyStatus': short.get('privacyStatus', short.get('privacy', 'unlisted')),
                 'selfDeclaredMadeForKids': False
             }
         }
+        if publish_at:
+            request_body['status']['privacyStatus'] = 'private'
+            request_body['status']['publishAt'] = publish_at
         
         # Upload video
         media = MediaFileUpload(
@@ -346,10 +405,14 @@ def upload_to_youtube_real(short: dict) -> bool:
         )
         
         response = request.execute()
+        if publish_at:
+            _verify_scheduled_response(response, publish_at)
         
         print(f"Uploaded video ID: {response['id']}")
         return True
         
+    except UploadOutcomeUncertain:
+        raise
     except Exception as e:
         print(f"Upload failed: {e}")
         return False

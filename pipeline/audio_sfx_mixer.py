@@ -9,7 +9,6 @@ Features:
 - Heartbeat layer for suspense
 """
 import shutil
-import subprocess
 import tempfile
 import wave
 from pathlib import Path
@@ -17,6 +16,13 @@ from typing import Optional
 import random
 
 import numpy as np
+
+from core.subprocess_runner import run_checked
+
+
+def _failure_note(error: Exception) -> str:
+    """Short, log-sized description of a failed ffmpeg run (stderr tail when present)."""
+    return (getattr(error, "stderr_tail", "") or str(error)).strip()[-200:]
 
 
 # SFX asset paths (relative to assets/audio/sfx/)
@@ -217,11 +223,10 @@ class AudioSFXMixer:
             str(temp_path),
         ]
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-            if result.returncode == 0:
-                return str(temp_path)
-        except Exception:
-            return self._generate_synthetic_sfx_python(sfx_type, str(temp_path))
+            run_checked(cmd, timeout_s=120, label="sfx")
+            return str(temp_path)
+        except Exception as exc:  # SubprocessFailed / SubprocessTimeout degrade to Python synthesis, as at HEAD
+            print(f"      Warning: ffmpeg SFX synthesis failed for {sfx_type}: {_failure_note(exc)}")
         return self._generate_synthetic_sfx_python(sfx_type, str(temp_path))
 
     def _generate_synthetic_sfx_python(self, sfx_type: str, output_path: str) -> Optional[str]:
@@ -401,19 +406,11 @@ class AudioSFXMixer:
         ])
         
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-            if result.returncode == 0:
-                print("      SFX mixed successfully")
-                return output_path
-            else:
-                print(f"      SFX mixing failed: {result.stderr[:200]}")
-                python_mix = self._mix_sfx_python(voiceover_path, output_path, total_duration)
-                if python_mix:
-                    print("      SFX mixed with Python fallback")
-                    return python_mix
-                return voiceover_path
-        except Exception as e:
-            print(f"      SFX mixing error: {e}")
+            run_checked(cmd, timeout_s=120, label="sfx")
+            print("      SFX mixed successfully")
+            return output_path
+        except Exception as e:  # SubprocessFailed / SubprocessTimeout degrade to the Python mix, as at HEAD
+            print(f"      SFX mixing failed: {_failure_note(e)}")
             python_mix = self._mix_sfx_python(voiceover_path, output_path, total_duration)
             if python_mix:
                 print("      SFX mixed with Python fallback")
@@ -453,10 +450,10 @@ def generate_placeholder_sfx(sfx_dir: str = None):
                     '-b:a', '128k',
                     str(output_file)
                 ]
-                subprocess.run(cmd, capture_output=True, timeout=30)
+                run_checked(cmd, timeout_s=30, label="sfx placeholder")
                 print(f"      Created placeholder: {filename}")
-            except Exception as e:
-                print(f"      Could not create placeholder {filename}: {e}")
+            except Exception as e:  # HEAD swallowed placeholder failures with a message; keep that
+                print(f"      Could not create placeholder {filename}: {_failure_note(e)}")
 
 
 def mix_audio_for_video(
