@@ -32,9 +32,19 @@ _AV_TIME_BASE = 1_000_000
 
 
 def tokenize_words(text: str) -> list[str]:
-    """Extract lowercase word tokens, dropping punctuation and spacing."""
+    """Extract lowercase word tokens, dropping punctuation and spacing.
+
+    Surrounding quotation marks are punctuation, not part of the spoken word:
+    ``'spy'`` in a script must align to the heard token ``spy``. Internal
+    apostrophes (contractions and possessives such as ``Sweden's``) are kept.
+    """
     source = "" if text is None else str(text)
-    return [match.group(0).casefold() for match in _WORD_RE.finditer(source)]
+    tokens: list[str] = []
+    for match in _WORD_RE.finditer(source):
+        token = match.group(0).strip("'’\"").casefold()
+        if token:
+            tokens.append(token)
+    return tokens
 
 
 @dataclass(frozen=True)

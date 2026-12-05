@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
 from typing import Any
 
 from agno.exceptions import (
@@ -25,7 +26,13 @@ from agno.workflow import Step, StepInput, StepOutput, Workflow
 from pydantic import ValidationError
 
 from intelligence.agents.factory import build_agent
-from intelligence.contracts import ResearchDossier, ResearchRequest, StrategyInput
+from intelligence.contracts import (
+    ContentBrief,
+    LearningProposal,
+    ResearchDossier,
+    ResearchRequest,
+    StrategyInput,
+)
 from intelligence.mode import AGENTIC_MODE, mode_gate
 from intelligence.models import (
     ProviderBoundaryError,
@@ -175,6 +182,34 @@ def _classify_failure(error: BaseException | None) -> str:
     return "failed_retryable"
 
 
+def active_learning_payloads(
+    proposals: Sequence[LearningProposal], *, now: datetime | None = None
+) -> list[dict[str, Any]]:
+    """Serialise caller-supplied proposals that may inform the strategy step.
+
+    Only proposals still marked ``proposed`` whose expiry has not passed are
+    forwarded. An unreadable expiry is dropped rather than assumed active; no
+    snapshot is derived or fabricated here.
+    """
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    active: list[dict[str, Any]] = []
+    for proposal in proposals:
+        if proposal.status != "proposed":
+            continue
+        try:
+            expiry = datetime.fromisoformat(proposal.expiry.strip().replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        if expiry <= current:
+            continue
+        active.append(proposal.model_dump())
+    return active
+
+
 def build_foundation_workflow(
     *,
     model_factory: Callable[[str], Any],
@@ -184,6 +219,8 @@ def build_foundation_workflow(
     environ: Mapping[str, str] | None = None,
     scope: ToolScope | None = None,
     owner: str | None = None,
+    learnings: Sequence[LearningProposal] = (),
+    research_dossier: ResearchDossier | None = None,
 ) -> Workflow:
     """Build the deterministic workflow; legacy mode refuses to build agents."""
     mode = mode_gate(environ)
@@ -303,12 +340,19 @@ def build_foundation_workflow(
         if not store.renew_lease(ctx["run_id"], owner, foundation_lease_ttl_seconds()):
             return _failed(ctx, "research", "lease lost before research", "failed_permanent")
         try:
-            request = ResearchRequest(
-                run_id=ctx["run_id"], slice="trend_demand", capability_refs=ctx.get("capabilities", [])
-            )
-            output, error, agent = _invoke(ctx, "research", request)
-            if error is not None:
-                return _failed(ctx, "research", error)
+            agent = None
+            if research_dossier is not None:
+                # Operator-supplied, source-backed research replaces the model
+                # call. It still flows through the same validation and record
+                # path so checkpoint/resume semantics stay identical.
+                output = research_dossier
+            else:
+                request = ResearchRequest(
+                    run_id=ctx["run_id"], slice="trend_demand", capability_refs=ctx.get("capabilities", [])
+                )
+                output, error, agent = _invoke(ctx, "research", request)
+                if error is not None:
+                    return _failed(ctx, "research", error)
             validate_agent_output("research", output, mode)
             digest = content_hash(output.model_dump())
             store.record_step(
@@ -325,7 +369,11 @@ def build_foundation_workflow(
                 ctx,
                 step="research",
                 agent_id="research",
-                model_profile=getattr(getattr(agent, "model", None), "id", "unknown"),
+                model_profile=(
+                    getattr(getattr(agent, "model", None), "id", "unknown")
+                    if agent is not None
+                    else "injected_report"
+                ),
                 instruction_version="v1",
                 artifact_refs=["research-dossier"],
                 result="ok",
@@ -346,10 +394,19 @@ def build_foundation_workflow(
             return _failed(ctx, "strategy", "lease lost before strategy", "failed_permanent")
         try:
             dossier = ResearchDossier.model_validate(record.output)
-            request = StrategyInput(dossier=dossier, capabilities=ctx.get("capabilities_snapshot", {}))
+            request = StrategyInput(
+                dossier=dossier,
+                learnings=active_learning_payloads(learnings),
+                capabilities=ctx.get("capabilities_snapshot", {}),
+            )
             output, error, agent = _invoke(ctx, "strategy", request)
             if error is not None:
                 return _failed(ctx, "strategy", error)
+            if isinstance(output, ContentBrief):
+                # The operator's production ID is authoritative: a model-chosen
+                # value must never steer the handoff folder or approval. Override
+                # it before validation, hashing and the checkpoint write.
+                output.production_id = ctx["production_id"]
             validate_agent_output("strategy", output, mode)
             digest = content_hash(output.model_dump())
             store.record_step(
@@ -417,6 +474,8 @@ def run_foundation_workflow(
     budgets: BudgetController | None = None,
     environ: Mapping[str, str] | None = None,
     scope: ToolScope | None = None,
+    learnings: Sequence[LearningProposal] = (),
+    research_dossier: ResearchDossier | None = None,
 ) -> dict[str, Any]:
     """Public entry point: legacy default skips every agent and every side effect."""
     mode = mode_gate(environ)
@@ -483,6 +542,8 @@ def run_foundation_workflow(
             environ=environ,
             scope=scope,
             owner=owner,
+            learnings=learnings,
+            research_dossier=research_dossier,
         )
         result = workflow.run(
             input={"run_id": run_id, "production_id": production_id},

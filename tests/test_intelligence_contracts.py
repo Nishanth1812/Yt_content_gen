@@ -12,6 +12,7 @@ from intelligence.contracts import (
     CreativePackage,
     EditInput,
     EvidenceSource,
+    HookVariant,
     QaInput,
     QaReport,
     ResearchDossier,
@@ -142,6 +143,54 @@ class TestIntelligenceContracts(unittest.TestCase):
             ResearchDossier(run_id="r1", slice="trend_demand", coverage="guaranteed_viral")
         with self.assertRaises(ValidationError):
             ResearchDossier(run_id="r1", slice="trend_demand", confidence=1.5)
+
+
+class TestVideoScriptHookContract(unittest.TestCase):
+    """The hook gate is an output-contract invariant, not only a policy check."""
+
+    @staticmethod
+    def _variants(count: int = 3) -> list[HookVariant]:
+        return [
+            HookVariant(
+                hook_id=f"h{i}",
+                mechanism="question",
+                opening_line=f"Distinct opening line number {i}?",
+            )
+            for i in range(count)
+        ]
+
+    def test_schema_requires_hook_fields_and_min_three_variants(self):
+        schema = VideoScript.model_json_schema()
+        required = set(schema.get("required", ()))
+        self.assertIn("hook_variants", required)
+        self.assertIn("selected_hook_id", required)
+
+        properties = schema["properties"]
+        self.assertEqual(properties["hook_variants"]["minItems"], 3)
+        selected = properties["selected_hook_id"]
+        self.assertNotIn("anyOf", selected)
+        self.assertEqual(selected.get("type"), "string")
+
+    def test_validation_rejects_missing_or_short_hook_data(self):
+        base = {"script_id": "s1", "version": "v001"}
+
+        with self.assertRaises(ValidationError):
+            VideoScript(**base)
+        with self.assertRaises(ValidationError):
+            VideoScript(**base, hook_variants=self._variants())
+        with self.assertRaises(ValidationError):
+            VideoScript(**base, selected_hook_id="h0")
+        with self.assertRaises(ValidationError):
+            VideoScript(**base, hook_variants=self._variants(2), selected_hook_id="h0")
+        with self.assertRaises(ValidationError):
+            VideoScript(
+                **base, hook_variants=self._variants(), selected_hook_id=None
+            )
+
+        valid = VideoScript(
+            **base, hook_variants=self._variants(), selected_hook_id="h0"
+        )
+        self.assertEqual(len(valid.hook_variants), 3)
 
 
 if __name__ == "__main__":

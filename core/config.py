@@ -13,6 +13,7 @@ from core.paths import output_root
 _CONTENT_ROOT = Path(
     os.getenv("CONTENT_ROOT", str(output_root() / "Content"))
 ).expanduser()
+_VIDEO_EXPORT_ROOT = Path("C:/Yt_Videos")
 
 
 @dataclass(frozen=True)
@@ -237,10 +238,10 @@ class SideplotProfile:
     video_crf: int = 21
     video_preset: str = "veryfast"
     audio_bitrate: str = "192k"
-    # Single-pass loudnorm lands close to, but not exactly on, its true-peak
-    # target, and AAC adds a little overshoot on top. A limiter after it is
-    # what actually holds the delivered peak under the -1.5 dBTP gate.
-    target_loudness: str = "loudnorm=I=-16:TP=-2.0:LRA=11,alimiter=limit=0.794:attack=5:release=50:level=disabled"
+    # The mixed WAV is normalized once before the AAC mux.
+    target_lufs: float = -16.0
+    true_peak_db: float = -1.5
+    loudness_range: float = 11.0
 
     # Script planning
     # Calibrated against measured Fish narration on documentary delivery, which
@@ -264,7 +265,7 @@ class SideplotProfile:
     caption_size: int = 48
     caption_primary: str = "&H00F4F1EA"
     caption_outline: str = "&H70000000"
-    caption_margin_v: int = 270
+    caption_margin_v: int = 700
     overlay_font: str = "Arial"
     overlay_size: int = 64
     overlay_primary: str = "&H00F4F1EA"
@@ -272,11 +273,11 @@ class SideplotProfile:
     overlay_margin_v: Dict[str, int] = None  # type: ignore[assignment]
 
     # Sound design
-    music_gain_db: float = -26.0
+    music_gain_db: float = 0.0
     ambience_gain_db: float = -30.0
     sfx_gain_db: float = -16.0
     source_gain_db: float = -10.0
-    duck_db: float = -12.0
+    duck_db: float = -6.0
     bed_gain_db: float = 0.0
 
     # Asset sourcing
@@ -439,10 +440,12 @@ class PipelineConfig:
     scripts_dir: str = str(_CONTENT_ROOT / "Scripts")
     final_videos_dir: str = str(_CONTENT_ROOT / "Final Videos")
 
-    # Sideplot output: one folder per finished video, beside the work and the
-    # shared caches so a re-render never re-downloads or re-speaks anything.
+    # Sideplot keeps review runs and caches in the work tree and finished
+    # exports in a separate delivery folder.
     sideplot_root: str = str(Path(os.getenv("SIDEPLOT_ROOT", str(_CONTENT_ROOT / "Sideplot"))).expanduser())
-    sideplot_videos_dir: str = str(Path(sideplot_root) / "Videos")
+    sideplot_videos_dir: str = str(
+        Path(os.getenv("SIDEPLOT_VIDEOS_DIR", str(_VIDEO_EXPORT_ROOT / "Sideplot"))).expanduser()
+    )
     sideplot_work_dir: str = str(Path(sideplot_root) / "Work")
     sideplot_cache_dir: str = str(Path(sideplot_root) / "Cache")
     # A review folder holds the video, the cover and the records, nothing more.
@@ -465,9 +468,7 @@ class PipelineConfig:
     clipnova_incoming_dir: str = str(_CONTENT_ROOT / "ClipNova" / "Incoming")
     clipnova_manifest_dir: str = str(_CONTENT_ROOT / "ClipNova" / "Manifest")
     clipnova_working_dir: str = str(_CONTENT_ROOT / "ClipNova" / "Working")
-    clipnova_final_videos_dir: str = str(
-        _CONTENT_ROOT / "ClipNova" / "Final Videos"
-    )
+    clipnova_final_videos_dir: str = str(_VIDEO_EXPORT_ROOT / "ClipNova")
     clipnova_rejected_dir: str = str(_CONTENT_ROOT / "ClipNova" / "Rejected")
 
     # ClipNova-specific configuration options

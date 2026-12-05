@@ -29,6 +29,11 @@ from core import model_config as existing_config
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
+# OpenAI-compatible transports (OpenAILike/Groq) accept ``max_tokens``. Bound the
+# generated response so a runaway completion cannot be handed to Agno as an
+# unbounded document that fails to parse into the agent's output_schema.
+MAX_OUTPUT_TOKENS = 8192
+
 
 class ProviderError(RuntimeError):
     """A provider-boundary failure, classified for the workflow's retry policy."""
@@ -222,7 +227,10 @@ PROFILE_MODELS = {
     "creative_text": ("openrouter", existing_config.OPENROUTER_MODEL),
     "coding": ("openrouter", existing_config.OPENROUTER_MODEL),
     "vision": ("gemini", existing_config.GEMINI_FALLBACK_MODEL),
-    "analytical": ("groq", existing_config.GROQ_MODEL),
+    # Agno adds response_format when output_schema is set; Groq rejects it
+    # together with tools. The analytical agents (strategy/qa) need both, so
+    # they route to the OpenRouter model that supports that request shape.
+    "analytical": ("openrouter", existing_config.OPENROUTER_MODEL),
 }
 
 
@@ -265,15 +273,18 @@ def deadline_http_client(
 def transport_kwargs(
     agent_id: str, *, clock: Callable[[], float] = time.monotonic
 ) -> dict[str, Any]:
-    """Constructor kwargs binding the declared deadline to a provider client.
+    """Constructor kwargs binding the declared deadline and output cap to a client.
 
     ``max_retries=0`` keeps the SDK from silently re-spending the deadline: Agno
     owns bounded retries and the deadline client already covers them.
+    ``max_tokens`` bounds the provider response so an oversized completion cannot
+    reach Agno's typed output_schema parsing (which fails on such a response).
     """
     deadline = enforced_deadline_seconds(agent_id)
     return {
         "timeout": deadline,
         "max_retries": 0,
+        "max_tokens": MAX_OUTPUT_TOKENS,
         "http_client": DeadlineHttpClient(deadline, clock=clock),
     }
 

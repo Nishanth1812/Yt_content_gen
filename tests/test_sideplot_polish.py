@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pipeline.sideplot_runner import _LOOKS, _delivery_script, _motion_filter
+from pipeline.sideplot_runner import _LOOKS, _delivery_script, _motion_filter, _tts_input
 from pipeline.sideplot_series import _providers_for, _publish
 
 
@@ -15,6 +15,16 @@ class DeliveryTests(unittest.TestCase):
 
     def test_mismatched_text_falls_back_to_one_style(self):
         self.assertEqual(_delivery_script({"scenes": [{"narration": "A."}]}, "other", "calm"), "[calm] other")
+
+    def test_non_fish_tts_models_receive_plain_narration(self):
+        package = {"scenes": [{"narration": "A.", "emotion": "serious"}, {"narration": "B.", "emotion": "calm"}]}
+        # Full-script path (no per-scene emotion).
+        self.assertEqual(_tts_input("deepgram/flux-tts:free", package, "A. B.", "calm", None), "A. B.")
+        self.assertEqual(_tts_input("fish-audio/s2.1-pro-free:free", package, "A. B.", "calm", None), "[serious] A. [calm] B.")
+        # Per-scene path: the free model still gets plain prose even when a
+        # scene emotion is supplied; only Fish may read bracketed cues/prosody.
+        self.assertEqual(_tts_input("deepgram/flux-tts:free", package, "A. B.", "calm", "serious"), "A. B.")
+        self.assertEqual(_tts_input("fish-audio/s2.1-pro-free:free", package, "A. B.", "calm", "serious"), "[serious] A — b.")
 
     def test_looks_available(self):
         self.assertTrue({"cinematic", "noir", "none"} <= set(_LOOKS))

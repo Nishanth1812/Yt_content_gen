@@ -7,6 +7,7 @@ from unittest.mock import patch
 from pydub import AudioSegment, generators
 from pydub.effects import compress_dynamic_range
 
+from core.config import SIDEPLOT_PROFILE
 from pipeline.audio.elevenlabs_tts import (
     SIDEPLOT_NARRATOR_MODEL,
     SIDEPLOT_NARRATOR_VOICE_ID,
@@ -122,7 +123,26 @@ class SideplotAudioTests(unittest.TestCase):
             self.assertLess(source_band_during, source_band_before / 2)
             self.assertGreater(voice_band_during, 50)
 
-    @pytest.mark.ffmpeg
+    def test_sideplot_mix_targets_delivery_loudness_with_normalizer_headroom(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            narration = root / "narration.wav"
+            output = root / "mix.wav"
+            with generators.Sine(220).to_audio_segment(duration=1000).apply_gain(-10).export(narration, format="wav"):
+                pass
+
+            def copy_normalized(source, destination, **_kwargs):
+                Path(destination).write_bytes(Path(source).read_bytes())
+
+            scenes = [{"id": "scene", "start": 0, "end": 1, "narration_end": 1, "narration_path": str(narration)}]
+            with patch("pipeline.audio.mixdown.normalize_loudness", side_effect=copy_normalized) as normalize:
+                _mix_audio({"sound_design": {}}, scenes, {}, 1, output)
+
+            self.assertEqual(
+                normalize.call_args.kwargs["target_lufs"],
+                SIDEPLOT_PROFILE.target_lufs + 0.25,
+            )
+
     def test_slice_bounds_snap_to_silence_and_keep_a_minimum_length(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

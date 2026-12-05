@@ -1,23 +1,14 @@
-VOICE: Rule ten. Whoever sees six AM writes the next rule.
+VOICE: Rule ten: whoever sees six AM writes the next rule.
 VISUAL: hand gripping marker close up dark
 
-VOICE: At 6:00, sunlight hit the ramp. I wrote: never take this job.
-VISUAL: sunrise parking garage ramp light|hand gripping marker close up dark
+VOICE: At dawn, I wrote, "Never take this job." I walked out.
+VISUAL: sunrise parking garage ramp, man walking out
 
-VOICE: I walked out and didn't look back.
-VISUAL: man walking out of parking garage sunrise
-
-VOICE: Until I did.
+VOICE: Then I looked back.
 VISUAL: man looking back over shoulder dawn
 
-VOICE: There were eleven rules on the wall now. The eleventh was in my handwriting.
+VOICE: Eleven rules covered the wall. The last was in my handwriting.
 VISUAL: flashlight beam dark concrete wall
 
 VOICE: I never wrote it.
 VISUAL: hand touching concrete wall dark
-
-VOICE: Come back tonight.
-VISUAL: empty parking garage night
-
-VOICE: What would you have written as rule ten?
-VISUAL: parking attendant booth night

@@ -774,23 +774,6 @@ def _hook_margin_v(theme: DesignTheme) -> int:
     return CANVAS_HEIGHT - (theme.hook_block_center_y + height // 2)
 
 
-def _hook_layout(hook_text: str, theme: DesignTheme) -> tuple[tuple[str, ...], int]:
-    """Wrap the hook text into at most 2 lines rendered with the hook style.
-
-    Returns ``(lines, font_size)`` so single-word hooks can breathe at full
-    size while multi-word hooks drop toward the caption size band at 75px.
-    """
-    words = hook_text.split()
-    if not words:
-        return (), theme.hook_size
-    size = theme.hook_size
-    lines = _wrap_lines(words, max_chars_per_line=14)
-    if len(lines) > 2 or any(len(line) > 16 for line in lines):
-        size = max(60, size - 20)
-        lines = _wrap_lines(words, max_chars_per_line=max(10, size // 3))
-    return tuple(lines[:2]), size
-
-
 # ------------------------------------------------------------- ass docs ---
 
 

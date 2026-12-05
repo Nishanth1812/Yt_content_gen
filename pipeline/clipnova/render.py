@@ -89,6 +89,10 @@ def _run_media(command, output_path, label):
         raise RenderError(f"{label}: missing or empty output: {output_path}")
     return True
 
+# MoviePy 1.x still reads this Pillow alias, removed in Pillow 10+.
+if not hasattr(Image, "ANTIALIAS"):
+    Image.ANTIALIAS = Image.LANCZOS
+
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     """Load bundled typography independent of host-installed fonts."""
@@ -166,7 +170,7 @@ def _vertical_composite(
 
     layers = ([background] if background is not None else []) + [foreground]
     layers.extend(overlay_clips)
-    return CompositeVideoClip(layers, size=foreground.size)
+    return CompositeVideoClip(layers, size=background.size)
 
 
 def _make_clip(
@@ -305,18 +309,15 @@ clip_id: str,
         full_cover = True
         background = None
 
-        # Foreground: center-crop to 9:16 then resize to target.
+        # Fit the full source frame into the vertical canvas so gameplay HUDs
+        # and facecams remain visible instead of enlarging a narrow center crop.
         fw, fh = segment.size
         target_aspect = width / height
         if fw / fh > target_aspect:
-            new_w = int(fh * target_aspect)
-            x0 = (fw - new_w) // 2
-            foreground = segment.crop(x1=x0, y1=0, x2=x0 + new_w, y2=fh)
+            foreground = segment.resize(width=width)
         else:
-            new_h = int(fw / target_aspect)
-            y0 = (fh - new_h) // 2
-            foreground = segment.crop(x1=0, y1=y0, x2=fw, y2=y0 + new_h)
-        foreground = foreground.resize((width, height))
+            foreground = segment.resize(height=height)
+        foreground = foreground.set_position(("center", "center"))
 
         # Video only: moviepy renders frames + overlays. Audio is mixed and
         # muxed afterwards with ffmpeg to avoid moviepy's Windows temp-audio
@@ -365,7 +366,7 @@ clip_id: str,
                     ):
                         has_audio = True
                 if not has_audio:
-                    temp_audio = Path(temp_dir) / "game.mp3"
+                    temp_audio = Path(temp_dir) / "game.wav"
                     if _extract_audio_segment(source_path, start, end, temp_audio):
                         has_audio = True
 

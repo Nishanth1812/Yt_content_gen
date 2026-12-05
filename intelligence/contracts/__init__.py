@@ -1,6 +1,7 @@
 """Versioned Pydantic contracts for Phase 1 (§7)."""
 
 from .base import Contract
+from .analytics import Experiment, Format, RegistrySnapshot
 from .creative import (
     CreativeBrief,
     CreativePackage,
@@ -12,6 +13,7 @@ from .editorial import Beat, HookVariant, PriorIssue, ScriptInput, VideoScript
 from .quality import (
     CompositionArtifact,
     EditInput,
+    GateWaiver,
     QaInput,
     QaReport,
     ReviewIssue,
@@ -35,7 +37,10 @@ __all__ = [
     "CreativePackage",
     "DirectionInput",
     "EditInput",
+    "Experiment",
+    "GateWaiver",
     "EvidenceSource",
+    "Format",
     "HookVariant",
     "LearningProposal",
     "MetricSnapshot",
@@ -45,6 +50,7 @@ __all__ = [
     "QaReport",
     "ResearchDossier",
     "ResearchRequest",
+    "RegistrySnapshot",
     "ReviewIssue",
     "RunState",
     "Scene",

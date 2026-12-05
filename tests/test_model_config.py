@@ -1,5 +1,6 @@
 """Regression tests for provider and renderer compatibility defaults."""
 
+import importlib
 import os
 import tomllib
 import unittest
@@ -37,8 +38,8 @@ class TestModelConfig(unittest.TestCase):
             os.environ.pop("GROQ_MODEL", None)
             os.environ.pop("GROQ_FALLBACK_MODEL", None)
             self.assertEqual(
-                get_model("OPENROUTER_MODEL", "dots-studio/dots-3-note-preview:free"),
-                "dots-studio/dots-3-note-preview:free",
+                get_model("OPENROUTER_MODEL", "nvidia/nemotron-3.5-super-vl:free"),
+                "nvidia/nemotron-3.5-super-vl:free",
             )
             self.assertEqual(get_model("GROQ_MODEL", "openai/gpt-oss-120b"), "openai/gpt-oss-120b")
             self.assertEqual(get_model("GROQ_FALLBACK_MODEL", "openai/gpt-oss-20b"), "openai/gpt-oss-20b")
@@ -46,13 +47,32 @@ class TestModelConfig(unittest.TestCase):
     def test_environment_can_override_provider_model(self):
         with patch.dict(os.environ, {"OPENROUTER_MODEL": " openrouter-test "}):
             self.assertEqual(
-                get_model("OPENROUTER_MODEL", "dots-studio/dots-3-note-preview:free"),
+                get_model("OPENROUTER_MODEL", "google/gemma-4-31b-it:free"),
                 "openrouter-test",
             )
 
+    def test_openrouter_default_model_is_nemotron(self):
+        # The analytical profile depends on this default accepting both
+        # response_format and tools, so assert the configured default itself
+        # rather than only get_model's fallback behaviour.
+        from core import model_config
+
+        try:
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("OPENROUTER_MODEL", None)
+                importlib.reload(model_config)
+                self.assertEqual(
+            model_config.OPENROUTER_MODEL, "nvidia/nemotron-3.5-super-vl:free"
+                )
+                self.assertEqual(
+            model_config.GEMINI_MODEL, "nvidia/nemotron-3.5-super-vl:free"
+                )
+        finally:
+            importlib.reload(model_config)
+
     def test_story_generator_uses_current_provider_defaults(self):
         config = AIConfig()
-        self.assertEqual(config.gemini_model, "dots-studio/dots-3-note-preview:free")
+        self.assertEqual(config.gemini_model, "nvidia/nemotron-3.5-super-vl:free")
         self.assertEqual(config.groq_model, "openai/gpt-oss-120b")
         self.assertEqual(config.groq_fallback_model, "openai/gpt-oss-20b")
 

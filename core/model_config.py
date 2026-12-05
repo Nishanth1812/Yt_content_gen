@@ -13,7 +13,11 @@ def get_model(env_var: str, default: str) -> str:
 
 # Existing Gemini call sites are routed through OpenRouter first. Keep the
 # historical name for compatibility while making the provider boundary clear.
-OPENROUTER_MODEL = get_model("OPENROUTER_MODEL", "dots-studio/dots-3-note-preview:free")
+# The structured-output route needs a model accepting both response_format and
+# tools (Agno 3.2.1 emits both for typed agents carrying an output_schema).
+# Gemini 2.5 Flash supports both; the free OpenRouter routes tried here were
+# rate-limited (429) or emitted truncated ContentBrief output.
+OPENROUTER_MODEL = get_model("OPENROUTER_MODEL", "nvidia/nemotron-3.5-super-vl:free")
 GEMINI_MODEL = OPENROUTER_MODEL
 OPENROUTER_FALLBACK_MODEL = get_model(
     "OPENROUTER_FALLBACK_MODEL", "z-ai/glm-5.2:free"

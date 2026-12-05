@@ -6,13 +6,14 @@ import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from agno.run.agent import RunErrorEvent
 from agno.workflow import Workflow
 
 from intelligence.agents.registry import get_spec
-from intelligence.contracts import ContentBrief, ResearchDossier
+from intelligence.contracts import ContentBrief, LearningProposal, ResearchDossier
 from intelligence.models import FakeModel, ProviderConfigurationError
 from intelligence.services.budgets import Budget, BudgetController
 from intelligence.services.checkpoints import STEP_ORDER, CheckpointStore
@@ -26,8 +27,30 @@ from intelligence.workflows.foundation import (
     build_foundation_workflow,
     run_foundation_workflow,
 )
+from intelligence.workflows.production import run_agentic_editorial_production
 
 RESEARCH_PAYLOAD = {"run_id": "r1", "slice": "trend_demand"}
+
+SOURCED_RESEARCH_PAYLOAD = {
+    "run_id": "research-run",
+    "slice": "trend_demand",
+    "sources": [
+        {
+            "source_id": "src-1",
+            "canonical_url": "https://example.com/source",
+            "title": "A source",
+            "publisher": "Example",
+            "fetched_at": "2026-11-26T00:00:00Z",
+            "excerpt": "A cited extract",
+            "content_hash": "a" * 64,
+            "access_method": "read_only_adapter",
+            "reliability": "high",
+        }
+    ],
+    "opportunities": [
+        {"opportunity_id": "o1", "premise": "A sourced signal", "source_ids": ["src-1"]}
+    ],
+}
 
 STRATEGY_PAYLOAD = {
     "production_id": "p1",
@@ -49,6 +72,19 @@ VALID_OUTPUTS = {
 }
 
 
+def proposal(proposal_id="learn-1", *, expiry="2999-01-01T00:00:00Z", status="proposed"):
+    return LearningProposal(
+        proposal_id=proposal_id,
+        evidence_ids=["v1", "v2"],
+        cohort_size=2,
+        hypothesis="Descriptive only, not causal.",
+        confidence=0.9,
+        scope="experiment=hook-test",
+        expiry=expiry,
+        status=status,
+    )
+
+
 class _StubRunOutput:
     """The slice of Agno's RunOutput the workflow reads, without a provider."""
 
@@ -68,6 +104,18 @@ class _StubAgent:
     def run(self, request):
         self.calls += 1
         return self.output
+
+
+class _CapturingAgent(_StubAgent):
+    """Stub agent that records the typed request handed to it."""
+
+    def __init__(self, model, output):
+        super().__init__(model, output)
+        self.requests = []
+
+    def run(self, request):
+        self.requests.append(request)
+        return super().run(request)
 
 
 class _FakeClock:
@@ -93,7 +141,16 @@ class FoundationWorkflowTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _run(self, models, environ=None, run_id="r1", budgets=None, scope=None):
+    def _run(
+        self,
+        models,
+        environ=None,
+        run_id="r1",
+        budgets=None,
+        scope=None,
+        learnings=(),
+        research_dossier=None,
+    ):
         return run_foundation_workflow(
             run_id=run_id,
             production_id="p1",
@@ -103,7 +160,22 @@ class FoundationWorkflowTest(unittest.TestCase):
             environ=self.environ if environ is None else environ,
             budgets=budgets,
             scope=self.scope if scope is None else scope,
+            learnings=learnings,
+            research_dossier=research_dossier,
         )
+
+    def _run_capturing_requests(self, learnings=()):
+        agents = {}
+
+        def fake_build(agent_id, model, **kwargs):
+            agents[agent_id] = _CapturingAgent(model, _StubRunOutput(VALID_OUTPUTS[agent_id]))
+            return agents[agent_id]
+
+        with patch("intelligence.workflows.foundation.build_agent", side_effect=fake_build):
+            result = self._run(
+                {"research": FakeModel({}), "strategy": FakeModel({})}, learnings=learnings
+            )
+        return result, agents
 
     def _run_with_error_event(self, error_type, message="provider failure"):
         """Drive the real entry point with an offline Agno ERROR event.
@@ -164,6 +236,29 @@ class FoundationWorkflowTest(unittest.TestCase):
         self.assertEqual(models["strategy"].calls, 1)
         self.assertEqual(result["state"].next_step, "done")
 
+    def test_caller_supplied_learnings_reach_the_strategy_request(self):
+        active = proposal()
+        result, agents = self._run_capturing_requests(learnings=(active,))
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(agents["strategy"].requests[0].learnings, [active.model_dump()])
+
+    def test_omitted_learnings_keep_the_strategy_request_empty(self):
+        result, agents = self._run_capturing_requests()
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(agents["strategy"].requests[0].learnings, [])
+
+    def test_expired_and_retired_learnings_are_not_forwarded(self):
+        active = proposal()
+        result, agents = self._run_capturing_requests(
+            learnings=(
+                active,
+                proposal("learn-expired", expiry="2000-01-01T00:00:00Z"),
+                proposal("learn-retired", status="retired"),
+            )
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(agents["strategy"].requests[0].learnings, [active.model_dump()])
+
     def test_legacy_default_skips_every_agent(self):
         models = {
             "research": FakeModel(RESEARCH_PAYLOAD),
@@ -174,6 +269,20 @@ class FoundationWorkflowTest(unittest.TestCase):
         self.assertEqual(result["reason"], "legacy_mode_default")
         self.assertEqual(models["research"].calls, 0)
         self.assertEqual(models["strategy"].calls, 0)
+
+    def test_legacy_default_skips_even_with_caller_supplied_learnings(self):
+        models = {
+            "research": FakeModel(RESEARCH_PAYLOAD),
+            "strategy": FakeModel(STRATEGY_PAYLOAD),
+        }
+        result = self._run(
+            models, environ={"SIDEPLOT_MODE": "legacy"}, learnings=(proposal(),)
+        )
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["reason"], "legacy_mode_default")
+        self.assertEqual(models["research"].calls, 0)
+        self.assertEqual(models["strategy"].calls, 0)
+        self.assertIsNone(self.store.load("r1"))
 
     def test_bounded_failure_then_resume_from_checkpoint(self):
         first = {
@@ -570,6 +679,89 @@ class FoundationWorkflowTest(unittest.TestCase):
             _StubRunOutput(content="untyped Agno error", status="ERROR")
         )
         self.assertEqual(_classify_failure(error), "failed_permanent")
+
+    def test_injected_dossier_is_persisted_without_calling_the_research_agent(self):
+        injected = ResearchDossier(**SOURCED_RESEARCH_PAYLOAD)
+        result = self._run(
+            {
+                "research": FakeModel(RESEARCH_PAYLOAD, fail=True),
+                "strategy": FakeModel(STRATEGY_PAYLOAD),
+            },
+            research_dossier=injected,
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["artifacts"]["research"], injected)
+        state = self.store.load("r1")
+        self.assertEqual(state.next_step, "done")
+        self.assertEqual(state.completed_steps["research"].output, injected.model_dump())
+
+    def test_injected_dossier_survives_resume_without_repeating_research(self):
+        injected = ResearchDossier(**SOURCED_RESEARCH_PAYLOAD)
+        first = {
+            "research": FakeModel(RESEARCH_PAYLOAD),
+            "strategy": FakeModel(STRATEGY_PAYLOAD, fail=True),
+        }
+        self.assertNotEqual(self._run(first, research_dossier=injected)["status"], "completed")
+        self.assertEqual(first["research"].calls, 0)
+
+        second = {
+            "research": FakeModel(RESEARCH_PAYLOAD, fail=True),
+            "strategy": FakeModel(STRATEGY_PAYLOAD),
+        }
+        result = self._run(second)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(second["research"].calls, 0)
+        self.assertEqual(second["strategy"].calls, 1)
+        self.assertEqual(
+            self.store.load("r1").completed_steps["research"].output,
+            injected.model_dump(),
+        )
+
+    def test_strategy_production_id_comes_from_the_caller_not_the_model(self):
+        model_brief = {**STRATEGY_PAYLOAD, "production_id": "model-chosen-id"}
+        result = self._run(
+            {
+                "research": FakeModel(RESEARCH_PAYLOAD),
+                "strategy": FakeModel(model_brief),
+            }
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["artifacts"]["strategy"].production_id, "p1")
+        checkpoint = self.store.load("r1").completed_steps["strategy"].output
+        self.assertEqual(checkpoint["production_id"], "p1")
+
+    def test_editorial_handoff_uses_the_callers_production_id_not_the_models(self):
+        model_brief = {**STRATEGY_PAYLOAD, "production_id": "model-chosen-id"}
+        models = {
+            "research": FakeModel(RESEARCH_PAYLOAD),
+            "strategy": FakeModel(model_brief),
+            "script": FakeModel({}),
+        }
+        editorial_result = SimpleNamespace(
+            status="approved", handoff_path=None, approval_record={}, error=None
+        )
+        with tempfile.TemporaryDirectory() as folder, patch(
+            "intelligence.workflows.production.run_editorial_workflow",
+            return_value=editorial_result,
+        ) as editorial:
+            result = run_agentic_editorial_production(
+                run_id="r1",
+                production_id="p1",
+                model_factory=lambda agent_id: models[agent_id],
+                store=self.store,
+                scope=self.scope,
+                output_root=Path(folder) / "handoff",
+                environ=self.environ,
+            )
+
+        self.assertEqual(result["status"], "approved")
+        self.assertEqual(result["production_id"], "p1")
+        editorial.assert_called_once()
+        self.assertEqual(editorial.call_args.args[0].production_id, "p1")
+        self.assertEqual(
+            self.store.load("r1").completed_steps["strategy"].output["production_id"],
+            "p1",
+        )
 
 
 if __name__ == "__main__":

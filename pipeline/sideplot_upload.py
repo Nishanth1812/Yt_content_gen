@@ -32,7 +32,7 @@ Usage::
 
     from pipeline.sideplot_upload import publish_upload
 
-    upload = publish_upload(run_dir)  # -> Content/Sideplot/Videos/Video_7
+    upload = publish_upload(run_dir)  # -> C:/Yt_Videos/Sideplot/Video_7
 """
 
 from __future__ import annotations

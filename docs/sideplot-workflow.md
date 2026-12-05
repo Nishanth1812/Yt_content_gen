@@ -129,11 +129,10 @@ bolded.
 
 ## Output
 
-Everything lives under one Sideplot root, `H:\Personal\Yt videos\Content\Sideplot`
-by default (override with `SIDEPLOT_ROOT`). A render writes a review folder with
-the full record; publishing (`--publish`) copies only what you upload into the
-next free `Video_N` folder. The two are kept apart so the review folder stays
-complete and the upload folder stays minimal.
+The Sideplot work, cache, and review root defaults to
+`H:\Personal\Yt videos\Content\Sideplot` (override with `SIDEPLOT_ROOT`).
+A normal CLI render also saves an upload-ready package in the next free
+`Video_N` under `C:\Yt_Videos\Sideplot`.
 
 ```text
 Sideplot/
@@ -151,12 +150,6 @@ Sideplot/
       qa_report.json      the quality report (incl. production QA)
       build_report.json   stage timings, cache hits, warnings
       manifest.json
-    Video_1/              the upload folder (--publish), exactly three files
-      master.mp4          the finished video
-      cover.jpg           the cover image
-      metadata.txt        copy-ready YouTube Shorts + Instagram Reels fields
-    Video_2/
-    ...
   Work/<content_id>/<plan_fingerprint>/
     package.json        the resolved production package
     plan.json           the scene plan
@@ -172,9 +165,8 @@ own folder and repeat runs accumulate beside each other. `<plan_fingerprint>`
 changes whenever the plan or the overrides change, so an edit starts a new
 build while reusing the shared cache.
 
-`--publish` (or `--publish` with `--package`) copies `master.mp4`, `cover.jpg`
-and a copy-ready `metadata.txt` into `Videos/Video_N`, using the next number
-above every existing `Video_N` folder. The number is reserved atomically, so two
+`C:\Yt_Videos\Sideplot\Video_N` contains `master.mp4`, `cover.jpg`, and a
+copy-ready `metadata.txt`. The number is reserved atomically, so two
 concurrent runs never claim the same folder; an existing `Video_N` is never
 overwritten or deleted. `metadata.txt` holds the YouTube title, description and
 tags and the Instagram caption, hashtags and alt text, with no channel handle,
@@ -182,7 +174,9 @@ the fiction disclosure preserved, every research source kept as a
 source/rights credit, and every third-party asset credit recorded in
 `asset_manifest.json` (author, source URL, license, provenance) repeated inside
 both platform descriptions. Unknown licenses are flagged for review, never
-invented. Pass `--videos-root` to publish somewhere else.
+invented. Set `SIDEPLOT_VIDEOS_DIR` or pass `--videos-root` to export somewhere
+else. With a custom `--output-root`, add `--publish` or `--videos-root` to
+request a local export. Dry runs produce planning files only.
 
 `qa_report.json` is the acceptance record:
 
@@ -258,8 +252,8 @@ Sideplot will show; without it the opening shot is the hook.
 | `--no-generated-cards` | fail instead of generating a card |
 | `--caption-timing scribe\|narration` | word timing source (default `scribe`, measured) |
 | `--output-root` | write the whole build somewhere else (for tests or a client folder) |
-| `--publish` | copy `master.mp4`, `cover.jpg` and a copy-ready `metadata.txt` into the next `Videos/Video_N` folder |
-| `--videos-root` | where `--publish` writes (default `SIDEPLOT_ROOT/Videos`) |
+| `--publish` | request a local export when using a custom `--output-root` |
+| `--videos-root` | override the local export directory (default `C:/Yt_Videos/Sideplot`) |
 
 ## Cover image
 
@@ -314,7 +308,13 @@ warning; above −1.0 dBTP fails QA.
 
 `backend.sideplot_youtube_schedule` performs local checks by default; `--execute`
 requests a YouTube upload. Pass the work directory's `qa_report.json` with
-`--work-report` and an offset-aware future `--publish-at`. Scheduling requires
+`--work-report`. `--publish-at` is optional: omit it to queue one video on the
+next free 18:30 +05:30 (IST) slot — today's when it is still in the future and
+unused, otherwise the first unused day after the latest completed or uncertain
+record. An explicit offset-aware future `--publish-at` is refused when another
+active record already occupies that IST calendar date; abandoned records do not
+reserve a day. Re-running the same folder, file and time is still a no-op.
+Scheduling requires
 `master.mp4` beside that report, a matching recorded master hash, and a passing
 production QA result. Older reports without a recorded hash cannot be scheduled
 through this path; render and review again to create current evidence. The

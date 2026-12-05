@@ -304,6 +304,15 @@ def _delivery_script(package: dict[str, Any], text: str, style_tag: str) -> str:
     return " ".join(parts)
 
 
+def _tts_input(model: str, package: dict[str, Any], text: str, style_tag: str, emotion: str | None) -> str:
+    """Keep Fish-only direction tags away from TTS models that do not support them."""
+    if not str(model).startswith("fish-audio/"):
+        return text
+    if emotion is not None:
+        return f"[{emotion}] {_add_prosody(text)}"
+    return _delivery_script(package, text, style_tag)
+
+
 def _add_prosody(text: str) -> str:
     """Add conservative pause cues to TTS prose without changing a single word.
 
@@ -465,7 +474,8 @@ def _narration_model(package: dict[str, Any], provider: str) -> str:
     """The model the selected provider will request, for run reports."""
     voice = package.get("voice") or {}
     explicit = str(voice.get("model") or "").strip()
-    if explicit:
+    package_provider = str(voice.get("provider") or "").strip().lower()
+    if explicit and (not package_provider or package_provider == provider):
         return explicit
     if provider == "elevenlabs":
         from pipeline.audio.elevenlabs_tts import ElevenLabsTTSConfig
@@ -568,9 +578,9 @@ def _elevenlabs_config(package: dict[str, Any]) -> Any:
 def _generate_narration(package: dict[str, Any], destination: Path, *, force: bool) -> tuple[list[tuple[Path, float]], int]:
     scenes = package["scenes"]
     provider = _narration_provider(package)
-    # ElevenLabs is one whole-script request: a per-scene split would pay for
-    # (and re-roll) the voice once per beat, which the credit budget forbids.
-    if provider == "elevenlabs" or package.get("voice", {}).get("single_take", False):
+    # Keep paid ElevenLabs to one request; other providers default to one
+    # continuous take, with per-scene synthesis as an explicit opt-in.
+    if provider == "elevenlabs" or package.get("voice", {}).get("single_take", True):
         full_path, _, cached = _tts_segment(" ".join(s["narration"] for s in scenes), destination, package, force=force)
         return _split_narration(full_path, [s["narration"] for s in scenes], destination / "slices" / full_path.stem), int(cached)
     style_tag = next((tag for tag in ("calm", "neutral", "serious", "whispering") if tag in str(package.get("voice", {}).get("style", "calm documentary")).casefold()), "calm")
@@ -613,14 +623,19 @@ def _tts_segment(text: str, destination: Path, package: dict[str, Any], *, force
     reference_hash = file_hash(reference) if reference and Path(reference).is_file() else ""
     # The provider only accepts the formats it documents, so the configured
     # format is used rather than an assumed one.
-    config = OpenRouterTTSConfig(model=voice_cfg.get("model", environment.model), voice=voice_cfg.get("voice", environment.voice), response_format=environment.response_format, timeout_seconds=environment.timeout_seconds, reference_audio=reference, reference_text=voice_cfg.get("reference_text", environment.reference_text))
+    config = OpenRouterTTSConfig(model=_narration_model(package, "openrouter"), voice=voice_cfg.get("voice", environment.voice), response_format=environment.response_format, timeout_seconds=environment.timeout_seconds, reference_audio=reference, reference_text=voice_cfg.get("reference_text", environment.reference_text))
     requested_style = str(voice_cfg.get("style", "calm documentary")).casefold()
     style_tag = next((tag for tag in ("calm", "neutral", "serious", "whispering") if tag in requested_style), "calm")
-    spoken_input = _delivery_script(package, text, style_tag)
-    if emotion is not None:
-        spoken_input = f"[{emotion}] {_add_prosody(text)}"
+    spoken_input = _tts_input(config.model, package, text, style_tag, emotion)
     key = hashlib.sha256(json.dumps([spoken_input, emotion, config.model, config.voice, style_tag, reference_hash, config.reference_text, config.response_format], ensure_ascii=False).encode()).hexdigest()
     output = destination / f"{key}.{config.response_format}"
+    # Raw-PCM responses are wrapped in a WAV by the provider, which removes the
+    # headerless .pcm after the call. Look for the persisted artefact so a
+    # re-render reuses the cached narration instead of calling the provider.
+    if config.response_format == "pcm" and not output.is_file():
+        wrapped = output.with_suffix(".wav")
+        if wrapped.is_file():
+            output = wrapped
     if output.is_file() and not force:
         try:
             return output, measure_audio_duration(output), True
@@ -796,6 +811,46 @@ def _compress_narration(segment, *, threshold: float, ratio: float, attack: floa
     return segment._spawn(data=values.tobytes())
 
 
+def _duck_bed(bed, scenes: list[dict[str, Any]], duck_db: float, ramp_ms: int = 180):
+    """Lower the bed under narration with short ramps instead of hard steps."""
+    intervals: list[tuple[int, int]] = []
+    for scene in scenes:
+        begin = round(float(scene["start"]) * 1000)
+        end = round(float(scene["narration_end"]) * 1000)
+        if intervals and begin <= intervals[-1][1] + 2 * ramp_ms:
+            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], end))
+        else:
+            intervals.append((begin, end))
+
+    parts = []
+    cursor = 0
+    for begin, end in intervals:
+        fade_start = max(cursor, begin - ramp_ms)
+        if fade_start > cursor:
+            parts.append(bed[cursor:fade_start])
+        if begin > fade_start:
+            parts.append(
+                bed[fade_start:begin].fade(
+                    to_gain=duck_db, from_gain=0, start=0, end=begin - fade_start
+                )
+            )
+        parts.append(bed[begin:end].apply_gain(duck_db))
+        fade_end = min(len(bed), end + ramp_ms)
+        if fade_end > end:
+            parts.append(
+                bed[end:fade_end].fade(
+                    to_gain=0, from_gain=duck_db, start=0, end=fade_end - end
+                )
+            )
+        cursor = fade_end
+    if cursor < len(bed):
+        parts.append(bed[cursor:])
+    result = bed[:0]
+    for part in parts:
+        result += part
+    return result
+
+
 def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: dict[str, Path], duration: float, output: Path, narration_output: Path | None = None) -> Path:
     from pydub import AudioSegment
     mix = AudioSegment.silent(duration=round(duration * 1000), frame_rate=48000).set_channels(2)
@@ -805,8 +860,6 @@ def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: di
             clip = AudioSegment.from_file(source_file).set_frame_rate(48000).set_channels(2)
         at = round(scene["start"] * 1000)
         narration_bus = narration_bus.overlay(clip, position=at)
-    # Cut rumble, then level the voice so whispers stay audible next to the loud lines.
-    narration_bus = _compress_narration(narration_bus.high_pass_filter(80), threshold=-22.0, ratio=3.0, attack=5.0, release=60.0)
     sound = package.get("sound_design", {})
     bed = AudioSegment.silent(duration=len(mix), frame_rate=48000).set_channels(2)
     for event in sound.get("source_events", []):
@@ -828,13 +881,14 @@ def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: di
             with assets[sound[kind]].open("rb") as source_file:
                 clip = AudioSegment.from_file(source_file).set_frame_rate(48000).set_channels(2)
             clip = (clip * (len(bed) // max(1, len(clip)) + 1))[:len(bed)]
-            bed = bed.overlay(clip.apply_gain(float(sound.get("music_gain_db" if kind.startswith("music") else "ambience_gain_db", -24))))
-    # Narration ducks declared beds; a marked solo source intentionally replaces narration during its interval.
-    duck_db = float(sound.get("duck_db", -12))
-    for scene in scenes:
-        begin = round(scene["start"] * 1000)
-        end = round(scene["narration_end"] * 1000)
-        bed = bed[:begin] + bed[begin:end].apply_gain(duck_db) + bed[end:]
+            if kind == "music_asset_id" and clip.rms:
+                # Keep different source assets at a stable, restrained level.
+                clip = clip.apply_gain(min(12.0, -28.0 - clip.dBFS))
+            gain_key = "music_gain_db" if kind.startswith("music") else "ambience_gain_db"
+            gain_default = SIDELPLOT_PROFILE.music_gain_db if kind.startswith("music") else SIDELPLOT_PROFILE.ambience_gain_db
+            bed = bed.overlay(clip.apply_gain(float(sound.get(gain_key, gain_default))))
+    # A marked solo source intentionally replaces narration during its interval.
+    bed = _duck_bed(bed, scenes, float(sound.get("duck_db", -6)))
     for event in sound.get("source_events", []):
         if event.get("solo"):
             begin, end = round(float(event["start"]) * 1000), round(float(event["end"]) * 1000)
@@ -861,6 +915,20 @@ def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: di
     output.parent.mkdir(parents=True, exist_ok=True)
     with mix.export(output, format="wav"):
         pass
+    from pipeline.audio.mixdown import normalize_loudness
+    normalized = output.with_name(f".{output.stem}.normalized.wav")
+    normalize_loudness(
+        output,
+        normalized,
+        # The linear true-peak ceiling makes FFmpeg's dynamic loudnorm
+        # undershoot on this short mix; a small offset keeps the delivered
+        # master inside the production-QA loudness tolerance.
+        target_lufs=SIDELPLOT_PROFILE.target_lufs + 0.25,
+        true_peak_db=SIDELPLOT_PROFILE.true_peak_db,
+        lra=SIDELPLOT_PROFILE.loudness_range,
+        apply_voice_chain=False,
+    )
+    normalized.replace(output)
     return output
 
 
@@ -1037,7 +1105,7 @@ def _write_ass(
     cta_margin_v = round((profile.height - _SAFE_BOTTOM_Y) * scale)
     styles = [
         f"Style: Caption,{profile.caption_font},{profile.caption_size},{profile.caption_primary},&H000000FF,"
-        f"{profile.caption_outline},&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,90,90,{profile.caption_margin_v},1",
+        f"{profile.caption_outline},&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,180,180,{profile.caption_margin_v},1",
         f"Style: OverlayTop,{profile.overlay_font},{profile.overlay_size},{profile.overlay_primary},&H000000FF,"
         f"{profile.overlay_outline},&H00000000,1,0,0,0,100,100,0,0,1,2,1,8,90,90,{hook_margin_v},1",
         f"Style: OverlayCenter,{profile.overlay_font},{profile.overlay_size},{profile.overlay_primary},&H000000FF,"
@@ -1501,7 +1569,7 @@ def _repeated_visuals(scenes: list[dict[str, Any]]) -> list[str]:
 
 #: Sideplot masters are loudness-normalised to this integrated target, so any
 #: shared gate that judges loudness must compare against the same number.
-_SIDEPLOT_TARGET_LUFS = -16.0
+_SIDEPLOT_TARGET_LUFS = SIDELPLOT_PROFILE.target_lufs
 
 #: Objective production-QA gates surfaced to the Sideplot report. These are the
 #: value-add checks the render's own QA does not already make (caption overlap and
@@ -1734,6 +1802,13 @@ def _production_qa(
             min_duration=float(profile.min_duration_seconds),
             max_duration=float(profile.max_duration_seconds),
             max_static_shot_seconds=float(profile.max_shot_seconds),
+            caption_style={
+                "block_centre_y": profile.height - profile.caption_margin_v - profile.caption_size,
+                "block_height": profile.caption_size * 2,
+                "max_height": _SAFE_BOTTOM_Y,
+                "left_x": 180,
+                "right_x": profile.width - 180,
+            },
             frame_rate=int(profile.fps),
             width=int(profile.width),
             height=int(profile.height),
@@ -2142,7 +2217,7 @@ def run_sideplot(
                 audio_index = 1
             render_metadata = work / ".checkpoints" / "render.json"
             def render_work() -> list[Path]:
-                _run(["ffmpeg", "-y", "-v", "error", *video_inputs, "-i", str(scratch / "final_mix.wav"), "-filter_complex", filter_graph, "-map", video_map, "-map", f"{audio_index}:a:0", "-c:v", "libx264", "-preset", profile.video_preset, "-crf", str(profile.video_crf), "-af", profile.target_loudness, "-c:a", "aac", "-b:a", profile.audio_bitrate, "-shortest", "-movflags", "+faststart", str(master)])
+                _run(["ffmpeg", "-y", "-v", "error", *video_inputs, "-i", str(scratch / "final_mix.wav"), "-filter_complex", filter_graph, "-map", video_map, "-map", f"{audio_index}:a:0", "-c:v", "libx264", "-preset", profile.video_preset, "-crf", str(profile.video_crf), "-ar", "48000", "-c:a", "aac", "-b:a", profile.audio_bitrate, "-shortest", "-movflags", "+faststart", str(master)])
                 cover_record = _cover_frame(package, visuals, duration, work, profile=profile)
                 atomic_write_json(render_metadata, cover_record)
                 return [master, work / "cover.jpg", render_metadata]

@@ -328,13 +328,15 @@ def normalize_loudness(
     target_lufs: float = DEFAULT_TARGET_LUFS,
     true_peak_db: float = DEFAULT_TRUE_PEAK_DB,
     lra: float = DEFAULT_LRA,
+    *,
+    apply_voice_chain: bool = True,
 ) -> LoudnessMeasurement:
     """Two-pass linear loudnorm of ``src`` into 48 kHz stereo ``dst``.
 
-    Pass 1 measures the *processed* voice signal (full :data:`VOICE_CHAIN`
-    prepended). Pass 2 repeats that chain and feeds the measurements back
-    into loudnorm with ``linear=true``. The soxr tail is always appended so
-    a dynamic-mode fallback cannot leave the master at 192 kHz.
+    By default, pass 1 measures the processed voice signal (full
+    :data:`VOICE_CHAIN` prepended) and pass 2 repeats that chain. Set
+    ``apply_voice_chain=False`` when normalizing a finished mix so the voice
+    processing is not applied to music and effects.
 
     Near-silent input (integrated <= -60 LUFS) is copied unchanged and
     reported with ``normalization_type="skipped-silent"`` rather than
@@ -357,6 +359,7 @@ def normalize_loudness(
         return replace(original, normalization_type="skipped-silent")
 
     # Pass 1: measure after the voice chain (never the raw source).
+    chain = f"{VOICE_CHAIN}," if apply_voice_chain else ""
     pass1_cmd = [
         _ffmpeg_binary(),
         "-hide_banner",
@@ -364,7 +367,7 @@ def normalize_loudness(
         "-i",
         str(source),
         "-af",
-        f"{VOICE_CHAIN},{_loudnorm_filter(target_lufs, true_peak_db, lra)}",
+        f"{chain}{_loudnorm_filter(target_lufs, true_peak_db, lra)}",
         "-f",
         "null",
         "-",
@@ -377,8 +380,7 @@ def normalize_loudness(
         # print_format=json (not summary) so the honoured normalization_type
         # can be read back and exposed on the result.
         pass2_chain = (
-            f"{VOICE_CHAIN},"
-            f"{_loudnorm_filter(target_lufs, true_peak_db, lra, measured, linear=True)},"
+            f"{chain}{_loudnorm_filter(target_lufs, true_peak_db, lra, measured, linear=True)},"
             f"{OUTPUT_RESAMPLE}"
         )
         cmd = [

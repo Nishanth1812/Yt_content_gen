@@ -248,6 +248,7 @@ yarn.lock
 
 # Sensitive configuration files
 client_secrets.json
+client_secret_*.json
 scheduler_config.json
 config.json
 *.secrets.json

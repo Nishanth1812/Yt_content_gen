@@ -35,7 +35,7 @@ class RunState(Contract):
 class MetricSnapshot(Contract):
     platform_video_id: str
     measured_at: str
-    upload_age_seconds: int = Field(ge=0)
+    upload_age_seconds: int | None = Field(default=None, ge=0)
     values: dict[str, float | None] = Field(default_factory=dict)
     units: dict[str, str] = Field(default_factory=dict)
     source: str

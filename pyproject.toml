@@ -29,6 +29,7 @@ dependencies = [
     # authoritative. Pin exact versions and keep uv.lock in sync.
     "agno==3.2.1",
     "pydantic==2.13.5",
+    "openai>=3.59.0",
 ]
 
 [project.optional-dependencies]

@@ -19,13 +19,14 @@ from core.subprocess_runner import run_checked
 
 
 DEFAULT_MODEL = "fish-audio/s2.1-pro-free:free"
+HEYGEN_TURBO_FREE_MODEL = "heygen/heygen-voice-1-turbo:free"
 DEFAULT_ENDPOINT = "https://openrouter.ai/api/v1/audio/speech"
 #: The only formats the live API documents; anything else is a 400.
 SUPPORTED_RESPONSE_FORMATS = frozenset({"mp3", "pcm"})
 DEFAULT_RESPONSE_FORMAT = "mp3"
 MAX_REFERENCE_BYTES = 15 * 1024 * 1024
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
-#: Headerless PCM is 24 kHz, 16-bit, mono (OpenAI-compatible speech output).
+#: PCM is 24 kHz by default; HeyGen Turbo Free returns 44.1 kHz mono.
 PCM_SAMPLE_RATE = 24000
 PCM_SAMPLE_WIDTH = 2
 PCM_CHANNELS = 1
@@ -54,6 +55,9 @@ class OpenRouterTTSConfig:
     response_format_fallback: str = ""
 
     def __post_init__(self) -> None:
+        if self.model == HEYGEN_TURBO_FREE_MODEL:
+            object.__setattr__(self, "response_format", "pcm")
+            return
         requested = str(self.response_format or "").strip().lower()
         if requested not in SUPPORTED_RESPONSE_FORMATS:
             object.__setattr__(self, "response_format", DEFAULT_RESPONSE_FORMAT)
@@ -289,7 +293,12 @@ class OpenRouterTTSProvider:
             try:
                 raw_partial.write_bytes(content)
                 raw_partial.replace(pcm_path)
-                pcm_to_wav(pcm_path, wav_partial)
+                sample_rate = (
+                    44100
+                    if self.config.model == HEYGEN_TURBO_FREE_MODEL
+                    else PCM_SAMPLE_RATE
+                )
+                pcm_to_wav(pcm_path, wav_partial, sample_rate=sample_rate)
                 duration = float(self._duration_reader(wav_partial))
                 if duration <= 0.0:
                     raise RuntimeError("OpenRouter TTS returned audio with no duration")

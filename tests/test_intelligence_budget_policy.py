@@ -117,16 +117,10 @@ class TestIntelligencePolicy(unittest.TestCase):
         )
         validate_agent_output("script", valid, mode="agentic")
 
+        # Missing, short or unselected hook data is now rejected by VideoScript
+        # itself (see tests/test_intelligence_contracts.py); policy only sees
+        # contract-valid scripts, so the cases below are the remaining gates.
         bad_cases = {
-            "empty": VideoScript(script_id="s1", version="v001"),
-            "one_hook": VideoScript(
-                script_id="s1", version="v001", hook_variants=[variant("h0", three[0])]
-            ),
-            "no_selection": VideoScript(
-                script_id="s1",
-                version="v001",
-                hook_variants=[variant(f"h{i}", line) for i, line in enumerate(three)],
-            ),
             "invalid_selection": VideoScript(
                 script_id="s1",
                 version="v001",

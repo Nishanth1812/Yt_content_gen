@@ -47,12 +47,27 @@ class ReviewIssue(Contract):
     owner_stage: OwnerStage
 
 
+class GateWaiver(Contract):
+    """An explicit, user-approved waiver for one otherwise unmeasured gate."""
+
+    reason: str = Field(min_length=1)
+    authorization: str = Field(min_length=1)
+
+    @field_validator("reason", "authorization")
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("waiver reason and authorization must be non-empty")
+        return value
+
+
 class QaReport(Contract):
     composition_version: str
     inspected_modalities: list[str] = Field(default_factory=list)
     scores: dict[str, float] = Field(default_factory=dict)
     issues: list[ReviewIssue] = Field(default_factory=list)
     hard_failures: list[str] = Field(default_factory=list)
+    gate_waivers: dict[str, GateWaiver] = Field(default_factory=dict)
     verdict: Verdict
 
     @field_validator("scores")

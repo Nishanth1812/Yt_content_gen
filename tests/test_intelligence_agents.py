@@ -1,9 +1,11 @@
 """Phase 1: exactly six bounded agents with no supervisor or unrestricted chat."""
 
 import inspect
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 from agno.agent import Agent
@@ -15,6 +17,7 @@ from intelligence.agents.instructions.loader import (
 )
 from intelligence.agents.registry import AGENT_IDS, AGENT_SPECS, get_spec
 from intelligence.models import (
+    MAX_OUTPUT_TOKENS,
     DeadlineHttpClient,
     FakeModel,
     apply_deadline,
@@ -80,6 +83,55 @@ class TestIntelligenceAgents(unittest.TestCase):
                 text = load_versioned_instructions(agent_id, INSTRUCTION_VERSION)
                 self.assertTrue(text.strip())
                 self.assertIn("INSTRUCTIONS", text)
+        # Regression: the approval gate rejects narration that does not open
+        # with the selected hook's line, so the prompt must require it verbatim.
+        script_instructions = load_versioned_instructions("script", INSTRUCTION_VERSION)
+        self.assertIn(
+            "selected hook's opening line, copied verbatim", script_instructions
+        )
+        # The approval gate enforces the structured hook contract, so the prompt
+        # must name the exact fields and minimums, not just describe them in prose.
+        self.assertTrue(
+            all(
+                phrase in script_instructions
+                for phrase in (
+                    "hook_variants` must contain at least three distinct HookVariant entries",
+                    "`selected_hook_id` must equal exactly one entry's hook_id",
+                    "must begin with that selected hook's opening line",
+                )
+            ),
+            script_instructions,
+        )
+        # Output boundary: narration is plain spoken text, claim IDs stay in the
+        # structured beats, and a factual research script carries no disclosure.
+        self.assertTrue(
+            all(
+                phrase in script_instructions
+                for phrase in (
+                    "Only make factual assertions supported by the supplied claims",
+                    "Attach claim IDs only to `Beat.claim_ids`, never to narration",
+                    "Keep narration plain spoken text with no bracketed or source annotations",
+                    "For factual, research-backed scripts, set `fiction_disclosure` to null",
+                )
+            ),
+            script_instructions,
+        )
+        # Regression: a hook once asserted a station "doesn't exist" when the
+        # dossier says the FCC describes existing stations, and narration
+        # escalated "portions" of records redacted to "whole sections". The
+        # prompt must forbid unsupported dramatic denial and intensity drift.
+        self.assertTrue(
+            all(
+                phrase in script_instructions
+                for phrase in (
+                    "The hook's factual assertion must be directly supported by a supplied claim",
+                    "never add an unsupported dramatic negation or denial",
+                    "Preserve each source's qualifiers and scope exactly as supplied",
+                    "never intensify, generalize or exaggerate a claim",
+                )
+            ),
+            script_instructions,
+        )
         with self.assertRaises(ValueError):
             load_versioned_instructions("../research")
         with self.assertRaises(ValueError):
@@ -113,6 +165,7 @@ class TestIntelligenceAgents(unittest.TestCase):
                 kwargs = transport_kwargs(agent_id)
                 self.assertEqual(kwargs["timeout"], spec.deadline_seconds)
                 self.assertEqual(kwargs["max_retries"], 0)
+                self.assertEqual(kwargs["max_tokens"], MAX_OUTPUT_TOKENS)
                 self.assertIsInstance(kwargs["http_client"], DeadlineHttpClient)
                 self.assertAlmostEqual(
                     kwargs["http_client"].remaining_seconds(),
@@ -228,20 +281,47 @@ class TestIntelligenceAgents(unittest.TestCase):
         self.assertEqual(original.close_calls, 1)  # idempotent
 
     def test_transport_kwargs_client_is_reused_by_apply_deadline(self):
-        model = build_provider_model("strategy")
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
+            model = build_provider_model("strategy")
         client = model.http_client
         self.assertIsInstance(client, DeadlineHttpClient)
         apply_deadline(model, "strategy")
         self.assertIs(model.http_client, client)  # no second client was constructed
         client.close()
 
-    def test_groq_route_builds_a_transport_with_the_declared_timeout(self):
-        model = build_provider_model("strategy")
+    def test_openrouter_route_builds_a_transport_with_the_declared_timeout(self):
+        # Strategy/QA carry tools plus output_schema, so Agno 3.2.1 adds
+        # response_format to the request. That is valid on the OpenRouter
+        # route, and the transport must still enforce the declared deadline.
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
+            model = build_provider_model("strategy")
         self.assertEqual(model.id, model_spec("strategy").model_id)
         self.assertEqual(model.timeout, get_spec("strategy").deadline_seconds)
         self.assertEqual(model.max_retries, 0)
         self.assertIsInstance(model.http_client, DeadlineHttpClient)
         model.http_client.close()
+
+    def test_build_provider_model_carries_a_bounded_output_cap(self):
+        # Regression: a provider once returned ~978 KB for strategy and Agno
+        # failed to parse it as ContentBrief. The cap must reach the real routed
+        # transport (offline: only the client is constructed, no inference).
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
+            model = build_provider_model("strategy")
+        try:
+            self.assertEqual(model.max_tokens, MAX_OUTPUT_TOKENS)
+            self.assertLessEqual(model.max_tokens, 8192)
+        finally:
+            close_transport(model)
+
+    def test_strategy_and_qa_route_through_openrouter(self):
+        from core import model_config as config
+
+        for agent_id in ("strategy", "qa"):
+            with self.subTest(agent_id=agent_id):
+                spec = model_spec(agent_id)
+                self.assertEqual(spec.profile, "analytical")
+                self.assertEqual(spec.provider, "openrouter")
+                self.assertEqual(spec.model_id, config.OPENROUTER_MODEL)
 
     def test_model_routing_uses_existing_provider_config(self):
         from intelligence.models import model_spec

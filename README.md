@@ -208,7 +208,36 @@ when explicitly selected. Viral score is a prioritisation hypothesis, not a
 promise of reach — review the hook, pacing, caption safe area, audio QA and
 first thumbnail frame before publishing.
 
-### ClipNova — gaming highlights
+### ClipNova — clips from supplied videos
+
+Use this workflow for gaming and non-gaming footage, including mixed batches.
+It selects spoken and visual moments, preserves source audio and the gameplay
+HUD, and captions speech. Each ready clip gets its own folder under
+`C:\Yt_Videos\ClipNova` with `master.mp4`, `cover.jpg`, and `metadata.txt`.
+
+```powershell
+$ffmpegBin = 'C:\Users\Devab\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-7.1.1-full_build\bin'
+$env:Path = "$ffmpegBin;$env:Path"
+.\.venv-impl\Scripts\python.exe -m pipeline.clips --url "https://www.youtube.com/watch?v=VIDEO_ID"
+.\.venv-impl\Scripts\python.exe -m pipeline.clips --urls .\examples\clips_urls.txt
+.\.venv-impl\Scripts\python.exe -m pipeline.clips --resume RUN_ID
+```
+
+- Edit `examples/clips_urls.txt` with one link per line. For a single video,
+  add `--kind gaming` or `--kind non-gaming` to set editorial preference.
+- Configure `OPENROUTER_API_KEY` in `.env` for spoken-clip ranking. Set
+  `CLIPNOVA_RANK_MODEL` to override the default OpenRouter Nemotron model.
+  Only transcript text goes to the ranking provider. Transcription detects the
+  source language locally using `CLIPNOVA_WHISPER_MODEL` (default `small`).
+  Provision that faster-whisper model before an offline run.
+- Pass `--source-files .\local-sources.json` to use creator-provided copies.
+  The JSON is keyed by video ID, each with `path`, `creator`, and `title`.
+  Keep the YouTube URL in the command or list for attribution.
+- Use `--output-root .\scratch-clips` for an isolated run. The CLI prints the
+  run ID, finished paths, and report. Reuse the same root with `--resume` to
+  retry failed work. Review visual highlights against the source before upload.
+
+### ClipNova — legacy gaming discovery
 
 ```powershell
 python run_pipeline.py --mode clipnova
@@ -222,8 +251,9 @@ plain URL list (`examples/clips.txt`). It downloads and checksum-dedupes clips,
 detects energetic highlights, writes a short AI commentary script (OpenRouter →
 Gemini chain, with templates when no key is configured), synthesizes it with
 edge-tts, ducks game audio to ~25%, renders 9:16 with a blurred background, and
-packages metadata and thumbnails. Outputs land in `Content/ClipNova/` and
-`Content/Final Videos/<run_id>/`. Tuning knobs (`clipnova_max_clips`,
+packages metadata and thumbnails. New finished clips each get a folder under
+`C:/Yt_Videos/ClipNova/`. Source files and run records stay in the existing
+Content workspace. Tuning knobs (`clipnova_max_clips`,
 `clipnova_max_source_minutes`, `clipnova_region`, commentary settings) live in
 `core/config.py`.
 
@@ -248,9 +278,9 @@ timing comes from NVIDIA Parakeet transcribing `narration.wav` (requires
 `NVIDIA_API_KEY`); a package can supply `captions.word_timing_file`, or
 `--caption-timing narration` uses measured scene spans. An optional
 `sideplot.overrides.json` beside the script can replace footage, music, voice or
-caption settings. A run writes a full review folder; `--publish` copies only
-`master.mp4`, `cover.jpg` and copy-ready `metadata.txt` into the next
-`Content/Sideplot/Videos/Video_N` upload folder. Nothing is uploaded.
+caption settings. A normal run writes a full review folder and saves the
+upload-ready `master.mp4`, `cover.jpg` and `metadata.txt` in the next
+`C:/Yt_Videos/Sideplot/Video_N` folder. The export is local.
 
 The complete flag list, output layout, override format and limits are in
 [docs/sideplot-workflow.md](docs/sideplot-workflow.md). The durable creative
@@ -301,9 +331,9 @@ Content/
     *_thumbnail.jpg
 ```
 
-Sideplot uses its own root (`SIDEPLOT_ROOT`, default
-`H:\Personal\Yt videos\Content\Sideplot`) with separate review and upload trees;
-see `docs/sideplot-workflow.md` for the exact structure.
+Sideplot uses `SIDEPLOT_ROOT` for its work, cache, and review folders. It defaults
+to `H:\Personal\Yt videos\Content\Sideplot`. Finished uploads go under
+`C:\Yt_Videos\Sideplot`. See `docs/sideplot-workflow.md` for the layout.
 
 ---
 
@@ -317,7 +347,7 @@ groups:
 - **Providers:** `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `GROQ_MODEL`,
   `PLOTFLICKS_TTS_PROVIDER`, `OPENROUTER_TTS_MODEL`, `PLOTFLICKS_TTS_VOICE`,
   `ELEVENLABS_API_KEY`, `NVIDIA_API_KEY`, `PEXELS_API_KEY`.
-- **Workspaces:** `CONTENT_ROOT`, `SIDEPLOT_ROOT`, `SIDEPLOT_SFX_DIR`.
+- **Workspaces:** `CONTENT_ROOT`, `SIDEPLOT_ROOT`, `SIDEPLOT_VIDEOS_DIR`, `SIDEPLOT_SFX_DIR`.
 - **Sideplot tuning:** `SIDEPLOT_WORDS_PER_SECOND`, `SIDEPLOT_MAX_SHOT_SECONDS`,
   `SIDEPLOT_MAX_SCENES`, `SIDEPLOT_CAPTION_MAX_WORDS`, `SIDEPLOT_VIDEO_CRF`,
   `SIDEPLOT_SEARCH_PROVIDERS`, `SIDEPLOT_STRICT_QA`.

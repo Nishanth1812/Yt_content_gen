@@ -9,16 +9,54 @@ from pathlib import Path
 
 from backend.youtube_analytics import refresh_planning_report
 from pipeline.qa.gates import PublishBlocked
-from pipeline.sideplot_build import build_from_script
+from pipeline.sideplot_build import build_from_script, load_approved_script
 from pipeline.sideplot_feedback import planning_cues
 from pipeline.sideplot_runner import run_sideplot
 from pipeline.sideplot_upload import publish_upload
+
+
+def _refresh_analytics(args) -> bool:
+    """Refresh cached retention curves before any script or package work.
+
+    Refresh is mandatory for both script and package runs; ``--refresh-analytics``
+    is kept only for backwards compatibility as a no-op. A failed refresh blocks
+    the run: the caller stops before ``planning_cues``, ``build_from_script`` or
+    ``run_sideplot`` and returns a nonzero code, so no work is ever done against
+    stale or cached guidance.
+    """
+    try:
+        result = refresh_planning_report()
+    except Exception as error:
+        print(
+            f"error: analytics refresh failed; stopping before Sideplot work: {error}",
+            file=sys.stderr,
+        )
+        return False
+    print(
+        f"analytics: refreshed {result['withCurves']}/{result['requested']} selected curves (maximum 8 requests)"
+    )
+    return True
+
+
+def _wants_export(args) -> bool:
+    """True when a successful run should be exported.
+
+    Export goes to the configured Sideplot videos directory by default;
+    ``--videos-root`` overrides that root, and ``--output-root`` never stops
+    the export. Dry runs never export.
+    """
+    return not args.dry_run
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Render a Sideplot production package")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--script", type=Path, help="Finished Sideplot script; the plan and assets are built from it")
+    source.add_argument(
+        "--approved-script",
+        type=Path,
+        help="approved-script handoff folder or approval.json; verifies the narration hash before building",
+    )
     source.add_argument("--package", type=Path, help="Sideplot JSON production package")
     parser.add_argument("--topic", default="", help="Topic label; defaults to the script's own subject")
     parser.add_argument("--content-id", default="", help="Stable id for caches and output folders")
@@ -37,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Write the package and research report without rendering")
     parser.add_argument(
         "--refresh-analytics", action="store_true",
-        help="Refresh up to eight eligible YouTube retention curves before planning (read-only).",
+        help="Deprecated no-op: analytics now refresh by default before every run (read-only).",
     )
     parser.add_argument("--no-generated-cards", action="store_true", help="Fail instead of generating a card when no material is found")
     parser.add_argument("--thumbnail", action="store_true", help="Generate a 9:16 cover image with the configured image model")
@@ -45,18 +83,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--thumbnail-title", default="", help="Title set on the generated cover")
     parser.add_argument("--force-refresh", action="store_true", help="regenerate cached narration and reacquire remote assets")
     parser.add_argument("--resume", metavar="RUN_ID", help="resume a failed Sideplot run")
-    parser.add_argument("--output-root", type=Path, default=None)
+    parser.add_argument(
+        "--output-root",
+        type=Path,
+        default=None,
+        help="scratch root for the review run; export still goes to the configured Sideplot videos directory",
+    )
     parser.add_argument(
         "--publish",
         action="store_true",
-        help="copy master.mp4, cover.jpg and a copy-ready metadata.txt into the next "
-        "Sideplot/Video_N upload folder",
+        help="export master.mp4, cover.jpg and copy-ready metadata.txt into the next upload folder "
+        "(harmless: export is the default, never duplicated)",
     )
     parser.add_argument(
         "--videos-root",
         type=Path,
         default=None,
-        help="upload folder root for --publish (default: <output root>/Sideplot)",
+        help="explicit root for the export folder; overrides the configured Sideplot videos directory",
     )
     args = parser.parse_args(argv)
     from core.paths import output_root
@@ -64,11 +107,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.videos_root is not None:
         print(f"Sideplot export directory: {args.videos_root}")
     try:
+        script_path = load_approved_script(args.approved_script) if args.approved_script else args.script
         if args.package:
             if args.fiction or args.factual:
                 parser.error("--fiction/--factual apply to --script builds; a package already carries its own copy")
-            if args.refresh_analytics:
-                parser.error("--refresh-analytics requires --script")
+            if not _refresh_analytics(args):
+                return 1
             # The runner writes the sanitized evidence into the build report on
             # every path, so the CLI only reads it once for the printed line and
             # passes the same cues through; it never writes a second copy.
@@ -76,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"planning: {cues.guidance}")
             output = run_sideplot(args.package, force_refresh=args.force_refresh, output_root=args.output_root, resume_run_id=args.resume, cues=cues)
             print(f"{output}")
-            if args.publish:
+            if _wants_export(args):
                 print(f"upload: {publish_upload(output, args.videos_root)}")
             return 0
         overrides = json.loads(args.overrides.read_text(encoding="utf-8")) if args.overrides else {}
@@ -85,12 +129,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.resume:
             print("Resume applies to package runs; a script build always starts a new run.", file=sys.stderr)
             return 2
-        if args.refresh_analytics:
-            try:
-                result = refresh_planning_report()
-                print(f"analytics: refreshed {result['withCurves']}/{result['requested']} selected curves (maximum 8 requests)")
-            except Exception:
-                print("warning: analytics refresh failed; using cached guidance if it is fresh", file=sys.stderr)
+        if not _refresh_analytics(args):
+            return 1
         # One local read feeds both the printed guidance and the plan, so the
         # reviewer and plan.json can never disagree about the evidence.
         cues = planning_cues()
@@ -99,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         # the planner's existing genre inference, so old commands are unchanged.
         fiction = True if args.fiction else False if args.factual else None
         result = build_from_script(
-            args.script,
+            script_path,
             output_root=args.output_root,
             topic=args.topic,
             content_id=args.content_id,
@@ -120,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
             cover = _thumbnail(result, args)
             print(f"thumbnail: {cover}")
         print(f"{result.output_dir}")
-        if args.publish and not args.dry_run:
+        if _wants_export(args):
             print(f"upload: {publish_upload(result.output_dir, args.videos_root)}")
         return 0
     except PublishBlocked as error:

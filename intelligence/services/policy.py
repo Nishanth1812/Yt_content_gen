@@ -8,13 +8,15 @@ from __future__ import annotations
 from typing import Iterable
 
 from intelligence.agents.registry import get_spec
+from intelligence.contracts.editorial import MIN_HOOK_VARIANTS
 from intelligence.mode import AGENTIC_MODE
 from intelligence.tools.registry import FORBIDDEN_TOOL_NAMES
 from intelligence.tools.safe import similarity_check
 
 # Documented deterministic hook gate: three variants, no near-duplicate opening
 # lines (token Jaccard < 0.8), and an explicitly selected, existing hook ID.
-MIN_HOOK_VARIANTS = 3
+# MIN_HOOK_VARIANTS lives in the output contract so it is enforced by the
+# provider JSON schema before a billed call; this gate is the second line.
 MAX_HOOK_SIMILARITY = 0.8
 
 

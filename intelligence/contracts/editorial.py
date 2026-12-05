@@ -9,6 +9,10 @@ from pydantic import Field
 from .base import Contract, OwnerStage, Severity
 from .strategy import ContentBrief
 
+# Keep the hook gate in the output contract so the provider JSON schema makes
+# these values mandatory before any billed retry. policy.py reuses this value.
+MIN_HOOK_VARIANTS = 3
+
 
 class HookVariant(Contract):
     hook_id: str
@@ -39,8 +43,8 @@ class ScriptInput(Contract):
 class VideoScript(Contract):
     script_id: str
     version: str
-    hook_variants: list[HookVariant] = Field(default_factory=list)
-    selected_hook_id: str | None = None
+    hook_variants: list[HookVariant] = Field(min_length=MIN_HOOK_VARIANTS)
+    selected_hook_id: str
     beats: list[Beat] = Field(default_factory=list)
     full_narration: str = ""
     duration_ms: int = Field(default=30000, ge=1000, le=60000)
