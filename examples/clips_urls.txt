@@ -1,3 +1,0 @@
-# Paste one YouTube video URL per line. Blank lines and comments are ignored.
-# https://www.youtube.com/watch?v=VIDEO_ID
-# For a kind override, append a tab and gaming or non-gaming to the URL.
