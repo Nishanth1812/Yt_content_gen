@@ -381,10 +381,11 @@ class ScheduleFlowTests(unittest.TestCase):
         (self.root / "master.mp4").write_bytes((self.folder / "master.mp4").read_bytes())
         # One merged file, as the production writer (_SideplotQaReport) produces:
         # gate-schema fields for require_publishable plus the legacy keys.
+        # Its evidence names the work-dir master, as the production writers do.
         (self.root / "qa_report.json").write_text(json.dumps({
             "run_id": "fixture", "lane": "Sideplot", "generated_at": "2030-01-01T00:00:00+00:00",
             "results": [{"gate_id": "render", "status": "PASS", "message": "passed",
-                         "evidence": {"video_path": str((self.folder / "master.mp4").resolve()),
+                         "evidence": {"video_path": str((self.root / "master.mp4").resolve()),
                                       "video_sha256": sched.sha256_file(self.folder / "master.mp4")},
                          "blocks_publish": False}],
             "status": "READY_FOR_REVIEW", "summary": {"status": "PASS"}, "errors": [],
