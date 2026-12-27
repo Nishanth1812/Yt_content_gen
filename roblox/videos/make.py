@@ -59,6 +59,8 @@ def lint(slug):
     meta, lines = story["meta"], story["lines"]
     hook, words = len(lines[0][1].split()), sum(len(l[1].split()) for l in lines)
     titles = meta.get("titles", [])
+    ids = [l[0] for l in lines]
+    stakes, fake = meta.get("stakes"), meta.get("head_fake")
     low, high = (75, 90) if meta.get("short") else (105, 125)
     rules = [
         (hook <= 8, f"hook is {hook} words, 8 at most"),   # captions.hook_present publish gate
@@ -67,8 +69,10 @@ def lint(slug):
         (bool(meta.get("send_to", "").strip()), "send_to must name who a viewer would send this to"),
         (meta.get("hook_type") in HOOKS, f"hook_type must be one of {sorted(HOOKS)}"),
         (meta.get("trigger") in TRIGGERS, f"trigger must be one of {sorted(TRIGGERS)}"),
-        (meta.get("payoff") in [l[0] for l in lines[len(lines) // 2:]],
-         "payoff must name the line in the second half that answers the hook"),
+        (stakes in ids[:len(ids) // 2], "stakes must name a line in the first half that says what can be lost"),
+        (stakes in ids and fake in ids[ids.index(stakes) + 1:],
+         "head_fake must name a later line that breaks what the viewer expects"),
+        (meta.get("payoff") in ids[len(ids) // 2:], "payoff must name the line in the second half that answers the hook"),
         (len(set(titles)) >= 5 and meta.get("title") in titles, "titles needs 5 different ideas, the chosen title among them"),
         (meta.get("question", "").endswith("?"), "question must ask viewers something"),
         (not REACH_TAGS & set(meta.get("hashtags", "").lower().split()), "no reach tags such as #fyp or #viral"),

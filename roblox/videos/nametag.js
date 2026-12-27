@@ -108,3 +108,9 @@ shot('loop', (c) => {
   two(c, 'happy', 'happy', 1); rain(c);
   return { set: room, cam: glide(cam(0, 4.6, 1, 19, 0, .8), cam(0, 4.8, 1, 17, 0, .8), c.u) };
 });
+shot('clock', (c) => {
+  put(noah, { ...POSES.panic(c.t * .6), x: 0, z: 0, face: 'scared' }, 1.05);
+  float(zName, c, 0, 7.6, .4, 1.3);
+  c.tag(c.said('one') ? '0:59' : '1:00', { size: 150, y: 290 });
+  return { set: room, cam: glide(cam(0, 5, 0, 19, 0, .6), cam(0, 5, 0, 17, 0, .6), c.u) };
+});

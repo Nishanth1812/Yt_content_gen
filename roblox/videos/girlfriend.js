@@ -42,13 +42,14 @@ const COVER = { at: 1.2, lines: [['MY LIE', 215, '#ffffff', 340, -3], ['CAME TRU
   [[-2.9, 6.6, 0, 1.6], [2.9, 6.9, -.5, 2.1], [0, 6.2, -1, 3], [-3.1, 2.0, 1, 1.3], [3.1, 1.6, 1, 1.5]].forEach(([x, y, z, s], i) => show(coverHearts[i], x, y, z, s));
   return { set: coverSet, cam: cam(0, 3.8, 0, 10.4, 0, .4) };
 } };
-shot('hook', (c) => {
-  const pull = .5 + .5 * Math.sin(c.el * 9);
-  put(noah, { ...POSES.stand(c.t), x: -2.1 + .25 * pull, z: 0, side: -9 - 5 * pull, armR: [8, 86, 4], armL: [50, 14, 70], head: [0, -10, 8], face: c.since('Now') > 0 ? 'scared' : 'awkward' });
-  put(zara, { ...POSES.stand(c.t, 2), x: 2.2, z: 0, yaw: -16, head: [4, -18, 0], face: c.since('Now') > 0 ? 'shock' : 'smile' });
+const opening = (c, el, hit, u) => {
+  const pull = .5 + .5 * Math.sin(el * 9);
+  put(noah, { ...POSES.stand(c.t), x: -2.1 + .25 * pull, z: 0, side: -9 - 5 * pull, armR: [8, 86, 4], armL: [50, 14, 70], head: [0, -10, 8], face: hit ? 'scared' : 'awkward' });
+  put(zara, { ...POSES.stand(c.t, 2), x: 2.2, z: 0, yaw: -16, head: [4, -18, 0], face: hit ? 'shock' : 'smile' });
   audience(c, 0);
-  return { set: hall, cam: glide(cam(0, 3.9, 0, 17), cam(-.2, 3.9, 0, 15), c.u) };
-});
+  return { set: hall, cam: glide(cam(0, 3.9, 0, 17), cam(-.2, 3.9, 0, 15), u) };
+};
+shot('hook', (c) => opening(c, c.el, c.said('Big'), c.u));
 shot('rule', (c) => {
   crowd.slice(0, 3).forEach((K, i) => put(K, { ...(c.said('happens.') ? POSES.cheer(c.t, i) : POSES.stand(c.t, i)), x: (i - 1) * 3.6, z: -i % 2, face: c.said('happens.') ? 'happy' : 'smile' }));
   const n = c.said('three') ? '3' : c.said('if') ? '1' : '';
@@ -84,7 +85,7 @@ shot('hand', (c) => {
   return { set: hall, cam: glide(cam(.4, 3.9, 0, 17), cam(.8, 3.9, 0, 14), c.u) };
 });
 shot('choose', (c) => {
-  put(noah, { ...POSES.stand(c.t), x: 0, z: 0, armL: [40, 20, 90], armR: c.said('No') ? [10, 10, 20] : [95, 10, 10], head: c.said('No') ? [18, 0, 0] : [0, 0, 0], face: 'worry' });
+  put(noah, { ...POSES.stand(c.t), x: 0, z: 0, armL: [40, 20, 90], armR: c.said('like') ? [10, 10, 20] : [95, 10, 10], head: c.said('like') ? [18, 0, 0] : [0, 0, 0], face: 'worry' });
   put(zara, { ...POSES.stand(c.t, 2), x: 4.4, z: -5, yaw: -10, face: 'smile' });
   c.tag('BELIEVED 2/3', COUNT);
   return { set: hall, cam: glide(cam(0, 4.2, 0, 12), cam(0, 4.5, 0, 9), c.u) };
@@ -131,4 +132,15 @@ shot('did', (c) => {
 shot('door', (c) => {
   put(tyler, { ...POSES.stand(c.t), x: .2 * Math.sin(c.t * 10), z: -.2, lean: 12, armL: [20, 78, 70], armR: [20, 78, 70], face: 'awkward' }, 1.75);
   return { set: door, cam: glide(cam(0, 5.4, 0, 17), cam(0, 5.6, 0, 15.5), c.u) };
+});
+shot('real', (c) => {
+  put(noah, { ...POSES.stand(c.t), x: -1.8, z: 1, yaw: 24, head: [0, 14, 0], face: c.said('real.') ? 'worry' : 'awkward' });
+  put(zara, { ...POSES.stand(c.t, 2), x: 2.4, z: -3, yaw: -6, face: 'happy' });
+  c.tag('BELIEVED 2/3', COUNT);
+  return { set: hall, cam: glide(cam(-.4, 4.2, 0, 14), cam(-.9, 4.4, .5, 11), c.u) };
+});
+shot('loop', (c) => {
+  if (c.said('when')) return opening(c, 0, false, 0);
+  pair(c, 'happy', 'happy');
+  return { set: room, cam: glide(cam(0, 4.2, 0, 13), cam(0, 4.2, 0, 15), c.u) };
 });

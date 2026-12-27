@@ -39,12 +39,13 @@ const COVER = { at: 1.6, lines: [['BEAR vs', 215, '#ffffff', 330, -3], ['HAMSTER
   put(noah, { ...POSES.stand(0), x: 3.0, y: -.9, z: 2.8, yaw: -22, armL: [60, 30, 100], armR: [60, 30, 100], head: [0, -10, 6], face: 'scared' }, .66);
   return { set: coverSet, cam: cam(0, 4.2, 0, 15.5, 0, .2) };
 } };
-shot('hook', (c) => {
-  show(beast, -3.2, 0, -3, c.said('bear.') ? 1.4 : 1.3, 16); put(tyler, { ...POSES.cheer(c.t), x: -3.3, z: 1, yaw: 20, face: 'grin' });
+const opening = (c, el, hit, u) => {
+  show(beast, -3.2, 0, -3, hit ? 1.4 : 1.3, 16); put(tyler, { ...POSES.cheer(c.t), x: -3.3, z: 1, yaw: 20, face: 'grin' });
   put(noah, { ...POSES.stand(c.t), x: 3.3, z: .5, yaw: -22, head: [8, -28, 0], face: 'scared' });
   show(desk, 1.1, 0, 5); show(biscuit, 1.1, 2.36, 5, .82 + .03 * Math.sin(c.t * 20), -8);
-  return { set: room, cam: glide(cam(0, 2.8, 0, 24, 0, 3.5), cam(0, 2.8, 0, 21, 0, 3.5), c.u), shake: c.el < 1 ? .15 * Math.exp(-c.el * 3) : 0 };
-});
+  return { set: room, cam: glide(cam(0, 2.8, 0, 24, 0, 3.5), cam(0, 2.8, 0, 21, 0, 3.5), u), shake: el < 1 ? .15 * Math.exp(-el * 3) : 0 };
+};
+shot('hook', (c) => opening(c, c.el, c.said('bear.'), c.u));
 shot('rule', (c) => {
   const pets_ = [[kitty, .4], [biscuit, .75], [stripes_, 1.05]];
   [-4.6, 0, 4.6].forEach((x, i) => { put(crowd[i], { ...(i === 2 ? POSES.cheer(c.t) : POSES.stand(c.t, i)), x, z: -3, face: ['worry', 'smile', 'happy'][i] }); show(desks[i], x, 0, 1); const at = c.said('your') ? easeOut((c.since('your') - i * .45) / .3) : 0; if (at > 0) show(pets_[i][0], x, 2.36, 1, pets_[i][1] * back(at)); });
@@ -125,7 +126,17 @@ shot('yes', (c) => {
 });
 shot('sock', (c) => {
   show(biscuit, 1.6, 0, -3, big, -10); breathe(biscuit, c, big);
-  put(noah, { ...POSES.stand(c.t), x: -4.2, z: 3, yaw: 40, armR: [130, 10, 20], head: [-20, 16, 0], face: c.said('checked.') ? 'sideeye' : 'awkward' });
-  const k = easeOut(c.el / .8); show(sock, lerp(-2.6, 1.3, k), lerp(5.4, 10.4, k) + (c.said('checked.') ? -.3 * c.since('checked.') : 0), lerp(3, -2, k), 1); sock.rotation.z = -.3 * k;
+  put(noah, { ...POSES.stand(c.t), x: -4.2, z: 3, yaw: 40, armR: [130, 10, 20], head: [-20, 16, 0], face: c.said('anymore.') ? 'sideeye' : 'awkward' });
+  const k = easeOut(c.el / .8); show(sock, lerp(-2.6, 1.3, k), lerp(5.4, 10.4, k) + (c.said('anymore.') ? -.3 * c.since('anymore.') : 0), lerp(3, -2, k), 1); sock.rotation.z = -.3 * k;
   return { set: open, sky: '#8ecbff', cam: glide(cam(0, 6.4, -1, 30, 0, 1.5), cam(-.5, 6, -1, 27, 0, 1.5), c.u) };
+});
+shot('lose', (c) => {
+  seat(c); show(desks[0], .2, 0, .6);
+  put(noah, { ...POSES.sit(c.t), x: .2, z: -1.2, yaw: 20, head: [0, 30, 0], face: c.said('lose') ? 'worry' : 'focus' });
+  return { set: room, cam: glide(cam(1.8, 3.8, 0, 17, 0, 2), cam(1.8, 3.8, 0, 13.5, 0, 1.6), c.u) };
+});
+shot('loop', (c) => {
+  if (c.said('when')) return opening(c, 0, false, 0);
+  pets(c); pairUp(c, 'happy', 'happy');
+  return { set: open, sky: '#ff9fc0', cam: glide(cam(0, 4.4, 4, 15), cam(0, 4.6, 4, 17), c.u) };
 });

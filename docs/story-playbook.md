@@ -2,7 +2,7 @@
 
 How to write and package the next Roblox story. Run `python make.py <slug> check` from `roblox/videos/` before voicing; `voice` runs it too.
 
-Sources: three reference slides the user shared on 2026-12-26 (script structure, title and thumbnail, hooks) and the reference channels' own numbers. Batch 1 (`girlfriend`, `float`, `hamster`) predates these rules, so it fails `check` and is the baseline to compare against. Batch 2 (`potato`, `nametag`, `bestie`) is the first with a sendable premise and a looping ending.
+Sources: three reference slides the user shared on 2026-12-26 (script structure, title and thumbnail, hooks) and the reference channels' own numbers. All six stories follow these rules since 2026-12-27. The only earlier-format baselines are the two Scoreboard videos and what was posted before them.
 
 ## 1. Look at the niche (each batch)
 
@@ -26,9 +26,20 @@ Snapshot, 2026-12-26 (38 videos):
 
 Pick a rule a viewer would send to one particular person: "that is so you". Name that person in `send_to` (the friend who never texts back, your best friend). If nobody comes to mind, pick another premise.
 
+## Attention loop (every story)
+
+Four steps, from the slides the user shared on 2026-12-27.
+
+1. **Stakes** (`stakes`, first half): someone to root for, something that can be lost, and a reason it is urgent. "If she moves, I lose her."
+2. **Big question**: the hook plus the town rule must leave one question in the viewer's head.
+3. **Head fake** (`head_fake`, after the stakes): lead the viewer to expect A, then give B. "We need to talk." becomes "I like you too."
+4. **Re-hook**: open the next loop as soon as one closes; the last line stops mid-sentence into the hook.
+
+`check` verifies where `stakes` and `head_fake` sit; whether they land is a judgement call.
+
 ## 3. Hook
 
-Write five, one of each type, then pick.
+Write five, one of each type, then pick. For hooks and titles also try: a specific number, a contrast, a mistake, a warning ("Never…"), a result first, a question the viewer answers about themselves. Never borrow a real person's name or claim anything the story does not show.
 
 | `hook_type` | Shape |
 |---|---|
@@ -73,7 +84,8 @@ Cast repeats: Noah (narrator), Zara (crush), Tyler (show-off), Principal Cruz, M
 ```json
 "meta": {
   "title": "…", "titles": ["…", "…", "…", "…", "…"],
-  "hook_type": "story", "trigger": "desire", "payoff": "<line id>", "send_to": "your best friend",
+  "hook_type": "story", "trigger": "desire", "send_to": "your best friend",
+  "stakes": "<line id>", "head_fake": "<line id>", "payoff": "<line id>",
   "hook": "…", "question": "…?", "hashtags": "#roblox #storytime #crush", "alt": "…"
 }
 ```

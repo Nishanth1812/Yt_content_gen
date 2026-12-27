@@ -48,12 +48,13 @@ const COVER = { at: 1.1, lines: [["DON'T", 210, '#ffffff', 345, -3], ['BLUSH!', 
   [[-3.8, 6.4, -1, 2], [3.7, 6.9, -1, 2.6], [3.3, 1.6, 0, 1.8], [-4.0, 3.0, -2, 1.6], [2.4, -1.6, 1, 1.4]].forEach(([x, y, z, s], i) => show(coverHearts[i], x, y, z, s));
   return { set: coverSet, cam: cam(0, 2.7, 0, 16.5, 0, .5) };
 } };
-shot('hook', (c) => {
+const opening = (c, el, hit, u) => {
   put(zara, { ...POSES.sit(c.t), x: 2.8, y: 0, z: -.6, head: [-30, -20, 0], face: 'shock' });
   show(desk, 0, 0, 1.4); desk.visible = true;
-  put(noah, { ...POSES.flail(c.t * .5), x: -.4, y: 6.8 + .12 * Math.abs(Math.sin(c.el * 6)), z: 0, face: 'scared' });
-  return { set: room, cam: glide(cam(.6, 8.9, 0, 18, 0, -5), cam(.2, 9.3, 0, 15.5, 0, -5.5), c.u), shake: c.said('ceiling.') ? .18 * Math.exp(-c.since('ceiling.') * 5) : 0 };
-});
+  put(noah, { ...POSES.flail(c.t * .5), x: -.4, y: 6.8 + .12 * Math.abs(Math.sin(el * 6)), z: 0, face: 'scared' });
+  return { set: room, cam: glide(cam(.6, 8.9, 0, 18, 0, -5), cam(.2, 9.3, 0, 15.5, 0, -5.5), u), shake: hit ? .18 * Math.exp(-c.since('ceiling.') * 5) : 0 };
+};
+shot('hook', (c) => opening(c, c.el, c.said('ceiling.'), c.u));
 shot('rule', (c) => {
   crowd.slice(0, 3).forEach((K, i) => { const up = c.said('blush') ? easeOut((c.since('blush') - i * .2) / 1) * (2 + i * 1.3) : 0; put(K, { ...(up > .1 ? floaty(c.t, i) : POSES.stand(c.t, i)), x: (i - 1) * 3.8, y: up, z: -1.5, face: c.said('blush') ? 'happy' : 'smile' }); });
   return { set: room, cam: glide(cam(0, 4.8, -1.5, 19), cam(0, 5.6, -1.5, 18), c.u) };
@@ -131,4 +132,14 @@ shot('top', (c) => {
   put(noah, { ...POSES.sit(c.t), x: -1.6, y: lerp(9, 1.5, hit), z: .3, face: c.said('him.') ? 'awkward' : 'wince' });
   put(zara, { ...POSES.sit(c.t, 1), x: 1.8, y: lerp(10, 1.5, hit), z: .3, face: c.said('him.') ? 'happy' : 'wince' });
   return { set: yard, sky: '#8ecbff', cam: glide(cam(0, 2.6, 0, 17, 0, 3), cam(0, 2.8, 0, 14.5, 0, 2.5), c.u), shake: c.el > .2 ? .3 * Math.exp(-(c.el - .2) * 6) : 0 };
+});
+shot('gone', (c) => {
+  put(crowd[0], { ...floaty(c.t), x: 1.6 + .4 * Math.sin(c.t * 2), y: 3 + c.el * 3.2, z: -3, face: 'scared' });
+  put(noah, { ...POSES.stand(c.t), x: -2.4, z: 1, yaw: 30, head: [-30, 20, 0], face: c.said('gone.') ? 'shock' : 'worry' });
+  return { set: street, sky: '#7cc6ff', cam: glide(cam(0, 4.6, -1, 19, 0, 1), cam(0, 7.6, -2, 23, 0, 0), c.u) };
+});
+shot('loop', (c) => {
+  if (c.said('day')) return opening(c, 0, false, 0);
+  drift(c); couple(c, 2.2, 'happy', 'happy');
+  return { set: air, sky: '#ff9fc0', cam: glide(cam(0, 4.6, 0, 17), cam(0, 4.6, 0, 19), c.u) };
 });

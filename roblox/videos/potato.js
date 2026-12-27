@@ -119,3 +119,15 @@ shot('loop', (c) => {
   rain(c);
   return { set: home, cam: glide(cam(0, 3.8, 2, 17), cam(0, 4.0, 2, 15), c.u) };
 });
+const fries = phone(3.4, 3.2, ['FRIES', 'TONIGHT'], '#fff4c2'), talk = phone(4.6, 4.6, ['WE NEED', 'TO TALK'], '#ffd9d9');
+shot('fries', (c) => {
+  show(desk, 1.5, 0, 2.6); show(spud, 1.5, 2.36, 2.6, .9, -15);
+  put(noah, { ...POSES.panic(c.t), x: -2, z: 1, yaw: 16, face: c.said('fries.') ? 'yell' : 'worry' });
+  if (c.said('mom')) show(fries, 1.6, 6.6, .5, back(clamp(c.since('mom') / .3)));
+  return { set: home, cam: glide(cam(0, 4.4, 1.5, 17, 0, 1.6), cam(0, 4.4, 1.5, 15.5, 0, 1.4), c.u) };
+});
+shot('talk', (c) => {
+  show(talk, 0, 5.4, -.5, .9 * back(clamp(c.el / .25)) + .02); show(desk, 0, 0, 2.6); show(spud, 1.3, 2.36, 2.6, .7, -20);
+  put(noah, { ...POSES.stand(c.t), x: -2.6, z: 1.6, yaw: 30, face: 'scared' });
+  return { set: home, cam: glide(cam(0, 4.2, 0, 19), cam(0, 4.4, 0, 17), c.u), shake: .1 * Math.exp(-c.el * 6) };
+});

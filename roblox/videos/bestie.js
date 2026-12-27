@@ -121,3 +121,9 @@ shot('loop', (c) => {
   rain(c);
   return { set: room, cam: glide(cam(0, 4, 1, 25, 0, 1.4), cam(0, 4, 1, 22, 0, 1.2), c.u) };
 });
+shot('secret', (c) => {
+  put(noah, { ...POSES.stand(c.t), x: -.6, z: 1.2, yaw: 8, face: c.said('Zara,') ? 'awkward' : 'worry' });
+  put(max, { ...POSES.stand(c.t), x: 2.8, z: .6, yaw: -20, face: 'smile' });
+  if (c.said('Zara,')) { put(zara, { ...POSES.stand(c.t, 2), x: -3.8, z: -1.4, yaw: 30, face: 'happy' }); beat(c, -.6, 3.0, 2.5, 1.1); }
+  return { set: room, cam: glide(cam(-.2, 3.6, .8, 20, 0, 1), cam(-.4, 3.6, .8, 17, 0, 1), c.u) };
+});

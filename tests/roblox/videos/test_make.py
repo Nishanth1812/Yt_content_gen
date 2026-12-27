@@ -76,7 +76,7 @@ def test_shots_may_only_wait_for_words_in_their_line(story, word, ok):
 def write_story(story, hook="I lied at lunch.", filler=104, last="It was true when", **meta):
     titles = ["T1", "T2", "T3", "T4", "T5"]
     meta = {**META, "title": "T1", "titles": titles, "hook_type": "story", "trigger": "surprise", "payoff": "c",
-            "send_to": "a friend", **meta}
+            "stakes": "a", "head_fake": "b", "send_to": "a friend", **meta}
     lines = [["a", hook, 0, []], ["b", "word " * filler, 0, []], ["c", last, 0, []]]
     (story / "stories.json").write_text(json.dumps({"s": {"meta": meta, "lines": lines}}), encoding="utf-8")
 
@@ -99,6 +99,10 @@ def test_lint_accepts_a_story_at_both_length_limits(story, filler, short):
     ({"hook_type": "other"}, "hook_type"),
     ({"trigger": None}, "trigger"),
     ({"payoff": "a"}, "payoff"),
+    ({"stakes": "c"}, "stakes must"),
+    ({"stakes": None}, "stakes must"),
+    ({"head_fake": "a"}, "head_fake"),
+    ({"head_fake": "missing"}, "head_fake"),
     ({"titles": ["T1", "T1", "T2", "T3", "T4"]}, "titles"),
     ({"title": "Unlisted"}, "titles"),
     ({"question": "Tell me."}, "question"),
