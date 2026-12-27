@@ -2,7 +2,9 @@
 
 The owner CLI controls the same SQLite queue used by the publisher worker. Use
 `--db` when the worker is configured with a non-default database; the default
-is `backend/queue_state.sqlite3`, and `YT_PUBLISH_DB` can set that path.
+is `backend/queue_state.sqlite3`, and `YT_PUBLISH_DB` can set that path. Every
+lane (V2 worker, Sideplot, the daily run) uses this one database, so
+`pause` stops all of them; see [DAILY_OPS.md](DAILY_OPS.md).
 
 ```sh
 python -m backend.publish_cli --db backend/queue_state.sqlite3 status
@@ -47,6 +49,12 @@ python -m backend.publish_cli --db backend/queue_state.sqlite3 reconcile JOB_ID 
   --outcome not_uploaded --note "Searched the authorized channel; no matching upload found"
 ```
 
+`reconcile --auto` (needs a token with the `youtube.readonly` scope) matches UNCERTAIN jobs
+against the channel's recent uploads and confirms only an exact, unique match on title,
+private visibility and publishAt; anything else stays UNCERTAIN for the steps above.
+Releasing a lane ledger row (`lane:*` job ids) with `--outcome not_uploaded` cancels it so its
+IST day is free again.
+
 Reconciliation requires an explicit outcome and nonblank note. It only accepts
 jobs currently in `UNCERTAIN`. An existing receipt ID must agree with an
 `uploaded` outcome. A reconciliation note is an audit record, not an identity
@@ -60,8 +68,9 @@ import creates a `.bak` next to the JSON file before importing. Imported jobs
 without usable approval evidence remain blocked in `UNCERTAIN`; inspect each in
 YouTube Studio and reconcile it as the owner. Do not replay ambiguous entries.
 
-For quota recovery, check the YouTube API quota reset and errors first. Keep the
-queue paused while quota is exhausted. Resume once the quota window recovers;
+Quota exhaustion is handled automatically: the job is requeued after the next Pacific
+midnight and claims are blocked until then (`quota_hit` alert). Check the YouTube API
+quota reset and errors first if it persists. Pausing the queue is only needed for manual work. Resume once the quota window recovers;
 normal bounded retry policy handles only jobs known not to have started an
 upload. `UNCERTAIN` jobs still require manual reconciliation.
 

@@ -4,12 +4,15 @@ from datetime import datetime
 from typing import Optional, List
 
 from backend.publish_queue import PublishQueue, PublishJobSpec, import_legacy_json_queue
+from backend.publish_state import default_publish_db
 
 
 class QueueManager:
-    def __init__(self, state_file: str = None):
+    def __init__(self, state_file: str = None, queue_db=None):
         self.state_file = Path(state_file or Path(__file__).parent / 'queue_state.json')
-        self.queue = PublishQueue(self.state_file.with_suffix('.sqlite3'))
+        # An explicit state_file keeps its sibling .sqlite3 (tests, tools); otherwise the one shared DB.
+        db_path = queue_db or (self.state_file.with_suffix('.sqlite3') if state_file else default_publish_db())
+        self.queue = PublishQueue(db_path)
         if self.state_file.exists():
             import_legacy_json_queue(self.state_file, self.queue)
 
@@ -29,7 +32,7 @@ class QueueManager:
         required = ('id', 'channel', 'video_path', 'video_sha256', 'title', 'publish_at_utc', 'approval_hash', 'run_dir')
         if any(not short_data.get(key) for key in required):
             raise ValueError('publishing requires media, schedule, QA and approval evidence')
-        spec = PublishJobSpec(short_data['channel'], Path(short_data['video_path']), short_data['video_sha256'], short_data['title'], short_data.get('description', ''), tuple(short_data.get('tags', ())), datetime.fromisoformat(short_data['publish_at_utc']), short_data['approval_hash'])
+        spec = PublishJobSpec(short_data['channel'], Path(short_data['video_path']), short_data['video_sha256'], short_data['title'], short_data.get('description', ''), tuple(short_data.get('tags', ())), datetime.fromisoformat(short_data['publish_at_utc']), short_data['approval_hash'], Path(short_data['thumbnail_path']) if short_data.get('thumbnail_path') else None)
         record = dict(short_data, status='approved', created_at=datetime.now().isoformat())
         self.queue.enqueue(spec, Path(short_data['run_dir']), adapter_record=(record['id'], json.dumps(record)))
         return record['id']

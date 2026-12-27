@@ -1,8 +1,7 @@
 """Channel-local scheduling; callers provide bookings for the requested channel.
 
 Defaults use 10:00–22:00 and at most one upload per day, in Asia/Kolkata
-for Sideplot (matching its +05:30 example) and UTC for ClipNova and
-PlotFlicks. Sideplot's existing uploader requires an explicit offset and has
+for Sideplot (matching its +05:30 example) and UTC for PlotFlicks. Sideplot's existing uploader requires an explicit offset and has
 no fixed window. These conservative defaults are policy choices, not channel
 requirements. Windows are half-open and slots are hourly from their start.
 
@@ -19,9 +18,21 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-CHANNEL_TIMEZONES: dict[str, str] = {'Sideplot': 'Asia/Kolkata', 'ClipNova': 'UTC', 'PlotFlicks': 'UTC'}
+CHANNEL_TIMEZONES: dict[str, str] = {'Sideplot': 'Asia/Kolkata', 'PlotFlicks': 'UTC'}
 CHANNEL_WINDOWS: dict[str, tuple[time, time]] = {name: (time(10), time(22)) for name in CHANNEL_TIMEZONES}
 CHANNEL_DAILY_QUOTAS: dict[str, int] = {name: 1 for name in CHANNEL_TIMEZONES}
+
+
+_FIXED_ZONES = {'UTC': timezone.utc, 'Asia/Kolkata': timezone(timedelta(hours=5, minutes=30))}
+
+
+def _zone(name: str):
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError:  # tzdata missing (Windows): built-in channel zones have no DST, so fixed offsets are exact
+        if name in _FIXED_ZONES:
+            return _FIXED_ZONES[name]
+        raise
 
 
 class AmbiguousLocalTime(ValueError):
@@ -63,7 +74,7 @@ def _load_config(path: str) -> tuple[dict, dict, dict]:
             zone = entry['timezone']
             if not isinstance(zone, str):
                 raise ValueError('timezone must be a string')
-            ZoneInfo(zone)
+            _zone(zone)
             start = time.fromisoformat(entry['window_start'])
             end = time.fromisoformat(entry['window_end'])
             quota = entry['daily_quota']
@@ -88,7 +99,7 @@ def next_slot(channel: str, after_utc: datetime, taken: Iterable[datetime]) -> d
     if start.tzinfo is not None or end.tzinfo is not None or start >= end or quota < 1:
         raise ValueError(f'invalid scheduling configuration for channel {channel!r}')
     after = _utc(after_utc)
-    zone = ZoneInfo(zones[channel])
+    zone = _zone(zones[channel])
     occupied = {_utc(item) for item in taken}
     counts = Counter(item.astimezone(zone).date() for item in occupied)
     first_day = after.astimezone(zone).date()

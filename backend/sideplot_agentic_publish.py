@@ -18,6 +18,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Callable
 
+from backend.publish_state import default_publish_db
 from backend.sideplot_youtube_schedule import (
     DEFAULT_CATEGORY_ID,
     DEFAULT_STATE_PATH,
@@ -108,6 +109,7 @@ def publish(
     expect_channel_id: str | None = None,
     category_id: str = DEFAULT_CATEGORY_ID,
     state_file: Path = DEFAULT_STATE_PATH,
+    queue_db: Path | None = None,
     token_file: Path = DEFAULT_TOKEN_PATH,
     videos_root: Path | None = None,
     environ: Mapping[str, str] | None = None,
@@ -142,6 +144,8 @@ def publish(
         expect_channel_id=expect_channel_id,
         category_id=category_id,
         state_file=Path(state_file),
+        # Always the shared queue: `publish_cli pause` stops this lane and slots come from SQLite.
+        queue_db=Path(queue_db) if queue_db else default_publish_db(),
         token_file=Path(token_file),
         videos_root=Path(videos_root) if videos_root else None,
     )
@@ -167,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expect-channel-id", default=None, help="expected Brand channel id (passed through)")
     parser.add_argument("--category-id", default=DEFAULT_CATEGORY_ID, help="YouTube category id (passed through)")
     parser.add_argument("--state-file", type=Path, default=DEFAULT_STATE_PATH, help="durable state file (owned by the scheduler)")
+    parser.add_argument("--queue-db", type=Path, default=None, help="shared publish queue (default: YT_PUBLISH_DB or backend/queue_state.sqlite3)")
     parser.add_argument("--token-file", type=Path, default=DEFAULT_TOKEN_PATH, help="schedule token file (used only when executing)")
     parser.add_argument("--videos-root", type=Path, default=None, help="root used to resolve a bare Video_N folder name")
     args = parser.parse_args(argv)
@@ -183,6 +188,7 @@ def main(argv: list[str] | None = None) -> int:
             expect_channel_id=args.expect_channel_id,
             category_id=args.category_id,
             state_file=Path(args.state_file),
+            queue_db=args.queue_db,
             token_file=Path(args.token_file),
             videos_root=Path(args.videos_root) if args.videos_root else None,
         )

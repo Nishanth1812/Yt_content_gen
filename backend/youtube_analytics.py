@@ -7,7 +7,7 @@ import os
 import re
 import statistics
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -35,6 +35,10 @@ RETENTION_MIN_AGE_DAYS = 28
 RETENTION_MAX_AGE_DAYS = 365
 RETENTION_MAX_VIDEOS = 8
 RETENTION_MIN_SAMPLE = 5
+#: Young-channel floors for a clearly labelled "directional" read (never a planning cue).
+DIRECTIONAL_MIN_VIEWS = 100
+DIRECTIONAL_MIN_AGE_DAYS = 3
+DIRECTIONAL_MIN_SAMPLE = 3
 RETENTION_MAX_AGE_DAYS_CACHED = 30
 #: Where a curve is sampled. These are positions in the video, not seconds.
 RETENTION_SEGMENTS: tuple[float, ...] = (0.10, 0.50, 0.90)
@@ -435,7 +439,12 @@ def _load_report(report_path) -> tuple[dict[str, Any] | None, RetentionEvidence 
     return report, None, source
 
 
-def retention_evidence(report_path=PLANNING_REPORT_PATH, *, today=None) -> RetentionEvidence:
+def directional_retention_evidence(report_path=PLANNING_REPORT_PATH, *, today=None) -> RetentionEvidence:
+    """Same report with young-channel floors; status is ``directional`` and never usable as a cue."""
+    return retention_evidence(report_path, today=today, directional=True)
+
+
+def retention_evidence(report_path=PLANNING_REPORT_PATH, *, today=None, directional=False) -> RetentionEvidence:
     """Read the cached curves as evidence-bound planning input.
 
     Never raises and never touches the network: a missing, malformed, stale or
@@ -443,6 +452,9 @@ def retention_evidence(report_path=PLANNING_REPORT_PATH, *, today=None) -> Reten
     fall back to planning without analytics instead of failing the build.
     """
     today = today or date.today()
+    min_views = DIRECTIONAL_MIN_VIEWS if directional else RETENTION_MIN_VIEWS
+    min_age = DIRECTIONAL_MIN_AGE_DAYS if directional else RETENTION_MIN_AGE_DAYS
+    min_sample = DIRECTIONAL_MIN_SAMPLE if directional else RETENTION_MIN_SAMPLE
     report, unavailable, source = _load_report(report_path)
     if unavailable is not None:
         return replace(unavailable, source=source)
@@ -509,7 +521,7 @@ def retention_evidence(report_path=PLANNING_REPORT_PATH, *, today=None) -> Reten
             or not math.isfinite(video_age)
         ):
             continue
-        if video_views < RETENTION_MIN_VIEWS or not RETENTION_MIN_AGE_DAYS <= video_age <= RETENTION_MAX_AGE_DAYS:
+        if video_views < min_views or not min_age <= video_age <= RETENTION_MAX_AGE_DAYS:
             continue
         points = _curve_points(video)
         if points is None:
@@ -524,18 +536,18 @@ def retention_evidence(report_path=PLANNING_REPORT_PATH, *, today=None) -> Reten
         "curves_refreshed_at": curve_date.isoformat(),
         "snapshot_age_days": snapshot_age,
         "curve_age_days": curve_age,
-        "min_views": RETENTION_MIN_VIEWS,
-        "age_window": (RETENTION_MIN_AGE_DAYS, RETENTION_MAX_AGE_DAYS),
+        "min_views": min_views,
+        "age_window": (min_age, RETENTION_MAX_AGE_DAYS),
         "video_ages": tuple(sorted(ages)),
         "median_views": round(statistics.median(views), 1) if views else None,
         "selection": str(refresh_info.get("selection", "")) if isinstance(refresh_info, Mapping) else "",
     }
-    if len(sample) < RETENTION_MIN_SAMPLE:
+    if len(sample) < min_sample:
         return RetentionEvidence(
             status="small_sample",
             reason=(
                 f"Only {len(sample)} fresh, complete curves meet the age/view floor; at least "
-                f"{RETENTION_MIN_SAMPLE} are required for segment guidance. No story change is supported; "
+                f"{min_sample} are required for segment guidance. No story change is supported; "
                 "refresh again when more videos qualify."
             ),
             sample_size=len(sample),
@@ -586,6 +598,27 @@ def retention_evidence(report_path=PLANNING_REPORT_PATH, *, today=None) -> Reten
             "the segment ranking is not a pattern this sample supports."
         )
 
+    if directional:
+        confidence = "directional"
+        caveats.append(
+            f"DIRECTIONAL ONLY: {len(sample)} young-channel videos (>= {min_views} views, >= {min_age} days) "
+            "is below the 5-video planning floor; read it as a hint to test, not a pattern."
+        )
+        return RetentionEvidence(
+            status="directional",
+            reason=(
+                f"Directional only ({len(sample)} videos, young channel): {weakest} is the weakest segment for "
+                f"{agreement:.0%} of them. Not enough to change story structure; test one controlled variation."
+            ),
+            sample_size=len(sample),
+            segments=segments,
+            weakest=weakest,
+            agreement=agreement,
+            spread=spread,
+            confidence=confidence,
+            caveats=tuple(caveats),
+            **common,
+        )
     return RetentionEvidence(
         status="ready",
         sample_size=len(sample),
@@ -698,7 +731,7 @@ UNAVAILABLE_SIGNAL_NOTES: tuple[tuple[str, str], ...] = (
     ),
     (
         "swipe_away_rate",
-        "not reported by YouTube Analytics; no Shorts-style swipe-away figure is available",
+        "not in the API report; import a YouTube Studio CSV (import_studio_csv) for swipe-away and CTR",
     ),
     (
         "instagram_metrics",
@@ -997,6 +1030,100 @@ def build_report(videos, rows, as_of, channel=None):
         "videos": records,
     }
 
+
+
+# ---------------------------------------------------------------------------
+# Post-publish snapshots (48 h / 7 d) and YouTube Studio CSV import.
+# Offline helpers only: no network, no credentials.
+# ---------------------------------------------------------------------------
+
+SNAPSHOT_AGES_HOURS = (48, 168)
+#: A snapshot is only comparable if taken close to its target age; later is "missed".
+SNAPSHOT_GRACE_HOURS = {48: 36, 168: 72}
+
+
+def _as_utc(value) -> datetime | None:
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+
+
+def snapshots_due(published_at, taken=(), now=None) -> list[int]:
+    """Target ages (hours) whose snapshot is due now and not yet taken.
+
+    A target is due once the video is at least that old and still inside its grace window,
+    so a lifetime counter read days late is never filed as a 48 h figure.
+    """
+    published = _as_utc(published_at)
+    if published is None:
+        return []
+    age = ((_as_utc(now) if now is not None else datetime.now(timezone.utc)) - published).total_seconds() / 3600
+    return [h for h in SNAPSHOT_AGES_HOURS
+            if h not in set(taken) and h <= age <= h + SNAPSHOT_GRACE_HOURS[h]]
+
+
+def _csv_number(value):
+    text = str(value or "").strip().replace(",", "").replace("%", "")
+    if ":" in text:  # m:ss or h:mm:ss durations -> seconds
+        try:
+            total = 0.0
+            for part in text.split(":"):
+                total = total * 60 + float(part)
+            return total
+        except ValueError:
+            return None
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+_STUDIO_COLUMNS = (  # (substring of the normalised header, output key); first match wins
+    ("clickthrough", "ctr_percent"),
+    ("impressions", "impressions"),
+    ("stayedtowatch", "stayed_to_watch_percent"),
+    ("swipe", "swipe_away_percent"),
+    ("averagepercentage", "averageViewPercentage"),
+    ("averageviewduration", "averageViewDuration"),
+    ("views", "views"),
+)
+
+
+def import_studio_csv(path) -> dict[str, dict[str, float]]:
+    """Parse a YouTube Studio table export into ``{video_id: metrics}``.
+
+    Understands impressions, CTR, views, stayed-to-watch, swipe-away and average view
+    duration/percentage; swipe-away is derived as ``100 - stayed_to_watch`` when only
+    the latter is exported. Unknown columns and the totals row are ignored.
+    """
+    import csv
+
+    with open(path, newline="", encoding="utf-8-sig") as handle:
+        rows = list(csv.DictReader(handle))
+    out: dict[str, dict[str, float]] = {}
+    for row in rows:
+        normalised = {re.sub(r"[^a-z]", "", str(k).lower()): v for k, v in row.items() if k}
+        video_id = str(normalised.get("content") or normalised.get("videoid") or "").strip()
+        if not video_id or video_id.lower() == "total":
+            continue
+        metrics: dict[str, float] = {}
+        for header, raw in normalised.items():
+            if header in {"content", "videoid", "videotitle", "videopublishtime", "duration"}:
+                continue
+            key = next((name for needle, name in _STUDIO_COLUMNS if needle in header), None)
+            value = _csv_number(raw)
+            if key and value is not None and key not in metrics:
+                metrics[key] = value
+        if "swipe_away_percent" not in metrics and "stayed_to_watch_percent" in metrics:
+            metrics["swipe_away_percent"] = round(100 - metrics["stayed_to_watch_percent"], 4)
+        out[video_id] = metrics
+    return out
 
 
 def _analytics_rows(analytics, metrics, as_of, start_date, channel_id, video_ids):

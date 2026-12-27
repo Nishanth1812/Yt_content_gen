@@ -7,6 +7,7 @@ from typing import Optional
 
 
 try:
+    from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from google_auth_oauthlib.flow import InstalledAppFlow
     from googleapiclient.discovery import build
@@ -15,6 +16,32 @@ try:
     _GOOGLE_AVAILABLE = True
 except ImportError:
     _GOOGLE_AVAILABLE = False
+
+
+CHUNK_SIZE = 8 * 1024 * 1024  # resumable chunk; must be a multiple of 256 KiB
+UPLOAD_LOG_KEEP_DAYS = 60
+UPLOAD_LOG_MAX_FILES = 500
+
+
+class CredentialsUnavailable(RuntimeError):
+    """No usable OAuth token and prompting is not allowed (raised before any upload request)."""
+
+
+class PastPublishTime(ValueError):
+    """publishAt is not in the future; raised before any network request."""
+
+
+def non_interactive() -> bool:
+    """True under Task Scheduler/CI: never open a browser or wait for consent."""
+    return os.environ.get("YT_NON_INTERACTIVE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _alert(event: str, message: str) -> None:
+    try:
+        from core.notify import notify
+        notify(event, message, level="error")
+    except Exception:
+        pass
 
 
 def _write_credentials_file(token_path: Path, creds) -> None:
@@ -85,11 +112,23 @@ def get_youtube_credentials(token_path: Optional[str] = None) -> Optional[Creden
     if token_path.exists():
         try:
             creds = Credentials.from_authorized_user_file(str(token_path), ['https://www.googleapis.com/auth/youtube.upload'])
+            if non_interactive() and not creds.valid and creds.expired and creds.refresh_token:
+                # Refresh up front: a revoked/expired (Testing-mode, 7-day) refresh token would
+                # otherwise surface mid-request, where the outcome is misread as uncertain.
+                creds.refresh(Request())
+                _write_credentials_file(token_path, creds)
             if creds.valid or creds.expired and creds.refresh_token:
                 return creds
         except Exception as e:
             print(f"Warning: Existing credentials invalid: {e}")
+            if non_interactive():
+                _alert("oauth_failure", f"YouTube token refresh failed ({type(e).__name__}); re-authorize interactively")
+                raise CredentialsUnavailable(f"token refresh failed: {type(e).__name__}") from e
             # Continue with re-authentication
+
+    if non_interactive():
+        _alert("oauth_failure", f"No usable YouTube token at {token_path}; run the uploader once interactively")
+        raise CredentialsUnavailable(f"no usable token at {token_path} and YT_NON_INTERACTIVE is set")
     
     # Check if client_secrets.json exists
     client_secrets_path = Path(__file__).parent / "client_secrets.json"
@@ -102,6 +141,7 @@ def get_youtube_credentials(token_path: Optional[str] = None) -> Optional[Creden
         flow = InstalledAppFlow.from_client_secrets_file(
             str(client_secrets_path),
             ['https://www.googleapis.com/auth/youtube.upload']
+            + [x.strip() for x in os.environ.get('YT_OAUTH_EXTRA_SCOPES', '').split(',') if x.strip()]
         )
         
         print(f"\n[YouTube] Authentication Required")
@@ -153,7 +193,7 @@ def _scheduled_publish_at(short):
     if instant.microsecond:
         raise ValueError('publish time must use whole seconds')
     if instant <= datetime.now(timezone.utc):
-        raise ValueError('publish time must be in the future')
+        raise PastPublishTime('publish time must be in the future')
     return _utc_publish_at(instant)
 
 
@@ -233,7 +273,7 @@ def upload_to_youtube(short: dict, creds: Optional[Credentials] = None, *, recei
         
         media = MediaFileUpload(
             video_path,
-            chunksize=-1,
+            chunksize=CHUNK_SIZE,
             resumable=True,
             mimetype='video/mp4'
         )
@@ -253,7 +293,18 @@ def upload_to_youtube(short: dict, creds: Optional[Credentials] = None, *, recei
         # Execute upload with progress tracking
         response = None
         while response is None:
-            status, response = request.next_chunk()
+            try:
+                status, response = request.next_chunk(num_retries=3)  # retries 5xx/transport inside one chunk
+            except TypeError as exc:
+                if 'num_retries' not in str(exc):
+                    raise
+                status, response = request.next_chunk()
+            heartbeat = short.get('_heartbeat')
+            if heartbeat is not None:
+                try:
+                    heartbeat()  # keep the 10-minute queue lease alive on long uploads
+                except Exception:
+                    pass
             if status:
                 progress = int(status.progress() * 100)
                 print(f"      Upload progress: {progress}% ({status.total_size} bytes)")
@@ -267,7 +318,7 @@ def upload_to_youtube(short: dict, creds: Optional[Credentials] = None, *, recei
         print(f"[SUCCESS] Upload complete! Video ID: {video_id}")
         
         # Set thumbnail if available
-        if 'thumbnail_path' in short:
+        if 'thumbnail_path' in short and not short.get('thumbnail_deferred'):
             thumbnail_path = short['thumbnail_path']
             if Path(thumbnail_path).exists():
                 try:
@@ -299,6 +350,7 @@ def upload_to_youtube(short: dict, creds: Optional[Credentials] = None, *, recei
         log_file = log_dir / f"upload_{short['id']}_{video_id}.json"
         with open(log_file, 'w') as f:
             json.dump(log_entry, f, indent=2)
+        rotate_upload_logs(log_dir)
         
         print(f"              Log saved: {log_file}")
         
@@ -355,6 +407,84 @@ def upload_to_youtube(short: dict, creds: Optional[Credentials] = None, *, recei
             json.dump(log_entry, f, indent=2)
         
         return False
+
+
+def rotate_upload_logs(log_dir: Path, keep_days: int = UPLOAD_LOG_KEEP_DAYS, max_files: int = UPLOAD_LOG_MAX_FILES) -> int:
+    """Delete upload_*.json logs older than ``keep_days`` or beyond the newest ``max_files``."""
+    import time
+    removed = 0
+    try:
+        files = sorted((f for f in Path(log_dir).glob('upload_*.json') if f.is_file()),
+                       key=lambda f: f.stat().st_mtime, reverse=True)
+        cutoff = time.time() - keep_days * 86400
+        for index, f in enumerate(files):
+            if index >= max_files or f.stat().st_mtime < cutoff:
+                f.unlink()
+                removed += 1
+    except OSError:
+        pass
+    return removed
+
+
+def build_service(creds=None):
+    if not _GOOGLE_AVAILABLE:
+        raise CredentialsUnavailable('Google API client libraries are not installed')
+    creds = creds or get_youtube_credentials()
+    if creds is None:
+        raise CredentialsUnavailable('no YouTube credentials')
+    return build('youtube', 'v3', credentials=creds, cache_discovery=False)
+
+
+def preflight_credentials(youtube=None) -> dict:
+    """Cheap auth check before any upload work: refresh the token, then channels.list (1 quota unit).
+
+    A token granted only the upload scope cannot call channels.list (403); that is
+    reported as ``scope_limited`` and is not a failure. Never opens a browser when
+    YT_NON_INTERACTIVE is set.
+    """
+    try:
+        youtube = youtube or build_service()
+    except CredentialsUnavailable as exc:
+        return {'ok': False, 'detail': str(exc), 'scope_limited': False}
+    try:
+        youtube.channels().list(part='id', mine=True).execute()
+        return {'ok': True, 'detail': 'channels.list ok', 'scope_limited': False}
+    except Exception as exc:
+        status = getattr(getattr(exc, 'resp', None), 'status', None)
+        if status == 403 and 'insufficient' in str(exc).lower():
+            return {'ok': True, 'detail': 'token has upload scope only; channels.list skipped', 'scope_limited': True}
+        _alert('oauth_failure', f'YouTube preflight failed: {type(exc).__name__}')
+        return {'ok': False, 'detail': f'{type(exc).__name__}: {exc}'[:300], 'scope_limited': False}
+
+
+def set_thumbnail(video_id: str, thumbnail_path, creds=None, youtube=None, expected_sha256: str | None = None) -> None:
+    """thumbnails.set (50 quota units) as its own step so it can retry without re-uploading."""
+    path = Path(thumbnail_path)
+    if not path.is_file():
+        raise FileNotFoundError(f'thumbnail missing: {path}')
+    if expected_sha256:
+        import hashlib
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected_sha256:
+            raise ValueError('thumbnail changed since it was queued')
+    youtube = youtube or build_service(creds)
+    youtube.thumbnails().set(videoId=video_id, media_body=MediaFileUpload(str(path), mimetype='image/jpeg')).execute()
+
+
+def fetch_recent_uploads(youtube, max_items: int = 50) -> list[dict]:
+    """Recent uploads of the authorized channel: channels.list -> uploads playlist -> videos.list (3 units).
+
+    Needs a token with the youtube.readonly scope (the upload-only scope cannot read).
+    """
+    channel = youtube.channels().list(part='contentDetails', mine=True).execute()
+    playlist = channel['items'][0]['contentDetails']['relatedPlaylists']['uploads']
+    items = youtube.playlistItems().list(part='contentDetails', playlistId=playlist, maxResults=min(max_items, 50)).execute().get('items', [])
+    ids = [item['contentDetails']['videoId'] for item in items]
+    if not ids:
+        return []
+    videos = youtube.videos().list(part='snippet,status', id=','.join(ids)).execute().get('items', [])
+    return [{'id': v['id'], 'title': v.get('snippet', {}).get('title', ''),
+             'privacy': v.get('status', {}).get('privacyStatus'), 'publish_at': v.get('status', {}).get('publishAt')}
+            for v in videos]
 
 
 """
