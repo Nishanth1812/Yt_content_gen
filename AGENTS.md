@@ -28,7 +28,7 @@ If `delegate_task` fails with `parent_not_active` (for example after a provider 
 
 ## Project gotchas (save subagents from rediscovering them)
 - V2 publish queue operations are owner-only: use `python -m backend.publish_cli {status,reconcile,pause,resume}` and follow `docs/publishing-recovery.md`; inspect the reported SQLite path and reconcile uncertain uploads before replay.
-- ClipNova `render_shot_plan` is opt-in; existing MoviePy/ffmpeg render paths remain unchanged, and cut-over to `render_timeline` is not complete. See `docs/V2_MIGRATION.md`.
+- `render_shot_plan` is opt-in; existing MoviePy/ffmpeg render paths remain unchanged, and cut-over to `render_timeline` is not complete. See `docs/V2_MIGRATION.md`.
 - Run Python only as `.venv-impl/Scripts/python.exe`. Windows + bash.
 - ffmpeg/ffprobe are not on PATH by default. Prefix commands with:
   `export PATH="/c/Users/Devab/AppData/Local/Microsoft/WinGet/Packages/Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe/ffmpeg-7.1.1-full_build/bin:$PATH"`
@@ -40,4 +40,4 @@ If `delegate_task` fails with `parent_not_active` (for example after a provider 
 - Each fruit archetype has its OWN beat bank (`FRUIT_ARCHETYPE_BANKS` in `pipeline/dynamic_story_generator.py`), keyed by archetype name. Do not reintroduce one shared `fruit_animated` bank: `_build_beats()` picks per stage at random, so a mixed bank makes an "Apple Gym" story narrate a pineapple and fail `text_fruit_match`.
 - For every Sideplot script, package, video, caption, cover, or metadata task, read and follow [`docs/SIDEPLOT_STYLE.md`](docs/SIDEPLOT_STYLE.md). This is the durable channel brief for all sessions and agents.
 - Never run `rm -rf`/delete tracked files or touch `Content/Final Videos` finished runs without explicit user approval. Do not run `git reset`, `checkout`, `stash` or `commit` unless asked.
-- Save every new finished video in its own folder directly under its channel in `C:/Yt_Videos/`. Use `C:/Yt_Videos/Sideplot/Video_N/` for Sideplot, with the next unused number, and `C:/Yt_Videos/ClipNova/<video_folder>/` for ClipNova. Each export contains only `master.mp4`, `cover.jpg`, and `metadata.txt`. Keep previews, captions, reports, and other working files in the work directories. Leave existing finished videos in place.
+- Save every new finished video in its own folder directly under its channel in `C:/Yt_Videos/`. Use `C:/Yt_Videos/Sideplot/Video_N/` for Sideplot, with the next unused number. Each export contains only `master.mp4`, `cover.jpg`, and `metadata.txt`. Keep previews, captions, reports, and other working files in the work directories. Leave existing finished videos in place.

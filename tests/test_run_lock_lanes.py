@@ -8,19 +8,6 @@ from pipeline.artifacts import ContentLayout
 from pipeline.run_state import RunState
 
 
-def test_clipnova_held_lock(tmp_path, monkeypatch):
-    from pipeline.clipnova.runner import ClipNovaRunner
-    layout = ContentLayout(tmp_path)
-    paths = layout.ensure_run('run')
-    runner = ClipNovaRunner(content_root=tmp_path, run_id='run')
-    with run_lock(paths['final']):
-        with pytest.raises(RunLocked):
-            runner.run()
-    monkeypatch.setattr(RunState, 'load_or_create', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('reached state')))
-    with pytest.raises(RuntimeError, match='reached state'):
-        runner.run()
-
-
 def test_brief_held_lock(tmp_path, monkeypatch):
     import pipeline.brief_runner as lane
     layout = ContentLayout(tmp_path)

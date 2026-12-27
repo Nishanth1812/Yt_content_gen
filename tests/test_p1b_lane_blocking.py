@@ -144,7 +144,8 @@ def _run(tmp_path, production_qa, *, strict=False, shared_gate=None, package_ove
 
 
 def _work(tmp_path):
-    return next((tmp_path / "out").glob("*/*"))
+    # out/cache/{assets,voice}/<id> are shared caches, not run work dirs
+    return next(p for p in (tmp_path / "out").glob("*/*") if p.parent.name != "cache")
 
 
 def _status(work: Path) -> str:

@@ -1,4 +1,5 @@
 import json
+import os
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -90,3 +91,36 @@ def p4_story_gates() -> list[tuple[str, Gate]]:
     from pipeline.story_timing_gate import first_two_seconds_gate
 
     return [('claims', claims_gate), ('story_timing', first_two_seconds_gate)]
+
+
+#: Gates that block publish both when they FAIL and when their input is missing.
+HARD_BLOCKERS: frozenset[str] = frozenset({
+    "sync.hook_timing", "captions.hook_present", "policy.rights",
+    "video.black_frames", "video.final_black", "video.frozen_frames",
+    "video.hook_motion", "captions.safe_area",
+})
+
+
+def hard_gates_enabled() -> bool:
+    """Hard-blocker defaults are ON; set ``QA_ALLOW_SOFT_GATES=1`` to restore the old advisory behaviour.
+
+    The opt-out is read per call, so one shell can relax a single re-QA without code changes.
+    """
+    return os.environ.get("QA_ALLOW_SOFT_GATES", "").strip().lower() not in {"1", "true", "yes", "on"}
+
+
+def gates_for_lane(lane: str) -> list[tuple[str, Gate]]:
+    """The shared publish gates for ``lane`` (sideplot, fruit): production QA, lane-neutral content QA, then the P4 story gates.
+
+    Lane-specific gates (render, deliverables, ...) stay with the lane runner and are added to this list.
+    ``QA_ALLOW_SOFT_GATES=1`` drops the P4 story gates together with the hard-blocker defaults.
+    """
+    if str(lane).strip().lower() not in {"sideplot", "fruit"}:
+        raise ValueError(f"unknown QA lane: {lane!r}")
+    from pipeline.content_qa import content_gate
+    from pipeline.qa.production_qa import production_gate
+
+    gates: list[tuple[str, Gate]] = [("production", production_gate), ("content", content_gate)]
+    if hard_gates_enabled():
+        gates += p4_story_gates()
+    return gates

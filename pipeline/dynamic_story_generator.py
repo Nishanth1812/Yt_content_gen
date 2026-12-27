@@ -863,14 +863,40 @@ def _build_beats(
     local_rng = random.Random(seed)
 
     lines = []
+    ledger_hooks = _ledger_recent_hooks(name or category)
     for stage in STAGE_ORDER:
-        text = choose_variant(name or category, bank[stage], (), (), local_rng)
+        # Only the opening beat is recorded in the ledger, so only it has history to avoid.
+        recent = ledger_hooks if stage == STAGE_ORDER[0] else ()
+        batch = [text for text, _stage in lines]
+        try:
+            text = choose_variant(name or category, bank[stage], recent, batch, local_rng)
+        except ValueError:  # every variant is spent: repeat rather than fail the run
+            text = choose_variant(name or category, bank[stage], (), (), local_rng)
         lines.append((text, stage))
 
     return [
         NarrativeBeat(text=text, duration=BEAT_DURATIONS[i], intensity=min(5, 2 + i), stage=stage)
         for i, (text, stage) in enumerate(lines)
     ]
+
+
+def _ledger_recent_hooks(name: str) -> list[str]:
+    """Hooks the topic ledger already holds for this archetype/category, newest 40 (empty if unreadable)."""
+    try:
+        from pipeline.topic_ledger import TopicLedger
+
+        return [str(e["hook"]) for e in TopicLedger().entries()
+                if e.get("hook") and e.get("archetype") in (None, name)][-40:]
+    except Exception:  # noqa: BLE001 - the ledger must never block story generation
+        return []
+
+
+def remember_story(story: "StoryOutput", *, lane: str = "fruit", archetype: str = "", **extra) -> dict:
+    """Record a generated story's hook/premise in the topic ledger; callers invoke it once a story is accepted."""
+    from pipeline.topic_ledger import record
+
+    return record({"lane": lane, "archetype": archetype or None, "hook": story.hook_line,
+                   "premise": story.trend_topic or story.hook_line, "status": "generated", **extra})
 
 
 def _beats_to_subtitles(beats: List[NarrativeBeat], target_duration: float | None = None) -> Tuple[List[Tuple[str, float, float]], float]:

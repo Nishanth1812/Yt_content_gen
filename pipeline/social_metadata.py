@@ -31,7 +31,8 @@ TITLE_LIMIT = 60
 COVER_LIMIT = 40
 MAX_TAGS = 8
 DESCRIPTION_TAGS = 3
-BRAND_TAGS = ("#sideplot", "#internetstories")
+# The channel name is never a tag or hashtag.
+BRAND_TAGS = ("#internetstories",)
 CHANNEL_VOICE_CTAS: dict[str, tuple[str, ...]] = {
     "documentary": (
         "What detail stayed with you?",
@@ -314,6 +315,7 @@ def _title_candidates(brief, contract=None) -> list[tuple[str, bool]]:
     topic = _clean(getattr(brief, "topic", "") or "")
     phrase = _topic_phrase(topic)
     first = _first_sentence(getattr(brief, "script", "") or "")
+    premise = getattr(brief, "premise", "")
     raw = []
     for value in (
         getattr(contract, "hook", ""),
@@ -327,16 +329,12 @@ def _title_candidates(brief, contract=None) -> list[tuple[str, bool]]:
             raw.append(value.strip())
     if first:
         raw.append(first)
+    if isinstance(premise, str) and premise.strip():
+        raw.append(premise.strip())
     if phrase:
-        if _is_clause(phrase):
-            raw.append(f"{_display(phrase)}?")
-            raw.append(f"The truth about {phrase}")
-            raw.append(f"3 things you got wrong about {phrase}")
-        else:
-            raw.append(f"Did you know this about {phrase}?")
-            raw.append(f"3 {phrase} facts you got wrong")
-            raw.append(f"Nobody tells you this about {phrase}")
-            raw.append(f"The truth about {phrase}")
+        # Grounded fallback only: the topic itself. Templated claims ("3 things you got
+        # wrong about X") can contradict the script, so none are generated.
+        raw.append(f"{_display(phrase)}?" if _is_clause(phrase) else _display(phrase))
     candidates: list[tuple[str, bool]] = []
     seen: set[str] = set()
     for text in raw:
@@ -360,7 +358,11 @@ def _title(brief, contract=None) -> str:
     try:  # title_ctr is optional; the brief pipeline must not depend on it.
         from pipeline.title_ctr import select_best_title
 
-        selected, _score = select_best_title(pool)
+        selected, _score = select_best_title(
+            pool,
+            topic=getattr(brief, "topic", "") or "",
+            opening=_first_sentence(getattr(brief, "script", "") or ""),
+        )
         if isinstance(selected, str) and selected.strip():
             best = selected
     except Exception:  # noqa: BLE001 - fall back to the plain first candidate

@@ -227,6 +227,7 @@ def export_approved_script(result: EditorialResult, output_root: str | Path) -> 
             "experiment_id": content_brief.experiment_id,
             "evidence_ids": content_brief.evidence_ids,
             "original_angle": content_brief.original_angle,
+            "premise": content_brief.premise,
             "script_id": script.script_id,
             "version": script.version,
             "status": "approved",

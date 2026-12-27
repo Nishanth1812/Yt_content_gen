@@ -130,7 +130,8 @@ def captions_from_transcript(
     group_start = group_end = 0.0
     previous_end = 0.0
     for index, (heard_word, start, end) in enumerate(timed_words):
-        if group and (start - previous_end >= 0.35 or len(group) >= max_words):
+        # 4 s is the longest a caption may stay up (the sync.caption_duration gate).
+        if group and (start - previous_end >= 0.35 or len(group) >= max_words or end - group_start > 4.0):
             captions.append((" ".join(group), group_start, group_end))
             group = []
         if not group:

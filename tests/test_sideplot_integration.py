@@ -15,7 +15,17 @@ from pipeline.audio.openrouter_tts import TTSResult
 from pipeline.sideplot_runner import probe_media, run_sideplot
 
 
-_STILL_IMAGE_BLOCK = "QA failed: objective production QA failed: video.frozen_frames, video.static_shot"
+# The synthetic still-image fixture may only be blocked by the gates a still montage with an unpolished
+# opening line trips; any other QA failure (duration drift, coverage, ...) is a real defect.
+_FIXTURE_BLOCKS = {"video.frozen_frames", "video.static_shot", "sync.hook_timing", "captions.ui_overlap"}
+
+
+def _is_still_image_block(message: str) -> bool:
+    prefix = "QA failed: objective production QA failed: "
+    if not message.startswith(prefix):
+        return False
+    gates = {name.strip() for name in message[len(prefix):].split(",")}
+    return "video.frozen_frames" in gates and gates <= _FIXTURE_BLOCKS
 
 
 def _seconds(timecode: str) -> float:
@@ -111,6 +121,7 @@ class SideplotIntegrationTests(unittest.TestCase):
                 "platforms": ["instagram_reels", "youtube_shorts"], "target_duration": sum(scene_lengths),
                 "format": {"resolution": "1080x1920", "fps": 30},
                 "hook": {"narration": lines[0], "overlay_text": "THE SIGNAL THAT NEVER STOPS"},
+                "voice": {"single_take": False},  # the fixture synthesises one take per scene
                 "scenes": [{"id": f"scene_{i+1:02}", "narration": line, "duration_hint": scene_lengths[i], "visual_asset_id": f"visual_{i+1}", "transition": "cut"} for i, line in enumerate(lines)],
                 "assets": assets,
                 "captions": {"enabled": True, "style": "sideplot_default", "max_words": 5, "word_timing_file": "word_timing.json"},
@@ -149,7 +160,7 @@ class SideplotIntegrationTests(unittest.TestCase):
                 try:
                     output = run_sideplot(package_path, output_root=output_root, resume_run_id=run_id)
                 except RuntimeError as blocked:
-                    if str(blocked) != _STILL_IMAGE_BLOCK:
+                    if not _is_still_image_block(str(blocked)):
                         raise
                     return
             self.assertEqual(len(calls), 8, "one narration segment per scene, all reused from cache on resume")

@@ -14,6 +14,7 @@ from core.model_config import (
     GEMINI_MODEL,
     OPENROUTER_FALLBACK_MODEL,
     OPENROUTER_FALLBACK_MODEL_2,
+    OPENROUTER_FALLBACK_MODEL_3,
 )
 
 
@@ -58,10 +59,75 @@ def _retry_attempts() -> int:
         return DEFAULT_RETRY_ATTEMPTS
 
 
+MAX_RETRY_AFTER_SECONDS = 60.0  # a provider's explicit Retry-After is honoured up to this
+
+
 def _retry_delay(error: ProviderResponseError, attempt: int) -> float:
     if error.retry_after is not None:
-        return min(max(0.25, error.retry_after), MAX_RETRY_DELAY_SECONDS)
+        return min(max(0.25, error.retry_after), MAX_RETRY_AFTER_SECONDS)
     return min(1.0 * (2**attempt), MAX_RETRY_DELAY_SECONDS)
+
+
+# --- per-model circuit breaker -------------------------------------------------
+# After AI_BREAKER_THRESHOLD consecutive failed calls a model is skipped for
+# AI_BREAKER_COOLDOWN_SECONDS, so a dead route stops burning the retry budget of every story.
+_breaker: dict[str, list[float]] = {}  # model -> [consecutive_failures, open_until_monotonic]
+
+
+def _env_number(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, "") or default)
+    except ValueError:
+        return default
+
+
+def _breaker_open(model: str) -> bool:
+    state = _breaker.get(model)
+    return bool(state and state[1] > time.monotonic())
+
+
+def _breaker_record(model: str, ok: bool) -> None:
+    state = _breaker.setdefault(model, [0, 0.0])
+    if ok:
+        state[0], state[1] = 0, 0.0
+        return
+    state[0] += 1
+    if state[0] >= _env_number("AI_BREAKER_THRESHOLD", 3):
+        state[1] = time.monotonic() + _env_number("AI_BREAKER_COOLDOWN_SECONDS", 300)
+
+
+# --- optional daily spend cap ----------------------------------------------------
+# AI_DAILY_SPEND_CAP_USD (unset = no cap). OpenRouter reports per-call cost when
+# asked; once the day's total reaches the cap only ':free' routes are used.
+def _spend_file():
+    from pathlib import Path
+    return Path(os.getenv("AI_SPEND_FILE") or Path.home() / ".yt_ai_spend.json")
+
+
+def _spent_today() -> float:
+    import json
+    from datetime import date
+    try:
+        data = json.loads(_spend_file().read_text(encoding="utf-8"))
+        return float(data.get("usd", 0.0)) if data.get("day") == date.today().isoformat() else 0.0
+    except (OSError, ValueError, AttributeError):
+        return 0.0
+
+
+def _record_spend(data: dict[str, Any]) -> None:
+    import json
+    from datetime import date
+    try:
+        cost = float((data.get("usage") or {}).get("cost") or 0.0)
+        if cost > 0:
+            _spend_file().write_text(json.dumps({"day": date.today().isoformat(), "usd": _spent_today() + cost}), encoding="utf-8")
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _spend_cap_reached() -> bool:
+    cap = _env_number("AI_DAILY_SPEND_CAP_USD", 0.0)
+    return cap > 0 and _spent_today() >= cap
 
 
 def _elapsed(start_time: float) -> str:
@@ -113,6 +179,8 @@ def _build_openrouter_request(
         # being consumed before any answer content is emitted.
         "reasoning": {"enabled": False},
     }
+    if _env_number("AI_DAILY_SPEND_CAP_USD", 0.0) > 0:
+        payload["usage"] = {"include": True}  # makes OpenRouter report the call's cost
     return headers, payload
 
 
@@ -228,6 +296,7 @@ def _request_openrouter(
             status_code=status_code,
         )
 
+    _record_spend(data)
     text = _extract_openrouter_text(data)
     if text:
         return text
@@ -254,9 +323,13 @@ def _request_openrouter_with_fallback_model(
 ) -> str:
     models = list(
         dict.fromkeys(
-            (model, OPENROUTER_FALLBACK_MODEL, OPENROUTER_FALLBACK_MODEL_2)
+            (model, OPENROUTER_FALLBACK_MODEL, OPENROUTER_FALLBACK_MODEL_2, OPENROUTER_FALLBACK_MODEL_3)
         )
     )
+    # Skip routes whose breaker is open and (once the daily cap is hit) paid routes; if that
+    # leaves nothing, fall back to the full list rather than failing without trying.
+    usable = [m for m in models if not _breaker_open(m) and not (_spend_cap_reached() and not m.endswith(":free"))]
+    models = usable or models
     errors: list[str] = []
     attempts = _retry_attempts()
     started = time.perf_counter()
@@ -277,6 +350,7 @@ def _request_openrouter_with_fallback_model(
                 print(
                     f"      [AI {_elapsed(started)}] OpenRouter {model_name} succeeded"
                 )
+                _breaker_record(model_name, True)
                 return result
             except ProviderResponseError as error:
                 transient = error.status_code in TRANSIENT_STATUS_CODES
@@ -289,6 +363,7 @@ def _request_openrouter_with_fallback_model(
                     time.sleep(delay)
                     continue
                 errors.append(f"{model_name}: {error}")
+                _breaker_record(model_name, False)
                 if not error.can_try_alternate_model:
                     break
                 print(
@@ -308,6 +383,7 @@ def _request_openrouter_with_fallback_model(
                     time.sleep(delay)
                     continue
                 errors.append(f"{model_name}: transport error: {error}")
+                _breaker_record(model_name, False)
                 print(
                     f"      [AI {_elapsed(started)}] {model_name} failed; "
                     "switching to the next OpenRouter model"

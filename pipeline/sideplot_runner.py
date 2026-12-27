@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import dataclasses
 import json
 import math
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import urllib.parse
@@ -15,7 +17,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from core.run_lock import run_lock
 from core.config import (
@@ -40,6 +42,7 @@ from pipeline.sideplot_media import (
     run_command as _run,
 )
 from pipeline.sideplot_package import load_package
+from pipeline.sideplot_planner import short_hook
 
 
 # Bump when output-affecting code constants or algorithms change.
@@ -80,6 +83,8 @@ _CHANNEL_DURATION_CEILING_SECONDS = 25.0
 #: entirely when the edit cannot fit it (loops, test renders, opt-outs, edits
 #: already at the ceiling).
 _CTA_HOLD_SECONDS = 2.0
+#: Clean hold on the payoff visual when no sign-off card is shown.
+_PAYOFF_HOLD_SECONDS = 1.0
 _CTA_LEAD_SECONDS = 0.12
 _CTA_MIN_SECONDS = 1.8
 #: Target minimum narration slice. A slice shorter than this reads as a stutter
@@ -97,6 +102,14 @@ _REFERENCE_HEIGHT = 1920
 
 def _ffconcat_quote(path: Path) -> str:
     return "'" + path.as_posix().replace("'", "'\\''") + "'"
+
+
+#: Delivery colour tags: limited-range bt709 yuv420p (earlier masters shipped yuvj420p full-range bt470bg).
+_BT709_TAGS = ("-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv")
+_BT709_FILTER = (
+    "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+    "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+)
 
 
 def _filter_path(path: Path) -> str:
@@ -615,7 +628,17 @@ def _elevenlabs_segment(text: str, destination: Path, package: dict[str, Any]) -
 
 def _tts_segment(text: str, destination: Path, package: dict[str, Any], *, force: bool, emotion: str | None = None) -> tuple[Path, float, bool]:
     if _narration_provider(package) == "elevenlabs":
-        return _elevenlabs_segment(text, destination, package)
+        try:
+            return _elevenlabs_segment(text, destination, package)
+        except Exception as error:  # noqa: BLE001 - a different voice beats no video, but it is reported
+            if not os.getenv("OPENROUTER_API_KEY", "").strip() or os.getenv("SIDEPLOT_TTS_FALLBACK", "1").lower() in {"0", "false", "no"}:
+                raise
+            print(f"Warning: ElevenLabs narration failed ({error}); falling back to OpenRouter TTS (voice will differ).", file=sys.stderr)
+            return _openrouter_segment(text, destination, package, force=force, emotion=emotion)
+    return _openrouter_segment(text, destination, package, force=force, emotion=emotion)
+
+
+def _openrouter_segment(text: str, destination: Path, package: dict[str, Any], *, force: bool, emotion: str | None = None) -> tuple[Path, float, bool]:
     from pipeline.audio.openrouter_tts import OpenRouterTTSConfig, OpenRouterTTSProvider, measure_audio_duration
     voice_cfg = package.get("voice", {})
     environment = OpenRouterTTSConfig.from_env()
@@ -691,6 +714,11 @@ def _split_narration(full_audio: Path, texts: list[str], out_dir: Path) -> list[
     return slices
 
 
+#: A plot turn lands harder after a beat of silence (SIDEPLOT_STYLE.md: "use silence when it sharpens a turn").
+_TURN_PURPOSES = frozenset({"turn", "reveal"})
+_TURN_PAUSE_SECONDS = 0.3
+
+
 def _timeline(package: dict[str, Any], narration: list[tuple[Path, float]]) -> tuple[list[dict[str, Any]], float]:
     scenes, cursor = [], 0.0
     for spec, (audio_path, speech_duration) in zip(package["scenes"], narration):
@@ -706,6 +734,10 @@ def _timeline(package: dict[str, Any], narration: list[tuple[Path, float]]) -> t
         if spec.get("end") is not None and end > float(spec["end"]):
             raise ValueError(f"Scene {spec['id']} narration ({speech_duration:.2f}s) will not fit its fixed end")
         hold = float(spec.get("hold_after", 0))
+        following = package["scenes"][len(scenes) + 1] if len(scenes) + 1 < len(package["scenes"]) else None
+        if following and following.get("start") is None and spec.get("end") is None \
+                and following.get("purpose") in _TURN_PURPOSES:
+            hold = max(hold, _TURN_PAUSE_SECONDS)  # dramatic beat of silence before a plot turn
         explicit_end = float(spec["end"]) if spec.get("end") is not None else None
         visual_end = explicit_end if explicit_end is not None else end + hold
         scenes.append({"id": spec["id"], "start": start, "narration_end": end, "end": visual_end, "narration": spec["narration"], "visual_asset_id": spec["visual_asset_id"], "duration_hint": float(spec["duration_hint"]), "duration_hint_delta": round(float(spec["duration_hint"]) - speech_duration, 2), "transition": spec.get("transition", "cut"), "purpose": spec.get("purpose", "setup"), "visual_motion": spec.get("visual_motion", "slow_zoom"), "overlays": spec.get("overlays", []), "narration_path": str(audio_path)})
@@ -811,12 +843,24 @@ def _compress_narration(segment, *, threshold: float, ratio: float, attack: floa
     return segment._spawn(data=values.tobytes())
 
 
-def _duck_bed(bed, scenes: list[dict[str, Any]], duck_db: float, ramp_ms: int = 180):
-    """Lower the bed under narration with short ramps instead of hard steps."""
+def _duck_bed(bed, scenes: list[dict[str, Any]], duck_db: float, ramp_ms: int = 180, voice=None):
+    """Lower the bed under narration with short ramps instead of hard steps.
+
+    With ``voice`` (the narration bus) the bed follows real speech: it ducks only where the
+    voice is actually audible, so pauses between phrases let the bed breathe. Without it, or if
+    speech detection fails, the scene spans are used.
+    """
+    spans = [(round(float(s["start"]) * 1000), round(float(s["narration_end"]) * 1000)) for s in scenes]
+    if voice is not None:
+        try:
+            from pydub.silence import detect_nonsilent
+
+            spans = [tuple(span) for span in detect_nonsilent(
+                voice, min_silence_len=220, silence_thresh=voice.dBFS - 28, seek_step=10)] or spans
+        except Exception:
+            pass
     intervals: list[tuple[int, int]] = []
-    for scene in scenes:
-        begin = round(float(scene["start"]) * 1000)
-        end = round(float(scene["narration_end"]) * 1000)
+    for begin, end in spans:
         if intervals and begin <= intervals[-1][1] + 2 * ramp_ms:
             intervals[-1] = (intervals[-1][0], max(intervals[-1][1], end))
         else:
@@ -888,7 +932,7 @@ def _mix_audio(package: dict[str, Any], scenes: list[dict[str, Any]], assets: di
             gain_default = SIDELPLOT_PROFILE.music_gain_db if kind.startswith("music") else SIDELPLOT_PROFILE.ambience_gain_db
             bed = bed.overlay(clip.apply_gain(float(sound.get(gain_key, gain_default))))
     # A marked solo source intentionally replaces narration during its interval.
-    bed = _duck_bed(bed, scenes, float(sound.get("duck_db", -6)))
+    bed = _duck_bed(bed, scenes, float(sound.get("duck_db", SIDELPLOT_PROFILE.duck_db)), voice=narration_bus)
     for event in sound.get("source_events", []):
         if event.get("solo"):
             begin, end = round(float(event["start"]) * 1000), round(float(event["end"]) * 1000)
@@ -1033,8 +1077,11 @@ def _cta_decision(
         return {"show": False, "hold": 0.0, "reason": "loop"}
     if package.get("test_only"):
         return {"show": False, "hold": 0.0, "reason": "test_only"}
-    if _cta_config(package).get("enabled") is False:
-        return {"show": False, "hold": 0.0, "reason": "opt_out"}
+    # The generic "Follow for more stories" card is off unless a package opts in with
+    # branding.cta_enabled: the payoff visual is held cleanly instead.
+    enabled = _cta_config(package).get("enabled")
+    if enabled is not True:
+        return {"show": False, "hold": 0.0, "reason": "opt_out" if enabled is False else "default_off"}
     ceiling = min(float(profile.max_duration_seconds), _CHANNEL_DURATION_CEILING_SECONDS)
     if duration + _CTA_HOLD_SECONDS >= ceiling:
         return {"show": False, "hold": 0.0, "reason": "ceiling"}
@@ -1062,6 +1109,12 @@ def _reserve_ending(
     """
     decision = _cta_decision_for(package, scenes, duration, profile=profile)
     if not decision["show"]:
+        if decision["reason"] == "default_off" and duration + _PAYOFF_HOLD_SECONDS < min(
+            float(profile.max_duration_seconds), _CHANNEL_DURATION_CEILING_SECONDS
+        ):
+            # No sign-off card: just let the payoff picture breathe for a beat.
+            scenes[-1]["end"] = round(duration + _PAYOFF_HOLD_SECONDS, 3)
+            return scenes[-1]["end"]
         return duration
     scenes[-1]["end"] = round(duration + decision["hold"], 3)
     return round(duration + decision["hold"], 3)
@@ -1112,7 +1165,7 @@ def _write_ass(
     cta_margin_v = round(profile.height - cta_bottom_y)
     styles = [
         f"Style: Caption,{profile.caption_font},{profile.caption_size},{profile.caption_primary},&H000000FF,"
-        f"{profile.caption_outline},&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,180,180,{profile.caption_margin_v},1",
+        f"{profile.caption_outline},&H96000000,-1,0,0,0,100,100,0,0,1,{profile.caption_outline_width},3,2,120,120,{profile.caption_margin_v},1",
         f"Style: OverlayTop,{profile.overlay_font},{profile.overlay_size},{profile.overlay_primary},&H000000FF,"
         f"{profile.overlay_outline},&H00000000,1,0,0,0,100,100,0,0,1,2,1,8,90,90,{hook_margin_v},1",
         f"Style: OverlayCenter,{profile.overlay_font},{profile.overlay_size},{profile.overlay_primary},&H000000FF,"
@@ -1150,6 +1203,10 @@ _LOOKS = {
 }
 
 
+_PUNCH_IN_AT = 1.5  # seconds into an opening video shot
+_PUNCH_IN_SCALE = 1.14
+
+
 def _motion_filter(motion: str, purpose: str, index: int, frames: int) -> str:
     """Ken Burns on a 1.5x upscale so zoompan has sub-pixel room; direction alternates scene to scene."""
     up = "scale=1620:2880:force_original_aspect_ratio=increase,crop=1620:2880"
@@ -1184,6 +1241,10 @@ def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], asset
         if is_image and (motion_type in {"slow_zoom", "slow_pan"} or purpose == "turn"):
             frames = max(1, round(render_length * 30))
             filters = _motion_filter(motion_type, purpose, index, frames) + (",trim=duration=%.3f,setpts=PTS-STARTPTS" % render_length) + ",fps=30,setsar=1,format=yuv420p"
+        if not is_image and index == 0 and length > _PUNCH_IN_AT + 0.3:
+            # A video clip has no Ken Burns, so the opening shot gets a hard punch-in: a visible change inside the first 3 s.
+            filters += (f",scale=w='2*trunc(1080*if(gte(t,{_PUNCH_IN_AT}),{_PUNCH_IN_SCALE},1)/2)':"
+                        f"h='2*trunc(1920*if(gte(t,{_PUNCH_IN_AT}),{_PUNCH_IN_SCALE},1)/2)':eval=frame,crop=1080:1920,setsar=1,format=yuv420p")
         # Exactly one grade per shot: a turn or reveal carries its own look.
         grade = _TENSION if (look and purpose in {"turn", "reveal"}) else look
         if grade:
@@ -1192,8 +1253,16 @@ def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], asset
         if is_image:
             command += ["-loop", "1", "-framerate", "30", "-i", str(source)]
         else:
-            command += ["-stream_loop", "-1", "-i", str(source)]
-        command += ["-t", f"{render_length:.3f}", "-vf", filters, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-r", "30", "-movflags", "+faststart", str(target)]
+            # Trim long clips with -t; only a clip shorter than the shot is looped.
+            try:
+                short = float(probe_media(source)["duration_seconds"]) < render_length
+            except Exception:
+                short = True
+            if short:
+                command += ["-stream_loop", "-1"]
+            command += ["-i", str(source)]
+        # Near-lossless intermediate: the master is encoded again, so keep generational loss low.
+        command += ["-t", f"{render_length:.3f}", "-vf", filters, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-pix_fmt", "yuv420p", "-r", "30", "-movflags", "+faststart", str(target)]
         try:
             _run(command)
         except Exception as error:  # noqa: BLE001 - preserve the scene identity on worker failures
@@ -1220,7 +1289,7 @@ def _render_visuals(package: dict[str, Any], scenes: list[dict[str, Any]], asset
         graph.append(f"{last}[{k}:v]xfade=transition={name}:duration={span}:offset={max(0.0, offset - _J_CUT_SECONDS):.3f}{label}")
         last = label
     inputs = [arg for seg in segments for arg in ("-i", str(seg))]
-    _run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", ";".join(graph), "-map", last, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", "-r", "30", "-t", f"{duration:.3f}", "-movflags", "+faststart", str(raw)])
+    _run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", ";".join(graph), "-map", last, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-pix_fmt", "yuv420p", "-r", "30", "-t", f"{duration:.3f}", "-movflags", "+faststart", str(raw)])
     return raw
 
 
@@ -1229,14 +1298,83 @@ def _syllables(word: str) -> int:
     return max(1, len(groups))
 
 
-def _narration_transcript(scenes: list[dict[str, Any]]) -> dict[str, Any]:
-    """Derive word timing from the measured narration itself.
+def _aligned_transcript(audio: Path | None, scenes: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Measured word timing from the forced aligner; None when it only produced an estimate."""
+    if audio is None or not audio.is_file():
+        return None
+    try:
+        from pipeline.audio.aligner import align_narration, tokenize_words
+
+        script = " ".join(str(scene["narration"]) for scene in scenes)
+        alignment = align_narration(audio, script, cache_dir=audio.parent / "alignment")
+    except Exception:  # aligner is optional; the estimate below keeps captions working
+        return None
+    if alignment.timing_provenance != "measured" or alignment.script_ratio < 0.8:
+        return None
+    words = _script_timing(script.split(), alignment.words)
+    return {"words": words} if words else None
+
+
+def _script_timing(script_words: list[str], heard: Sequence[Any]) -> list[dict[str, Any]] | None:
+    """Put the script's own words on the recognizer's clock, so captions never show what it misheard.
+
+    Words it matched keep their measured time. A run it misheard, skipped or timed at
+    near zero takes the gap between its neighbours, or joins a neighbour if there is no
+    gap, so no measured boundary moves. None when the runs are too long to caption.
+    """
+    from difflib import SequenceMatcher
+
+    from pipeline.audio.aligner import tokenize_words
+
+    def key(text: str) -> str:
+        return "".join(tokenize_words(text))
+
+    matcher = SequenceMatcher(a=[key(w) for w in script_words], b=[key(w.text) for w in heard], autojunk=False)
+    anchors: list[tuple[int, Any]] = [
+        (i + k, heard[j + k])
+        for i, j, size in matcher.get_matching_blocks()
+        for k in range(size)
+        if heard[j + k].end - heard[j + k].start >= 0.1
+    ]
+
+    entries: list[list[Any]] = []  # [text, start, end]
+    done, pending = 0, ""
+    for index, word in [*anchors, (len(script_words), None)]:
+        skipped = " ".join(script_words[done:index])
+        if skipped:
+            start = entries[-1][2] if entries else heard[0].start
+            end = word.start if word else heard[-1].end
+            if end - start >= 0.1:
+                entries.append([skipped, start, end])
+            elif entries and (word is None or not entries[-1][0].endswith((".", "?", "!"))):
+                entries[-1][0] += " " + skipped
+                entries[-1][2] = max(entries[-1][2], end)
+            else:
+                pending = skipped
+        if word:
+            if pending:
+                entries.append([f"{pending} {script_words[index]}", entries[-1][2] if entries else heard[0].start, word.end])
+                pending = ""
+            else:
+                entries.append([script_words[index], word.start, word.end])
+        done = index + 1
+
+    if any(len(text.split()) > 6 for text, _, _ in entries):
+        return None
+    return [{"type": "word", "text": text, "start": round(start, 3), "end": round(end, 3)} for text, start, end in entries]
+
+
+def _narration_transcript(scenes: list[dict[str, Any]], audio: Path | None = None) -> dict[str, Any]:
+    """Derive word timing from the narration: forced alignment when available, else a syllable estimate.
 
     The narration is already the timing authority, so its measured spans can
     place every word without a second paid transcription pass. Durations are
     shared out by syllable count, which tracks speech length closely enough
     for caption grouping.
     """
+    measured = _aligned_transcript(audio, scenes)
+    if measured is not None:
+        return measured
     words: list[dict[str, Any]] = []
     for scene in scenes:
         tokens = str(scene["narration"]).split()
@@ -1300,7 +1438,7 @@ def _caption_events(
             raise ValueError("captions.word_timing_file must exist inside the package directory")
         transcript = json.loads(path.read_text(encoding="utf-8"))
     elif mode == "narration":
-        transcript = _narration_transcript(scenes)
+        transcript = _narration_transcript(scenes, work / "narration.wav")
     else:
         transcript = transcribe_audio(work / "narration.wav", work / "transcripts")
 
@@ -1322,7 +1460,7 @@ def _cover_text(package: dict[str, Any]) -> str:
     for candidate in candidates:
         text = str(candidate or "").strip()
         if text:
-            return text
+            return short_hook(text, 6)  # a cover hook is a few words, not a cut-off title
     return ""
 
 
@@ -1349,14 +1487,18 @@ def _cover_frame(
     _run(["ffmpeg", "-y", "-v", "error", "-ss", f"{frame_time:.3f}", "-i", str(visuals), "-frames:v", "1", "-q:v", "2", str(frame)])
     text = _cover_text(package)
     cover = work / "cover.jpg"
+    cover_info: dict[str, Any] = {}
     if text:
-        from pipeline.sideplot_thumbnail import compose_cover
+        from pipeline.sideplot_thumbnail import compose_cover_candidates
 
-        compose_cover(frame, cover, text, profile=profile)
+        _path, cover_info = compose_cover_candidates(frame, cover, text, profile=profile)
+        cover_info.pop("path", None)
     else:
         shutil.copyfile(frame, cover)
     frame.unlink(missing_ok=True)
-    return {"source": "visual.mp4", "frame_time": round(frame_time, 3), "text": text}
+    record = {"source": "visual.mp4", "frame_time": round(frame_time, 3), "text": text, "path": str(cover)}
+    record.update(cover_info)
+    return record
 
 
 def _write_cut_review(video: Path, scenes: list[dict[str, Any]], output: Path) -> None:
@@ -1461,6 +1603,7 @@ def _quality_report(
     *,
     caption_source: str,
     profile: SideplotProfile | None = None,
+    asset_records: list[dict[str, Any]] | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Check the finished file the way a reviewer would, then report every fact."""
     profile = profile or SIDELPLOT_PROFILE
@@ -1506,13 +1649,13 @@ def _quality_report(
 
     audio = _loudness(master)
     peak = audio["true_peak_db"]
-    if peak is not None and peak > -1.0:
+    if peak is not None and peak > -0.5:
         errors.append(f"audio true peak {peak:.1f} dBTP is clipping")
-    if peak is not None and peak > -1.5:
-        warnings.append(f"audio true peak {peak:.1f} dBTP is above the -1.5 dBTP target")
+    if peak is not None and peak > -0.9:
+        warnings.append(f"audio true peak {peak:.1f} dBTP is above the -1.0 dBTP target")
     integrated = audio["integrated_lufs"]
-    if integrated is not None and not -18.0 <= integrated <= -14.0:
-        warnings.append(f"integrated loudness {integrated:.1f} LUFS is outside the -16 LUFS target")
+    if integrated is not None and not -15.5 <= integrated <= -12.5:
+        warnings.append(f"integrated loudness {integrated:.1f} LUFS is outside the -14 LUFS target")
 
     black_ranges = _black_ranges(master)
     black = [start for start, _end in black_ranges]
@@ -1536,7 +1679,7 @@ def _quality_report(
     # Shared production-QA gate, measured from the delivered file.
     # The shared production gate (run_sideplot) owns every blocking decision on
     # these results. Here they are display-only warnings for the build report.
-    production_qa = _production_qa(package, scenes, captions, master, duration, audio, profile)
+    production_qa = _production_qa(package, scenes, captions, master, duration, audio, profile, asset_records=asset_records)
     if "error" in production_qa:
         warnings.append(production_qa["error"])
         production_status = "unmeasured"
@@ -1603,7 +1746,23 @@ _QA_SURFACED_GATES = frozenset(
 
 
 def _sideplot_strict_qa() -> bool:
+    """Explicit SIDEPLOT_STRICT_QA=1 makes every editorial/surfaced gate blocking."""
     return os.getenv("SIDEPLOT_STRICT_QA", "").lower() in {"1", "true", "yes"}
+
+
+#: Blocking by default (without any env var): the failures a viewer or the platform notices first.
+#: SIDEPLOT_STRICT_QA=0 (or false/no/off) opts out and restores warn-only behaviour for these too.
+_DEFAULT_BLOCKING_GATES = frozenset(
+    {
+        "sync.hook_timing", "captions.hook_present", "policy.rights", "video.black_frames",
+        "video.frozen_frames", "captions.safe_area", "captions.ui_overlap",
+    }
+)
+
+
+def _default_blocking_gates() -> frozenset[str]:
+    off = os.getenv("SIDEPLOT_STRICT_QA", "").strip().lower() in {"0", "false", "no", "off"}
+    return frozenset() if off else _DEFAULT_BLOCKING_GATES
 
 
 #: Editorial judgement gates. A failure here is blocking only under
@@ -1651,12 +1810,15 @@ def _shared_qa_gate(production_qa: dict[str, Any], master: Path, *, strict: bool
 
     failures = list(production_qa.get("failures", []))
     crashed = [gate["name"] for gate in failures if _is_checker_crash(gate)]
-    hard = [gate["name"] for gate in failures if _is_checker_crash(gate) or gate["name"] not in _EDITORIAL_QA_GATES]
+    blocking = _default_blocking_gates()
+    hard = [gate["name"] for gate in failures if _is_checker_crash(gate) or gate["name"] not in _EDITORIAL_QA_GATES
+            or gate["name"] in blocking]
     soft = [
         gate["name"] for gate in failures
-        if not _is_checker_crash(gate) and gate["name"] in _EDITORIAL_QA_GATES
+        if not _is_checker_crash(gate) and gate["name"] in _EDITORIAL_QA_GATES and gate["name"] not in blocking
     ]
     soft += [gate["name"] for gate in production_qa.get("warnings", []) if gate.get("name") in _QA_SURFACED_GATES]
+    hard += [gate["name"] for gate in production_qa.get("warnings", []) if gate.get("name") in blocking and gate["name"] not in hard]
     evidence = {**base, "hard": False, "failed_gates": hard, "warned_gates": soft}
 
     if crashed:
@@ -1761,6 +1923,41 @@ def _remove_stale_build_report(work: Path) -> None:
         raise RuntimeError(f"cannot remove stale build report {path}: {error}") from error
 
 
+def _qa_measurements(master: Path, scenes: list[dict[str, Any]], script: str) -> tuple[dict | None, dict | None]:
+    """Word alignment and voice drift measured from the narration; None when the tool is unavailable."""
+    alignment = drift = None
+    narration = master.parent / ".work" / "narration.wav"
+    try:
+        from pipeline.audio.aligner import align_narration
+
+        result = align_narration(narration, script, cache_dir=narration.parent / "alignment")
+        if result.timing_provenance == "measured":  # an estimate would only fake a pass
+            alignment = result.to_dict()
+    except Exception:
+        pass
+    try:
+        from pipeline.audio.voice_lock import measure_segment_drift
+
+        paths = [s["narration_path"] for s in scenes if s.get("narration_path") and Path(s["narration_path"]).is_file()]
+        report = measure_segment_drift(paths) if len(paths) > 1 else None
+        drift = report.to_dict() if report is not None else None
+    except Exception:
+        pass
+    return alignment, drift
+
+
+def _qa_asset_licenses(package: dict[str, Any], records: list[dict[str, Any]] | None) -> list[str]:
+    """One licence per asset used: the acquired manifest wins over the plan's own list."""
+    source = records if records else package.get("assets", [])
+    return [str(a.get("license") or "unknown") for a in source if isinstance(a, dict)]
+
+
+def _qa_cover_path(master: Path) -> str:
+    """The delivered cover next to the master, or "" when it was not written."""
+    cover = master.parent / "cover.jpg"
+    return str(cover) if cover.is_file() else ""
+
+
 def _production_qa(
     package: dict[str, Any],
     scenes: list[dict[str, Any]],
@@ -1769,6 +1966,8 @@ def _production_qa(
     duration: float,
     loudness: dict[str, Any],
     profile: SideplotProfile,
+    *,
+    asset_records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run the shared production-QA gate over the delivered master.
 
@@ -1796,8 +1995,14 @@ def _production_qa(
     }
     hook = str((package.get("hook") or {}).get("overlay_text") or "")
     script = " ".join(str(scene.get("narration", "")) for scene in scenes)
+    alignment, drift = _qa_measurements(master, scenes, script)
     try:
         context = QaContext(
+            alignment=alignment,
+            drift=drift,
+            hook_audio_end=float(scenes[0].get("narration_end", 0.0)) if scenes else 0.0,
+            asset_licenses=_qa_asset_licenses(package, asset_records),
+            cover_path=_qa_cover_path(master),
             video_path=str(master),
             shot_plan=shot_plan,
             captions=list(captions),
@@ -1821,6 +2026,10 @@ def _production_qa(
             height=int(profile.height),
         )
         report = run_production_qa(context)
+        try:  # lets `python -m pipeline.qa.requalify` re-run the shared gates with the same inputs
+            atomic_write_json(master.parent / "qa_context.json", dataclasses.asdict(context))
+        except OSError:
+            pass
     except Exception as error:
         return {"error": f"production QA failed to run: {error}"}
 
@@ -1846,6 +2055,7 @@ KEPT_OUTPUTS = frozenset(
         "asset_manifest.json",
         "build_report.json",
         "qa_report.json",
+        "qa_context.json",
         "manifest.json",
         "manifest.json.v1.bak",
         "run_state.json",
@@ -1911,6 +2121,43 @@ def _metadata_payload(package: Mapping[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _ledger_candidate(package: Mapping[str, Any]) -> dict[str, str]:
+    """Title, premise and hook of this package, as the topic ledger compares them."""
+    copy = next(iter(_metadata_payload(package)["platforms"].values()), {})
+    return {
+        "title": str(copy.get("youtube_title") or ""),
+        "premise": str(package.get("topic") or ""),
+        "hook": str((package.get("hook") or {}).get("overlay_text") or ""),
+    }
+
+
+def _refuse_duplicate_topic(package: Mapping[str, Any]) -> None:
+    """Refuse a package whose title/premise/hook near-duplicates an earlier video (a re-run of itself is fine)."""
+    from pipeline.topic_ledger import check
+
+    verdict = check(_ledger_candidate(package), lane="sideplot")
+    others = [m for m in verdict.matches if m.get("entry_id") != package["content_id"]]
+    if others:
+        raise ValueError(
+            "Near-duplicate of an earlier video; regenerate the plan with a new angle: "
+            + "; ".join(f"{m['field']} {m['similarity']:.2f} ~ {m['against']!r}" for m in others[:3])
+        )
+
+
+def _record_topic(package: Mapping[str, Any], run_id: str, arms: Mapping[str, str], manifest: list[dict[str, Any]]) -> None:
+    """Remember this build in the topic ledger. Never fails a finished render."""
+    from pipeline.topic_ledger import record
+
+    try:
+        record({
+            "id": package["content_id"], "lane": "sideplot", "run_id": run_id, **_ledger_candidate(package),
+            "assets": [str(a.get("source_url") or a.get("id")) for a in manifest if isinstance(a, dict) and (a.get("source_url") or a.get("id"))],
+            "status": "generated", "arm_labels": dict(arms),
+        })
+    except Exception:  # noqa: BLE001 - bookkeeping only
+        pass
+
+
 def _run_analytics_block(cues: Any | None = None) -> dict[str, Any]:
     """Sanitized local planning evidence for the build report.
 
@@ -1966,6 +2213,8 @@ def run_sideplot(
         needed_keys.append("NVIDIA_API_KEY (or set captions.timing to 'narration')")
     if needed_keys:
         raise RuntimeError("Missing required configuration before acquisition: " + ", ".join(needed_keys))
+    if not resume_run_id and not package.get("test_only"):
+        _refuse_duplicate_topic(package)
     package_dir = Path(package["_package_path"]).parent
     root = Path(output_root).expanduser().resolve() if output_root else package_dir / "output"
     # Voice and asset caches can be shared by every build of the same content,
@@ -2213,9 +2462,11 @@ def run_sideplot(
                 video_inputs += ["-loop", "1", "-framerate", "30", "-i", logo]
                 position = package["branding"].get("logo_position", "top_left")
                 x, y = ("w-overlay_w-80", "h-overlay_h-300") if position == "bottom_right" else ("80", "140")
-            subtitles = f"ass='{sub_path}'" if captions or overlays else "null"
+            fonts_dir = Path(__file__).resolve().parents[1] / "assets" / "fonts"
+            subtitles = (f"ass='{sub_path}'" + (f":fontsdir='{_filter_path(fonts_dir)}'" if fonts_dir.is_dir() else "")
+                         if captions or overlays else "null") + "," + _BT709_FILTER
             if logo:
-                filter_graph = f"[1:v]scale=w=180:h=100:force_original_aspect_ratio=decrease[logo];[0:v][logo]overlay=x={x}:y={y}:eof_action=repeat[brand];[brand]{subtitles}[v]"
+                filter_graph = f"[1:v]scale=w=180:h=100:force_original_aspect_ratio=decrease[logo];[0:v][logo]overlay=x={x}:y={y}:eof_action=repeat:shortest=1[brand];[brand]{subtitles}[v]"
                 video_map = "[v]"
                 audio_index = 2
             else:
@@ -2224,7 +2475,7 @@ def run_sideplot(
                 audio_index = 1
             render_metadata = work / ".checkpoints" / "render.json"
             def render_work() -> list[Path]:
-                _run(["ffmpeg", "-y", "-v", "error", *video_inputs, "-i", str(scratch / "final_mix.wav"), "-filter_complex", filter_graph, "-map", video_map, "-map", f"{audio_index}:a:0", "-c:v", "libx264", "-preset", profile.video_preset, "-crf", str(profile.video_crf), "-ar", "48000", "-c:a", "aac", "-b:a", profile.audio_bitrate, "-shortest", "-movflags", "+faststart", str(master)])
+                _run(["ffmpeg", "-y", "-v", "error", *video_inputs, "-i", str(scratch / "final_mix.wav"), "-filter_complex", filter_graph, "-map", video_map, "-map", f"{audio_index}:a:0", "-c:v", "libx264", "-preset", profile.video_preset, "-crf", str(profile.video_crf), "-maxrate", "8M", "-bufsize", "16M", *_BT709_TAGS, "-ar", "48000", "-c:a", "aac", "-b:a", profile.audio_bitrate, "-shortest", "-movflags", "+faststart", str(master)])
                 cover_record = _cover_frame(package, visuals, duration, work, profile=profile)
                 atomic_write_json(render_metadata, cover_record)
                 return [master, work / "cover.jpg", render_metadata]
@@ -2244,6 +2495,13 @@ def run_sideplot(
                 ])
             _write_cut_review(master, scenes, work / "cut_review.jpg")
             metadata = _metadata_payload(package)
+            from pipeline.topic_ledger import stamp_arm_labels
+
+            arms = stamp_arm_labels(
+                metadata, title=_ledger_candidate(package)["title"], hook=_ledger_candidate(package)["hook"],
+                cover_layout="text_overlay" if _cover_text(package) else "frame_only", pacing=profile.name,
+            )
+            report["experiment_arms"] = arms
             atomic_write_json(work / "metadata.json", metadata)
             atomic_write_json(work / "asset_manifest.json", {"assets": asset_manifest})
             probe = probe_media(master)
@@ -2253,7 +2511,7 @@ def run_sideplot(
             active_checkpoint = "qa"
             qa_errors, qa = _quality_report(
                 package, scenes, captions, assets, probe, master, duration,
-                caption_source=caption_source, profile=profile,
+                caption_source=caption_source, profile=profile, asset_records=asset_manifest,
             )
             from pipeline.qa.gates import GateContext, Status, run_gates
             strict_qa = _sideplot_strict_qa()
@@ -2315,6 +2573,8 @@ def run_sideplot(
             state.mark_complete()
             shutil.rmtree(scratch, ignore_errors=True)
             _prune_outputs(work)
+            if not package.get("test_only"):
+                _record_topic(package, run_id, arms, asset_manifest)
             return work
         except StaleOperationError:
             # A newer attempt owns the state; never overwrite its reports.

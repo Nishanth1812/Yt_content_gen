@@ -70,8 +70,8 @@ BUS_NORMALIZE = (
     "aformat=sample_fmts=fltp:channel_layouts=stereo"
 )
 
-#: Linear -1.0 dBFS (10 ** (-1/20) == 0.891).
-FINAL_LIMITER = "alimiter=limit=0.891:attack=5:release=50:level=disabled"
+#: Linear -1.5 dBFS (10 ** (-1.5/20) == 0.841): AAC adds ~0.3 dB true-peak overshoot, so -1.0 landed above the -0.8 dBTP QA gate.
+FINAL_LIMITER = "alimiter=limit=0.841:attack=5:release=50:level=disabled"
 
 #: soxr tail keeps a dynamic-mode loudnorm (192 kHz) at 48 kHz.
 OUTPUT_RESAMPLE = f"aresample={SAMPLE_RATE}:resampler=soxr"
@@ -537,24 +537,6 @@ def _mix_filter_complex(
         "dropout_transition=0:normalize=0[mix];"
         f"[mix]{FINAL_LIMITER},{OUTPUT_RESAMPLE}[out]"
     )
-
-
-def build_clipnova_mix(source: Path, narration: Path, start_ms: int, end_ms: int) -> list[str]:
-    """Build FFmpeg arguments for highlighted gameplay with speech-driven ducking."""
-    if start_ms < 0 or end_ms <= start_ms:
-        raise ValueError("highlight interval must be non-negative and non-empty")
-    start = start_ms / 1000
-    end = end_ms / 1000
-    graph = (
-        f"[0:a]atrim=start={start:g}:end={end:g},asetpts=PTS-STARTPTS,{BUS_NORMALIZE}[game];"
-        f"[1:a]{BUS_NORMALIZE}[voice];"
-        "[game][voice]sidechaincompress=threshold=0.03:ratio=8:attack=15:"
-        "release=250:knee=2.5:detection=rms:link=average[ducked];"
-        "[ducked][voice]amix=inputs=2:duration=longest:"
-        "dropout_transition=0:normalize=0[mix];"
-        f"[mix]{FINAL_LIMITER},{OUTPUT_RESAMPLE}[out]"
-    )
-    return ["-i", str(source), "-i", str(narration), "-filter_complex", graph, "-map", "[out]"]
 
 
 def mix_master(

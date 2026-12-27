@@ -30,7 +30,7 @@ class TestEditorialPlan(unittest.TestCase):
         self.assertTrue(validate_editorial_plan(plan).passed)
 
     def test_invalid_intervals_use_a_safe_hook_fallback(self):
-        plan = build_editorial_plan("clipnova", 5.0, [("action", 3.0, 2.0)])
+        plan = build_editorial_plan("plotflicks", 5.0, [("action", 3.0, 2.0)])
 
         self.assertEqual(len(plan.beats), 1)
         self.assertEqual(plan.beats[0].role, "hook")
@@ -59,17 +59,6 @@ class TestEditorialPlan(unittest.TestCase):
         self.assertEqual(plan.beats[-1].effect, "reveal")
         # The middle beat keeps the caller's role.
         self.assertEqual(plan.beats[1].role, "context")
-
-    def test_clipnova_plan_opens_on_hook_and_closes_on_payoff(self):
-        plan = build_editorial_plan(
-            "clipnova",
-            4.0,
-            [("context", 0.0, 2.0), ("action", 2.0, 4.0)],
-        )
-
-        self.assertEqual(plan.beats[0].role, "hook")
-        self.assertEqual(plan.beats[0].effect, "hook_zoom")
-        self.assertEqual(plan.beats[-1].role, "payoff")
 
     def test_compliant_roles_are_preserved(self):
         plan = build_editorial_plan(

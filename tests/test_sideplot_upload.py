@@ -225,7 +225,7 @@ class MetadataTextTests(unittest.TestCase):
         description = _block(text, "DESCRIPTION", "TAGS")
         self.assertEqual(description.count("Jane Doe"), 1)
 
-    def test_unknown_or_missing_license_is_flagged_not_invented(self):
+    def test_unknown_or_missing_license_is_not_invented_or_leaked(self):
         assets = [
             {"id": "a", "type": "video", "role": "visual", "license": "unknown", "source_url": "https://example.com/a.mp4"},
             {"id": "b", "type": "audio", "role": "music", "license": "   ", "source_url": "https://example.com/b.mp3"},
@@ -234,8 +234,18 @@ class MetadataTextTests(unittest.TestCase):
         description = _block(text, "DESCRIPTION", "TAGS")
         caption = _block(text, "CAPTION", "HASHTAGS")
         for block in (description, caption):
-            self.assertEqual(block.count("license unknown - verify rights before publishing"), 2)
+            self.assertNotIn("verify rights", block)
+            self.assertNotIn("license unknown", block.lower())
+            self.assertIn("https://example.com/a.mp4", block)
         self.assertNotIn("Pexels License", description)
+
+    def test_internal_verification_wording_never_reaches_metadata_txt(self):
+        payload = _metadata_payload()
+        payload["platforms"]["youtube_shorts"]["youtube_description"] += "\nLicense unknown - verify rights before publishing"
+        assets = [{"id": "x", "license": "unknown"}, {"id": "y", "license": "", "author": "Ann"}]
+        text = build_metadata_txt(payload, assets=assets)
+        for needle in ("verify rights", "license unknown", "unverified"):
+            self.assertNotIn(needle, text.lower())
 
     def test_generated_and_operator_assets_are_not_credited(self):
         assets = [
@@ -303,7 +313,7 @@ class MetadataTextTests(unittest.TestCase):
         )
         self.assertIn("SOURCE / RIGHTS CREDIT", text)
         self.assertIn("Jane Doe", text)
-        self.assertIn("license unknown - verify rights before publishing", text)
+        self.assertNotIn("verify rights", text)
 
 
     def test_instagram_220_applies_to_authored_copy_not_to_rights_credits(self):
@@ -464,7 +474,7 @@ class PublishTests(unittest.TestCase):
             caption = _block(text, "CAPTION", "HASHTAGS")
             self.assertIn("Jane Doe", description)
             self.assertIn("Pexels License", description)
-            self.assertIn("license unknown - verify rights before publishing", caption)
+            self.assertNotIn("verify rights", caption)
             self.assertIn("Buzzer reference", text)
 
     def test_publish_without_asset_manifest_is_backward_compatible(self):

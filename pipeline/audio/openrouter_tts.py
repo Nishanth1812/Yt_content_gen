@@ -10,6 +10,8 @@ from __future__ import annotations
 import base64
 import mimetypes
 import os
+import random
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -32,6 +34,8 @@ PCM_SAMPLE_WIDTH = 2
 PCM_CHANNELS = 1
 CANONICAL_WAV_SAMPLE_RATE = 48000
 CANONICAL_WAV_CHANNELS = 2
+RETRYABLE_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
+MAX_RETRY_DELAY_SECONDS = 30.0
 
 
 def _normalise_response_format(value: Any) -> str:
@@ -53,6 +57,9 @@ class OpenRouterTTSConfig:
     #: The rejected ``OPENROUTER_TTS_RESPONSE_FORMAT`` value, if any. Kept so
     #: a bad env var is visible in the run instead of silently disappearing.
     response_format_fallback: str = ""
+    #: Retries (after the first attempt) on HTTP 429/5xx and transport errors.
+    max_retries: int = 3
+    retry_base_seconds: float = 1.0
 
     def __post_init__(self) -> None:
         if self.model == HEYGEN_TURBO_FREE_MODEL:
@@ -230,11 +237,54 @@ class OpenRouterTTSProvider:
         config: OpenRouterTTSConfig | None = None,
         requester: Callable[..., Any] = requests.post,
         duration_reader: Callable[[Path], float] = measure_audio_duration,
+        sleeper: Callable[[float], None] = time.sleep,
+        fallback: Callable[[str, Path], "TTSResult"] | None = None,
     ):
         self._api_key = str(api_key or "").strip()
         self.config = config or OpenRouterTTSConfig.from_env()
         self._requester = requester
         self._duration_reader = duration_reader
+        self._sleep = sleeper
+        #: Called with ``(text, output_path)`` when every retry is exhausted; its result is returned as-is.
+        self._fallback = fallback
+
+    def _retry_delay(self, attempt: int, response: Any = None) -> float:
+        """Exponential backoff with full jitter; a server Retry-After wins (capped)."""
+        retry_after = (getattr(response, "headers", None) or {}).get("Retry-After")
+        try:
+            if retry_after is not None:
+                return min(MAX_RETRY_DELAY_SECONDS, max(0.0, float(retry_after)))
+        except (TypeError, ValueError):
+            pass
+        base = self.config.retry_base_seconds * (2 ** attempt)
+        return min(MAX_RETRY_DELAY_SECONDS, base + random.uniform(0.0, base))
+
+    def _post_with_retry(self, text: str) -> Any:
+        """POST the speech request, retrying 429/5xx/transport failures with backoff + jitter."""
+        last_error: Exception | None = None
+        for attempt in range(max(0, self.config.max_retries) + 1):
+            response = None
+            try:
+                response = self._requester(
+                    self.config.endpoint,
+                    headers={
+                        "Authorization": f"Bearer {self._api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=build_speech_payload(text, self.config),
+                    timeout=self.config.timeout_seconds,
+                )
+                status_code = int(getattr(response, "status_code", 0) or 0)
+                if status_code not in RETRYABLE_STATUSES:
+                    return response
+                detail = (getattr(response, "text", "") or "")[:200].strip()
+                last_error = RuntimeError(f"OpenRouter TTS request failed with HTTP {status_code}" + (f": {detail}" if detail else ""))
+            except (requests.ConnectionError, requests.Timeout) as error:
+                last_error = RuntimeError(f"OpenRouter TTS transport error: {error}")
+            if attempt < self.config.max_retries:
+                self._sleep(self._retry_delay(attempt, response))
+        assert last_error is not None
+        raise last_error
 
     def _request_targets(self, output: Path) -> tuple[Path, Path | None, Path | None]:
         """Return ``(payload_path, pcm_path, wav_path)`` for this format.
@@ -255,15 +305,12 @@ class OpenRouterTTSProvider:
         output = Path(output_path)
         output.parent.mkdir(parents=True, exist_ok=True)
         payload_path, pcm_path, wav_path = self._request_targets(output)
-        response = self._requester(
-            self.config.endpoint,
-            headers={
-                "Authorization": f"Bearer {self._api_key}",
-                "Content-Type": "application/json",
-            },
-            json=build_speech_payload(text, self.config),
-            timeout=self.config.timeout_seconds,
-        )
+        try:
+            response = self._post_with_retry(text)
+        except RuntimeError:
+            if self._fallback is None:
+                raise
+            return self._fallback(text, output)
         status_code = int(getattr(response, "status_code", 0) or 0)
         if status_code < 200 or status_code >= 300:
             detail = (getattr(response, "text", "") or "")[:400].strip()

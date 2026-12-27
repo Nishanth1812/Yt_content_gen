@@ -111,7 +111,7 @@ class SideplotAudioTests(unittest.TestCase):
                 pass
             with generators.Sine(880).to_audio_segment(duration=2000).apply_gain(-10).export(source, format="wav"):
                 pass
-            package = {"sound_design": {"source_events": [{"asset_id": "buzz", "start": 0, "end": 2, "gain_db": 12}], "silence_events": [{"start": .8, "end": 1.2}]}}
+            package = {"sound_design": {"duck_db": -6, "source_events": [{"asset_id": "buzz", "start": 0, "end": 2, "gain_db": 12}], "silence_events": [{"start": .8, "end": 1.2}]}}
             scenes = [{"id": "scene", "start": 0, "end": 2, "narration_end": 2, "narration_path": str(narration)}]
             _mix_audio(package, scenes, {"buzz": source}, 2, output)
             with output.open("rb") as source_file:

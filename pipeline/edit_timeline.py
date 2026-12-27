@@ -23,10 +23,6 @@ MAX_SHOT_SECONDS = {
     "turn": 2.2,
     "reveal": 3.0,
     "reframe": 3.0,
-    # clipnova
-    "anticipation": 2.2,
-    "action": 2.2,
-    "reaction": 2.2,
     "payoff": 3.0,
 }
 DEFAULT_MAX_SHOT_SECONDS = 3.0

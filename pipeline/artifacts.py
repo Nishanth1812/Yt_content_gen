@@ -24,7 +24,7 @@ LEGACY_MANIFEST_FILENAME = "manifest.json"
 
 # Lane for each ``inputs.mode`` value that RunManifest records at creation. This explicit
 # field is the only lane signal in a schema_version 1 manifest; it is never guessed from names.
-LEGACY_MODE_LANES = {"shorts": "plotflicks", "brief": "brief", "clipnova": "clipnova"}
+LEGACY_MODE_LANES = {"shorts": "plotflicks", "brief": "brief"}
 
 
 def lane_for_legacy_mode(mode: Any) -> str | None:

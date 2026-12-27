@@ -14,7 +14,9 @@ import json
 import shutil
 import subprocess
 import tempfile
+import os
 import unittest
+from unittest import mock
 import wave
 from pathlib import Path
 
@@ -201,6 +203,9 @@ class QaHarness(unittest.TestCase):
             "on_screen_hook": "THE ELEVATOR SKIPPED",
             "hook_audio_end": 1.2,
             "target_duration": 20.0,
+            # Hard blockers need measured inputs: rendered caption extents and licences.
+            "caption_style": {"rendered_left_x": 180, "rendered_right_x": 880, "rendered_bottom_y": 1100, "safe_max_y": 1250, "safe_right_x": 900},
+            "asset_licenses": ["Pexels License"],
             "shot_plan": {"shots": shots, "duration": 20.0, "width": 1080, "height": 1920, "fps": 30},
         }
         payload.update(overrides)
@@ -495,6 +500,7 @@ class TestOutcomeRepresentation(QaHarness):
             caption_style=None,
         )
 
+    @mock.patch.dict(os.environ, {"QA_ALLOW_SOFT_GATES": "1"})  # these pin the legacy advisory semantics
     def test_absent_inputs_are_not_claimed_as_passes(self):
         report = run_production_qa(self._absent_inputs_context())
         reported = {gate.name: gate for gate in report.gates}
@@ -541,7 +547,8 @@ class TestOutcomeRepresentation(QaHarness):
             self.assertIn(name, [g.name for g in report.failures()])
         self.assertFalse(report.passed)
 
-    def test_measured_warning_failure_stays_advisory(self):
+    def test_measured_safe_area_failure_is_a_blocking_error(self):
+        # captions.safe_area is a hard blocker: a measured breach blocks publish (no longer advisory).
         style = {
             "block_centre_y": 1300.0,
             "block_height": 400.0,
@@ -553,10 +560,10 @@ class TestOutcomeRepresentation(QaHarness):
         gate = self.gate(report, "captions.safe_area")
         self.assertEqual(gate.status, "fail")
         self.assertNotEqual(gate.measured, NOT_MEASURED)
-        self.assertEqual(gate.severity, "warning")
-        self.assertIn("captions.safe_area", [g.name for g in report.warnings()])
-        self.assertNotIn("captions.safe_area", [g.name for g in report.failures()])
-        self.assertTrue(report.passed)
+        self.assertEqual(gate.severity, "error")
+        self.assertIn("captions.safe_area", [g.name for g in report.failures()])
+        self.assertNotIn("captions.safe_area", [g.name for g in report.warnings()])
+        self.assertFalse(report.passed)
 
     def test_measured_passes_are_distinct_states(self):
         style = {
@@ -573,6 +580,7 @@ class TestOutcomeRepresentation(QaHarness):
             self.assertTrue(gate.passed, name)
             self.assertNotEqual(gate.measured, NOT_MEASURED, name)
 
+    @mock.patch.dict(os.environ, {"QA_ALLOW_SOFT_GATES": "1"})  # these pin the legacy advisory semantics
     def test_summary_and_accessors_keep_the_states_separate(self):
         absent = run_production_qa(self._absent_inputs_context())
         summary = absent.summary()
@@ -582,11 +590,14 @@ class TestOutcomeRepresentation(QaHarness):
             summary["gates"],
         )
         self.assertGreaterEqual(summary["not_measured"], len(self.FLAGGED_GATES))
-        self.assertEqual(summary["failed"], len(absent.failures()))
+        # "failed" counts measured failures only. Soft mode: unmeasured inputs and measured warning-severity
+        # failures (e.g. monotone pacing on the synthetic clip) are warnings; nothing is an error.
+        self.assertEqual(summary["failed"], sum(g.status == "fail" for g in absent.gates))
         self.assertEqual(summary["warnings"], len(absent.warnings()))
+        self.assertEqual(absent.failures(), ())
         self.assertEqual(
             {gate.name for gate in absent.warnings()},
-            {gate.name for gate in absent.not_measured()},
+            {gate.name for gate in absent.not_measured()} | {g.name for g in absent.gates if g.status == "fail"},
         )
 
         payload = absent.to_dict()

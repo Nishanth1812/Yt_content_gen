@@ -42,6 +42,17 @@ from pipeline.run_state import (
 from pipeline.viral_strategy import format_audit, select_best_story
 
 
+# Set just before a QA-driven SystemExit so main() can tell "QA failed, retry" from other failures.
+_QA_FAILED = False
+
+# Gates that measure only the delivered file; the legacy renderers have no measured plan or ASS track.
+LEGACY_QA_GATES = frozenset({
+    "audio.loudness", "audio.true_peak", "audio.present", "sync.duration_delta", "sync.stream_start",
+    "video.resolution", "video.fps", "video.duration", "video.black_frames", "video.final_black",
+    "video.frozen_frames", "policy.duration_over_60", "policy.banned_phrases",
+})
+
+
 class _TrackValueAction(argparse.Action):
     """Argparse action that records whether an option was explicitly supplied."""
 
@@ -693,49 +704,28 @@ def print_banner():
     print()
 
 
-def run_clipnova(
-    clip_list_path: Path | None,
-    content_root: str | Path | None = None,
-    resume_run_id: str | None = None,
-) -> int:
-    """Run the complete ClipNova pipeline: discover/download → stage → generate.
+def run_reduced_delivery_qa(**kwargs):
+    """Production QA for the legacy render path: only the plan-independent file gates.
 
-    Generates viral vertical clips only; it never uploads anything. When
-    ``clip_list_path`` is None, trending gaming clips are auto-discovered.
-    Pass ``resume_run_id`` to resume a prior run's completed stages.
+    Same entry point as ``run_delivery_qa`` with no shot plan or caption artifact;
+    captions/plan gates would only report "not measured", so they are dropped.
     """
-    from pipeline.clipnova.runner import run_clipnova_complete
+    from pipeline.qa.production_qa import QaReport
 
-    try:
-        result = run_clipnova_complete(
-            clip_list_path=clip_list_path,
-            content_root=content_root or PipelineConfig.content_root,
-            resume_run_id=resume_run_id,
-        )
-    except RunLocked as error:
-        print(f"[ERROR] {error}", file=sys.stderr)
-        return 1
-    if result.success:
-        print(f"      Output: {result.final_videos_dir}")
-        return 0
-    print("      [ERROR] No clips were rendered.")
-    return 1
+    full = run_delivery_qa(**{**kwargs, "shot_plan": None, "caption_artifact": None})
+    if full is None:
+        return None
+    gates = tuple(gate for gate in full.gates if gate.name in LEGACY_QA_GATES)
+    return QaReport(passed=all(g.passed for g in gates if g.severity == "error"), gates=gates)
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="PlotFlicks content generator")
     parser.add_argument(
         "--mode",
-        choices=("shorts", "clipnova"),
+        choices=("shorts",),
         default="shorts",
         help="Pipeline mode (default: shorts)",
-    )
-    parser.add_argument(
-        "--urls",
-        type=Path,
-        default=None,
-        help="Optional ClipNova clip URL list file, one URL per line. "
-        "When omitted, trending gaming clips are auto-discovered.",
     )
     parser.add_argument(
         "--candidates",
@@ -781,6 +771,13 @@ def build_argument_parser() -> argparse.ArgumentParser:
             "Record production QA failures as warnings instead of failing the "
             "run (overrides PipelineConfig.qa_strict)"
         ),
+    )
+    parser.add_argument(
+        "--qa-attempts",
+        type=int,
+        default=int(os.environ.get("YT_QA_ATTEMPTS", "1") or 1),
+        help="Total attempts (fresh run, new seed/topic) when production QA blocks publish "
+        "(default: env YT_QA_ATTEMPTS or 1; the daily orchestrator uses 3)",
     )
     parser.add_argument(
         "--brief",
@@ -1149,6 +1146,10 @@ def _mark_run_complete(state: RunState) -> None:
 
 
 def main():
+    global _QA_FAILED
+    from core.ffmpeg import bootstrap_path
+
+    bootstrap_path()  # raw ffmpeg/ffprobe callers find the WinGet install without a PATH edit
     parser = build_argument_parser()
     args = parser.parse_args()
     print_output_locations(PipelineConfig)
@@ -1165,8 +1166,6 @@ def main():
                 pass
 
     if args.brief:
-        if args.mode != "shorts":
-            parser.error("--brief cannot be combined with --mode clipnova")
         try:
             from pipeline.brief_runner import run_brief_pipeline
 
@@ -1176,15 +1175,6 @@ def main():
         except Exception as error:
             print(f"Brief video failed: {error}", file=sys.stderr)
             raise SystemExit(1) from error
-
-    if args.mode == "clipnova":
-        raise SystemExit(
-            run_clipnova(
-                args.urls,
-                content_root=PipelineConfig.content_root,
-                resume_run_id=args.resume,
-            )
-        )
 
     constraints = CONSTRAINTS
     config = PipelineConfig
@@ -2550,10 +2540,21 @@ def main():
 
                 # Production QA: every gate measures the delivered file and the exact
                 # artifacts the renderer consumed (plan, captions, alignment, loudness).
-                # The legacy renderers have no measured plan or ASS track, so they keep
-                # the legacy validation only instead of reporting bogus gate failures.
+                # The legacy renderers have no measured plan or ASS track, so they run only
+                # the plan-independent file gates (loudness, A/V sync, black/frozen frames,
+                # resolution, duration) instead of reporting bogus caption/plan failures.
                 if legacy_render:
-                    production_report = None
+                    production_report = run_reduced_delivery_qa(
+                        video_path=output_path,
+                        audio_path=audio_path,
+                        story=story,
+                        constraints=constraints,
+                        audio_stages=audio_stages,
+                        audio_duration=audio_duration,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                    )
                 else:
                     production_report = run_delivery_qa(
                         video_path=output_path,
@@ -2742,6 +2743,7 @@ def main():
                 print("      ❌ QA gate failed; upload queueing is disabled for this artifact: "
                       + ", ".join(blocking))
                 if qa_strict:
+                    _QA_FAILED = True
                     raise SystemExit(1)
                 print(
                     "      QA is warn-only (--qa-warn / qa_strict=False); "
@@ -2750,7 +2752,7 @@ def main():
 
             # Queueing/uploading is intentionally opt-in; this system defaults to
             # generate-only as requested.
-            if getattr(config, "enable_queue", False) and qa_passed:
+            if (getattr(config, "enable_queue", False) or os.environ.get("YT_ENABLE_QUEUE") == "1") and qa_passed:
                 # Admission is independent of strict mode: a missing, unreadable,
                 # blocking or changed-artifact report never reaches the queue.
                 from pipeline.qa.gates import PublishBlocked
@@ -2759,37 +2761,51 @@ def main():
                     admit_short_for_queue(short_dir, output_path, shipped_files)
                 except PublishBlocked as blocked:
                     print(f"      ❌ Queue admission blocked: {blocked}")
+                    try:
+                        from core.notify import QUEUE_ADMISSION_FAILED, notify
+                        notify(QUEUE_ADMISSION_FAILED, f"{short_id}: {blocked}", level="error")
+                    except Exception:
+                        pass
                     raise SystemExit(1)
                 try:
-                    from backend.queue_manager import QueueManager
-                    qm = QueueManager()
-                    short_data = {
-                        'id': short_id,
-                        'video_path': str(output_path),
-                        'thumbnail_path': str(thumbnail_path) if thumb_result else None,
-                        'script': story.voice_script,
-                        'titles': [metadata.title],
-                        'archetype': archetype.name,
-                         'content_category': getattr(story, 'content_category', getattr(archetype, 'content_category', 'mystery')),
-                         'visual_mode': getattr(story, 'visual_mode', getattr(archetype, 'visual_mode', 'stock')),
-                         'mood': getattr(story, 'mood', getattr(archetype, 'mood', 'dark_cinematic')),
-                        'duration': story.duration_seconds,
-                        'hook': story.hook_line,
-                        'description': metadata.description,
-                        'tags': metadata.tags,
-                        'viral_score': viral_audit.score,
-                        'viral_grade': viral_audit.grade,
-                        'viral_audit': viral_audit.to_dict(),
-                        'trend_topic': selected_story_trend,
-                        'trend_idea_bank': candidate_trends,
-                        'ai_provider': config.ai_provider if config.use_ai_stories else 'template',
-                        'tts_engine': tts_provider_used,
-                        'music_mood': getattr(story, 'music_mood', getattr(archetype, 'music_mood', 'tense')),
-                    }
-                    qm.add_short(short_data)
-                    print(f"      Queue: Added as 'pending_approval'")
+                    from backend.publish_state import enqueue_short
+                    job_id = enqueue_short(
+                        short_id=short_id,
+                        video_path=output_path,
+                        run_dir=short_dir,
+                        title=metadata.title,
+                        description=metadata.description,
+                        tags=metadata.tags,
+                        thumbnail_path=thumbnail_path if thumb_result else None,
+                        extra={
+                            'script': story.voice_script,
+                            'titles': [metadata.title],
+                            'archetype': archetype.name,
+                            'content_category': getattr(story, 'content_category', getattr(archetype, 'content_category', 'mystery')),
+                            'visual_mode': getattr(story, 'visual_mode', getattr(archetype, 'visual_mode', 'stock')),
+                            'mood': getattr(story, 'mood', getattr(archetype, 'mood', 'dark_cinematic')),
+                            'duration': story.duration_seconds,
+                            'hook': story.hook_line,
+                            'viral_score': viral_audit.score,
+                            'viral_grade': viral_audit.grade,
+                            'viral_audit': viral_audit.to_dict(),
+                            'trend_topic': selected_story_trend,
+                            'trend_idea_bank': candidate_trends,
+                            'ai_provider': config.ai_provider if config.use_ai_stories else 'template',
+                            'tts_engine': tts_provider_used,
+                            'music_mood': getattr(story, 'music_mood', getattr(archetype, 'music_mood', 'tense')),
+                        },
+                    )
+                    print(f"      Queue: job {job_id[:12]} admitted (QA-bound, slot reserved)")
                 except Exception as e:
-                    print(f"      Warning: Queue add failed: {e}")
+                    # A short that cannot be admitted is not "generated": fail the run loudly.
+                    print(f"      ❌ Queue admission failed: {e}")
+                    try:
+                        from core.notify import QUEUE_ADMISSION_FAILED, notify
+                        notify(QUEUE_ADMISSION_FAILED, f"{short_id}: {e}", level="error")
+                    except Exception:
+                        pass
+                    raise SystemExit(1)
             else:
                 print("      Queue: Disabled (generate-only mode)")
     
@@ -2817,5 +2833,29 @@ def main():
         raise SystemExit(1) from error
 
 
+def run_with_qa_retries():
+    """Entry point: run ``main()``; on a QA block retry with a fresh run (up to --qa-attempts), then alert."""
+    global _QA_FAILED
+    args = build_argument_parser().parse_args()
+    attempts = 1 if (args.resume or args.brief or args.mode != "shorts") else max(1, min(5, args.qa_attempts))
+    for attempt in range(1, attempts + 1):
+        _QA_FAILED = False
+        try:
+            return main()
+        except SystemExit as exit_:
+            if not _QA_FAILED or exit_.code in (0, None):
+                raise
+            if attempt == attempts:
+                if attempts > 1:
+                    try:
+                        from core.notify import QA_RETRIES_EXHAUSTED, notify
+                        notify(QA_RETRIES_EXHAUSTED, f"production QA blocked publish on all {attempts} attempts", level="error")
+                    except Exception:
+                        pass
+                raise
+            print(f"\n      QA blocked attempt {attempt}/{attempts}; retrying with a fresh run, seed and topic")
+            random.seed()
+
+
 if __name__ == "__main__":
-    main()
+    run_with_qa_retries()

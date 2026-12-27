@@ -1,8 +1,9 @@
 """
 Trending topic searcher for YouTube Shorts content.
-Scans broadly across ALL niches to find what's currently resonating,
-then returns topics with suggested categories so the pipeline can
-pick the strongest trend to create content for.
+Real data first: a fresh ``sideplot_niche_research`` report (public YouTube Data
+API numbers) supplies verified topics. Only when none exists does it ask an LLM,
+and those suggestions are labelled UNVERIFIED (``verified=False``): a model has
+no live view of YouTube, so they are brainstorm angles, not measured trends.
 """
 
 import re
@@ -15,9 +16,11 @@ class TrendingTopic:
     topic: str
     reason: str
     suggested_category: str = "mystery"
+    verified: bool = False  # True only for topics backed by a real-data report
+    source: str = "llm_unverified"
 
 
-TRENDING_PROMPT = f"""You are a YouTube Shorts trend analyst. Identify what's currently working across ALL Shorts niches right now ({date.today():%B %Y}).
+TRENDING_PROMPT = f"""You are a YouTube Shorts trend analyst. Suggest angles that may be working across ALL Shorts niches right now ({date.today():%B %Y}).
 
 Categories to scan: horror, psychology, mystery, motivation, social commentary, shock, reddit confessions, conspiracy, controversy, creepy_story.
 
@@ -37,9 +40,12 @@ VALID_CATEGORIES = {
 def search_trending_topics(provider: str = "gemini") -> list[TrendingTopic]:
     """Search for current trending topics across ALL YouTube Shorts niches.
 
-    Returns a list of TrendingTopic objects sorted by relevance,
-    or an empty list on failure.
+    Returns real-data topics when a fresh niche-research report exists
+    (``verified=True``), else LLM suggestions labelled unverified, else [] on failure.
     """
+    real = _topics_from_niche_research()
+    if real:
+        return real
     try:
         if provider == "gemini":
             return _search_via_gemini()
@@ -47,6 +53,18 @@ def search_trending_topics(provider: str = "gemini") -> list[TrendingTopic]:
     except Exception as e:
         print(f"      Warning: Trending search failed: {e}")
         return []
+
+
+def _topics_from_niche_research() -> list[TrendingTopic]:
+    try:
+        from pipeline.sideplot_niche_research import latest_report, topics_from_report
+
+        report = latest_report()
+        rows = topics_from_report(report) if report else []
+    except Exception:  # noqa: BLE001 - no report, no credentials, bad file: fall through to the LLM path
+        return []
+    return [TrendingTopic(row["topic"], row["reason"], "mystery", verified=True, source="youtube_niche_research")
+            for row in rows]
 
 
 def _search_via_gemini() -> list[TrendingTopic]:
@@ -133,7 +151,7 @@ def _parse_trending_response(text: str) -> list[TrendingTopic]:
         if topic and len(topic) > 3:
             topics.append(TrendingTopic(
                 topic=topic,
-                reason=reason,
+                reason=f"[unverified LLM suggestion] {reason}".strip(),
                 suggested_category=category,
             ))
 

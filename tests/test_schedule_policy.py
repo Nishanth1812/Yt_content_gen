@@ -71,8 +71,8 @@ def test_fold_still_rejected_if_second_occurrence_future(configured, monkeypatch
 
 
 def test_default_channels_available():
-    assert {'Sideplot', 'ClipNova', 'PlotFlicks'} <= policy.CHANNEL_TIMEZONES.keys()
-    for channel in ('Sideplot', 'ClipNova', 'PlotFlicks'):
+    assert {'Sideplot', 'PlotFlicks'} <= policy.CHANNEL_TIMEZONES.keys()
+    for channel in ('Sideplot', 'PlotFlicks'):
         assert policy.next_slot(channel, datetime(2026, 1, 1, tzinfo=UTC), []) > datetime(2026, 1, 1, tzinfo=UTC)
 
 

@@ -16,7 +16,7 @@ import re
 import shlex
 import shutil
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -36,6 +36,7 @@ from pipeline.sideplot_assets import (
     load_environment,
     search_authentic_audio,
 )
+from pipeline.sideplot_asset_ledger import AssetLedger
 from pipeline.sideplot_feedback import PlanningCues, annotate_plan
 from pipeline.sideplot_media import manifest_url, run_command
 from pipeline.sideplot_planner import ScriptPlan, ScenePlan, _detect_genre, plan_from_file
@@ -260,6 +261,7 @@ def build_from_script(
     warnings = list(plan.warnings)
     assets, research = _resolve_media(plan, applied, media, cache_root, profile, providers, allow_generated_cards)
     warnings.extend(research["warnings"])
+    require_rights_resolved(assets)
     package = _build_package(plan, applied, assets, research, profile, fiction=effective_fiction)
     package_path = workspace / "package.json"
     atomic_write_json(package_path, package)
@@ -384,8 +386,11 @@ def _resolve_media(
     resolved: list[ResolvedAsset] = []
     warnings: list[str] = []
     seen_titles: set[str] = set()
+    # Footage used by recent videos is off limits (cooldown window), so the same
+    # Jupiter/cafe/mansion clip does not open video after video.
+    ledger = AssetLedger(Path(cache_root) / "asset_ledger.json", video_id=plan.content_id)
     used_hashes: set[str] = set()
-    used_identities: set[str] = set()
+    used_identities: set[str] = set(ledger.recent_identities())
     # A source proven unusable for one shot is not retried for the next: the
     # build moves on to the next ranked candidate instead.
     rejected_identities: set[str] = set()
@@ -411,17 +416,38 @@ def _resolve_media(
                 used_hashes=used_hashes,
                 used_identities=used_identities,
                 rejected_identities=rejected_identities,
+                ledger=ledger,
             )
         except (LookupError, RuntimeError) as error:
             # One unusable source must not end the build: the shot falls back to
-            # a labelled card and the report says why.
+            # a labelled card and the report says why. The hook and payoff are
+            # what viewers see first and last, so they get a broader re-query and
+            # then a real clip from elsewhere in the video before any card.
             if not allow_generated_cards:
                 raise
-            warnings.append(f"{error} Generated a labelled typographic card instead.")
-            asset = generated_card(scene, media / f"{asset_id}_card.jpg", profile=profile)
+            asset = None
+            if scene.purpose in _NO_CARD_PURPOSES:
+                asset = _recover_key_shot(
+                    scene, asset_id, resolved, chosen_providers, media, cache, profile, seen_titles,
+                    used_hashes, used_identities, rejected_identities, ledger,
+                )
+            if asset is None:
+                warnings.append(f"{error} Generated a labelled typographic card instead.")
+                asset = generated_card(scene, media / f"{asset_id}_card.jpg", profile=profile)
+                if scene.purpose in _NO_CARD_PURPOSES:
+                    warnings.append(f"{scene.scene_id}: {scene.purpose} shot has only a generated card; source real footage before publishing.")
         resolved.append(asset)
         used_scene_assets.add(asset_id)
 
+    for index, scene in enumerate(scenes):
+        if scene.purpose in _NO_CARD_PURPOSES and resolved[index].generated:
+            donor = next((a for a in resolved[min(index + 2, len(scenes)):] if not a.generated), None) \
+                or next((a for a in reversed(resolved[:max(index - 1, 0)]) if not a.generated), None)
+            if donor is not None:
+                resolved[index] = replace(donor, asset_id=resolved[index].asset_id, scene_id=scene.scene_id,
+                                          provenance_note=f"{donor.provenance_note} Reused from {donor.scene_id}.".strip())
+                warnings.append(f"{scene.scene_id}: {scene.purpose} shot reuses footage from {donor.scene_id} instead of a card.")
+    ledger.save()
     bed = _music_bed(applied, scenes, media, profile)
     if bed is not None:
         resolved.append(bed)
@@ -434,6 +460,43 @@ def _resolve_media(
     resolved.extend(authentic)
     warnings.extend(auth_warnings)
     return resolved, {"warnings": warnings, "recommendations": recommendations, "providers": [p.name for p in chosen_providers]}
+
+
+def require_rights_resolved(assets: Sequence[ResolvedAsset]) -> None:
+    """Unresolved rights are a build blocker, never a note in the public credits."""
+    unresolved = [a.asset_id for a in assets if str(a.license or "unknown").strip().lower() in {"", "unknown", "license unknown"}]
+    if unresolved:
+        raise ValueError("rights unresolved (license unknown) for: " + ", ".join(unresolved))
+
+
+_NO_CARD_PURPOSES = frozenset({"hook", "payoff"})
+
+
+def _recover_key_shot(
+    scene: ScenePlan, asset_id: str, resolved: list[ResolvedAsset], providers: Sequence[Any], media: Path,
+    cache: Path, profile: SideplotProfile, seen_titles: set[str], used_hashes: set[str],
+    used_identities: set[str], rejected_identities: set[str], ledger: AssetLedger,
+) -> ResolvedAsset | None:
+    """Real footage for a hook/payoff shot: broader queries first, then a reused clip from this video."""
+    broader = tuple(dict.fromkeys(
+        [" ".join(scene.keywords[:3]), *scene.entities[:2], " ".join(scene.narration.split()[:4])] ))
+    broader = tuple(query for query in broader if query.strip())
+    if broader:
+        try:
+            return acquire(
+                replace(scene, visual_queries=broader), providers, destination=media, cache_dir=cache,
+                asset_id=asset_id, profile=profile, seen_titles=seen_titles, used_hashes=used_hashes,
+                used_identities=used_identities, rejected_identities=rejected_identities, ledger=ledger,
+            )
+        except (LookupError, RuntimeError):
+            pass
+    real = [a for a in resolved if not a.generated and a.media_type in {"video", "image"} and a.role != "music"]
+    if not real:
+        return None
+    # Prefer the most recent real visual (it is not adjacent to a hook; for a payoff pick an earlier one).
+    donor = real[-2] if scene.purpose == "payoff" and len(real) > 1 else real[0]
+    return replace(donor, asset_id=asset_id, scene_id=scene.scene_id,
+                   provenance_note=f"{donor.provenance_note} Reused from {donor.scene_id}.".strip())
 
 
 def _forced_asset(applied: Mapping[str, Any], index: int, media: Path) -> ResolvedAsset | None:

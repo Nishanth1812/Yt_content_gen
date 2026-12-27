@@ -430,6 +430,8 @@ def plan_script(
         sfx = _sfx(beat, narration)
         emphasis = _emphasis(narration)
         motion = _motion(beat, preferred, allow_graphic)
+        if index == 0 and motion == "static":
+            motion = "slow_zoom"  # the opening shot must move inside the first 2-3 s (images only; video already moves)
         hold_after, silence_after = _holds(narration, purpose, index, total_shots)
         scenes.append(
             ScenePlan(
@@ -483,7 +485,7 @@ def plan_script(
         series=_clean(series) or profile.series,
         target_duration=target_duration,
         scenes=tuple(scenes),
-        hook_overlay=scenes[0].text_overlay if scenes else "",
+        hook_overlay=(scenes[0].text_overlay or short_hook(scenes[0].narration or resolved_topic, 8)) if scenes else "",
         emphasis_words=emphasis_words,
         metadata=_metadata(
             resolved_topic,
@@ -1237,31 +1239,74 @@ def _hook_is_flat(hook: str) -> bool:
     return not bool(words & STRONG_HOOK_WORDS)
 
 
+_DANGLING_END = frozenset(
+    "a an the of and or but to in on at for with from by as that which who whose his her their its is was "
+    "were be been it this these those into over under than then when while if not no".split()
+)
+_LEADING_JOINER = frozenset({"and", "but", "or", "so", "then", "because"})
+_CLAUSE_SPLIT = re.compile(r"\s*(?:[,;:](?=\s)|[\u2014\u2013]|\s-\s)\s*")
+#: Standalone platform titles stay under this, inside the platform's own 60 limit.
+_TITLE_TARGET = 55
+
+
+def _word_key(word: str) -> str:
+    return word.lower().strip(".,;:!?\u2026'\"")
+
+
+def _is_standalone(phrase: str) -> bool:
+    words = phrase.split()
+    return len(words) >= 3 and _word_key(words[-1]) not in _DANGLING_END and _word_key(words[0]) not in _LEADING_JOINER
+
+
+def _short_phrase(text: str, *, max_chars: int | None = None, max_words: int | None = None) -> str:
+    """The longest standalone phrase from the first sentence that fits, or '' (never a mid-sentence cut)."""
+    sentence = _SENTENCE_BREAK.split(_clean(text), maxsplit=1)[0].strip(" ,;:")
+
+    def fits(phrase: str) -> bool:
+        return bool(phrase) and (max_chars is None or len(phrase) <= max_chars) and (
+            max_words is None or len(phrase.split()) <= max_words
+        )
+
+    if fits(sentence):
+        return sentence
+    clauses = [clause for clause in _CLAUSE_SPLIT.split(sentence) if clause.strip()]
+    prefixes = [", ".join(clauses[:count]) for count in range(len(clauses), 0, -1)]
+    for group in (prefixes, sorted(clauses, key=len, reverse=True)):
+        for phrase in group:
+            if fits(phrase) and _is_standalone(phrase):
+                return phrase.strip(" ,;:")
+    return ""
+
+
+def short_hook(text: str, max_words: int) -> str:
+    """A punchy on-screen line of at most ``max_words`` words that still reads as a thought."""
+    phrase = _short_phrase(text, max_words=max_words).rstrip(".")
+    if phrase:
+        return phrase
+    words = _clean(text).split()[:max_words]
+    while words and _word_key(words[-1]) in _DANGLING_END:
+        words.pop()
+    return (" ".join(words).rstrip(" ,;:.") + "\u2026") if words else ""
+
+
 def _platform_title(
-    hook: str, info: Mapping[str, Any], part: int | None
+    hook: str, info: Mapping[str, Any], part: int | None, nouns: tuple[str, ...] = ()
 ) -> str:
-    """A <=60 char title cut on a word boundary, with '(Part N)' when needed."""
+    """A standalone title (<=55 chars with the part suffix), never a sentence cut mid-way."""
     suffix = f" (Part {part})" if part else ""
-    limit = _TITLE_LIMIT - len(suffix)
+    limit = _TITLE_TARGET - len(suffix)
     text = _clean(hook)
-    if not text:
-        return suffix.strip()
-    stem = text.rstrip(".…!")
-    options: list[str] = []
-    for candidate in (text, f"{stem}?", f"{stem}..."):
-        fitted = _fit(candidate, limit)
-        if fitted and all(fitted.casefold() != other.casefold() for other in options):
-            options.append(fitted)
-    if not options:
-        return suffix.strip()
-    if _hook_is_flat(text) and len(options) > 1:
-        # A flat first line competes against an open-loop/question variant; a
-        # strong hook is kept untouched.
-        best, _score = select_best_title(options, info.get("category", "mystery"))
-    else:
-        best = options[0]
-    best = _fit(best, limit) or options[0]
-    return f"{best}{suffix}".strip()
+    base = _short_phrase(text, max_chars=limit).rstrip(".\u2026!")
+    if not base and nouns:
+        display = str(info.get("display") or "mystery")
+        for candidate in (f"A {display} story about the {nouns[0]}", f"The {nouns[0]} {display} story"):
+            if len(candidate) <= limit:
+                base = candidate
+                break
+    if not base:
+        return (f"A {info.get('display') or 'Sideplot'} story" + suffix).strip()[: _TITLE_LIMIT]
+    # A statement is never rewritten into a question or an ellipsis teaser.
+    return f"{base}{suffix}".strip()
 
 
 def _youtube_tags(nouns: tuple[str, ...], info: Mapping[str, Any]) -> list[str]:
@@ -1399,7 +1444,7 @@ def _metadata(
     display = genre.get("display") or genre_name
     nouns = _theme_nouns(full_text, 5)
 
-    title = _platform_title(hook, genre, part)
+    title = _platform_title(hook, genre, part, nouns)
     ig_hashtags = _instagram_hashtags(nouns, genre)
     question = str(genre.get("question") or _QUESTION_DEFAULT)
 
@@ -1407,10 +1452,7 @@ def _metadata(
     # invitation + question, with its own hashtags on the final line. Series and
     # part info stays in the title only; it is not repeated in the description.
     yt_parts = [hook or _clean(topic) or "A new Sideplot story."]
-    if nouns:
-        yt_parts.append(f"A {display} short story about {', '.join(nouns[:3])}.")
-    else:
-        yt_parts.append(f"A {display} short story.")
+    yt_parts.append(f"A {display} short story.")  # no keyword salad: the hook line already names the subject
     if is_fiction:
         yt_parts.append(_FICTION_DISCLOSURE)
     # YouTube copy invites subscriptions; the story still ends on its payoff,

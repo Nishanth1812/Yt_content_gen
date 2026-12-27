@@ -33,6 +33,36 @@ _CHECKPOINT_RELATIVE = Path("agentic") / "checkpoints"
 _HANDOFF_RELATIVE = Path("agentic") / "handoffs"
 
 
+def _topic_ledger(path: Path | None = None):
+    try:
+        from pipeline.topic_ledger import TopicLedger
+
+        return TopicLedger(path)
+    except Exception:  # noqa: BLE001 - the ledger is an aid, never a reason to fail the run
+        return None
+
+
+def _active_learnings(lane: str):
+    try:
+        from intelligence.services.learning import active_learnings
+
+        return tuple(active_learnings(lane))
+    except Exception:  # noqa: BLE001
+        return ()
+
+
+def _record_premise(ledger, result: Mapping[str, Any]) -> None:
+    """Record the approved premise so the next run's duplicate-premise gate can see it."""
+    try:
+        approval = result.get("approval_record") or {}
+        premise = approval.get("premise") or approval.get("original_angle")
+        if premise:
+            ledger.record({"id": f"approved-{result.get('production_id')}", "lane": "sideplot",
+                           "premise": premise, "status": "generated", "assets": []})
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -121,6 +151,8 @@ def main(
     scope = (scope_factory or ToolScope)(tools_root)
     output_root = work / _HANDOFF_RELATIVE
 
+    # Injected dirs (tests, sandboxes) get their own ledger; real runs share the repo-wide one.
+    ledger = _topic_ledger(cache / "topic_ledger.json" if dirs is not None else None)
     try:
         result = (runner or run_agentic_editorial_production)(
             run_id=run_id,
@@ -131,6 +163,9 @@ def main(
             output_root=output_root,
             environ=env,
             research_dossier=research_dossier,
+            # Makes the editorial duplicate-premise gate real instead of a no-op.
+            prior_premises=tuple(ledger.recent("premise", lane="sideplot", limit=200)) if ledger else (),
+            learnings=_active_learnings("sideplot"),
         )
     except ProviderConfigurationError as exc:
         print(f"ERROR: provider configuration: {exc}", file=err)
@@ -140,6 +175,8 @@ def main(
         return 1
 
     status = str(result.get("status", ""))
+    if status == "approved" and ledger is not None:
+        _record_premise(ledger, result)
     print(f"status={status} run_id={run_id} production_id={args.production_id}", file=out)
     handoff = result.get("handoff_path")
     if handoff:
