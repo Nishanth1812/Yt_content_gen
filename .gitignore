@@ -257,6 +257,11 @@ config.json
 backend/queue_state.json
 backend/queue_state.*.json
 backend/*.db
+*.sqlite3
+*.sqlite3-*
+*.sqlite3.bak
+backend/backups/
+output/daily/
 backend/upload_logs/
 
 # Debug and temporary files
@@ -267,3 +272,11 @@ debug_*.mp4
 
 # Superpowers SDD scratch workspace
 .superpowers/
+
+# Roblox render output and runtime files
+roblox/videos/out/
+roblox/spike/runs/
+roblox/spike/*.wav
+*.rbxlx.lock
+backend/*.lock
+backend/queue_state.json.bak
