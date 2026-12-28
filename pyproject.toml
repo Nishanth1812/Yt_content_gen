@@ -1,7 +1,7 @@
 [project]
-name = "yt-content-gen"
+name = "sideplot"
 version = "0.1.0"
-description = "Add your description here"
+description = "Writes, voices, renders, checks and schedules short story videos."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
