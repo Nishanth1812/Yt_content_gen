@@ -23,8 +23,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 
 QUOTA_UNITS_PER_DAY = 10_000
 UNITS_PER_UPLOAD = 1_652 + 50  # videos.insert flow + thumbnails.set
@@ -224,7 +224,7 @@ def main(argv=None, *, runner=run_with_watchdog, scheduler_factory=None, preflig
                 status['attention'] = _job_counts(db, channels)  # UNCERTAIN/FAILED jobs need the owner
                 try:
                     from backend.youtube_uploader import rotate_upload_logs
-                    rotate_upload_logs(ROOT / 'backend' / 'upload_logs')
+                    rotate_upload_logs(ROOT / 'src' / 'backend' / 'upload_logs')
                 except Exception:
                     pass
     except GlobalLockHeld as exc:

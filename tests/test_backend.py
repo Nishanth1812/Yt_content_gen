@@ -117,7 +117,7 @@ class TestScheduler(unittest.TestCase):
         self.assertEqual(job.youtube_video_id, "vid_due_1")
 
     def tearDown(self):
-        # The mock uploader writes runtime logs to backend/upload_logs;
+        # The mock uploader writes runtime logs to src/backend/upload_logs;
         # clean them so test runs are hermetic.
         import shutil
         from backend import youtube_uploader

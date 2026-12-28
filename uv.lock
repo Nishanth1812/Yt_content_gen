@@ -4350,6 +4350,93 @@ wheels = [
 ]
 
 [[package]]
+name = "sideplot"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "agno" },
+    { name = "edge-tts" },
+    { name = "elevenlabs" },
+    { name = "filelock" },
+    { name = "flask" },
+    { name = "flask-cors" },
+    { name = "flask-limiter" },
+    { name = "flask-talisman" },
+    { name = "fonttools" },
+    { name = "google-api-python-client" },
+    { name = "google-auth" },
+    { name = "google-auth-oauthlib" },
+    { name = "groq" },
+    { name = "moviepy" },
+    { name = "numpy", version = "1.26.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
+    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
+    { name = "openai" },
+    { name = "pillow" },
+    { name = "pydantic" },
+    { name = "pydub" },
+    { name = "python-dotenv" },
+    { name = "requests" },
+    { name = "tzdata", marker = "sys_platform == 'win32'" },
+    { name = "yt-dlp" },
+]
+
+[package.optional-dependencies]
+media = [
+    { name = "chatterbox-tts" },
+    { name = "faster-whisper" },
+    { name = "librosa" },
+    { name = "resemblyzer" },
+    { name = "torch", version = "2.6.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
+    { name = "torch", version = "2.14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
+    { name = "torchaudio", version = "2.6.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
+    { name = "torchaudio", version = "2.11.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
+]
+test = [
+    { name = "librosa" },
+    { name = "pytest" },
+    { name = "pytest-timeout" },
+    { name = "soundfile" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "agno", specifier = "==3.2.1" },
+    { name = "chatterbox-tts", marker = "extra == 'media'", specifier = ">=0.1.7,<0.2.0" },
+    { name = "edge-tts", specifier = ">=7.2.7" },
+    { name = "elevenlabs", specifier = ">=2.77.0" },
+    { name = "faster-whisper", marker = "extra == 'media'", specifier = ">=1.2.1" },
+    { name = "filelock", specifier = ">=3.13.0" },
+    { name = "flask", specifier = ">=3.0.0" },
+    { name = "flask-cors", specifier = ">=4.0.0" },
+    { name = "flask-limiter", specifier = ">=4.0.0" },
+    { name = "flask-talisman", specifier = ">=1.1.0" },
+    { name = "fonttools", specifier = ">=4.60.0" },
+    { name = "google-api-python-client", specifier = ">=2.100.0" },
+    { name = "google-auth", specifier = ">=2.23.0" },
+    { name = "google-auth-oauthlib", specifier = ">=1.0.0" },
+    { name = "groq", specifier = ">=0.11.0" },
+    { name = "librosa", marker = "extra == 'media'", specifier = ">=0.11.0" },
+    { name = "librosa", marker = "extra == 'test'", specifier = ">=0.11.0" },
+    { name = "moviepy", specifier = ">=1.0.3,<2.0" },
+    { name = "numpy", specifier = ">=1.24.0" },
+    { name = "openai", specifier = ">=3.59.0" },
+    { name = "pillow", specifier = ">=10.0.0" },
+    { name = "pydantic", specifier = "==2.13.5" },
+    { name = "pydub", specifier = ">=0.25.1" },
+    { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
+    { name = "pytest-timeout", marker = "extra == 'test'", specifier = ">=2" },
+    { name = "python-dotenv", specifier = ">=1.0.0" },
+    { name = "requests", specifier = ">=2.31.0" },
+    { name = "resemblyzer", marker = "extra == 'media'", specifier = ">=0.1.4" },
+    { name = "soundfile", marker = "extra == 'test'", specifier = ">=0.12" },
+    { name = "torch", marker = "extra == 'media'", specifier = ">=2.0.0" },
+    { name = "torchaudio", marker = "extra == 'media'", specifier = ">=2.0.0" },
+    { name = "tzdata", marker = "sys_platform == 'win32'", specifier = ">=2024.1" },
+    { name = "yt-dlp", specifier = ">=2025.1.1" },
+]
+provides-extras = ["test", "media"]
+
+[[package]]
 name = "six"
 version = "1.17.0"
 source = { registry = "https://pypi.org/simple" }
@@ -5439,93 +5526,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/48/b7/503c98092fb3b344a179579f55814b613c1fbb1c23b3ec14a7b008a66a6e/yarl-1.22.0-cp314-cp314t-win_arm64.whl", hash = "sha256:9f6d73c1436b934e3f01df1e1b21ff765cd1d28c77dfb9ace207f746d4610ee1", size = 85171, upload-time = "2025-10-06T14:12:16.935Z" },
     { url = "https://files.pythonhosted.org/packages/73/ae/b48f95715333080afb75a4504487cbe142cae1268afc482d06692d605ae6/yarl-1.22.0-py3-none-any.whl", hash = "sha256:1380560bdba02b6b6c90de54133c81c9f2a453dee9912fe58c1dcced1edb7cff", size = 46814, upload-time = "2025-10-06T14:12:53.872Z" },
 ]
-
-[[package]]
-name = "yt-content-gen"
-version = "0.1.0"
-source = { editable = "." }
-dependencies = [
-    { name = "agno" },
-    { name = "edge-tts" },
-    { name = "elevenlabs" },
-    { name = "filelock" },
-    { name = "flask" },
-    { name = "flask-cors" },
-    { name = "flask-limiter" },
-    { name = "flask-talisman" },
-    { name = "fonttools" },
-    { name = "google-api-python-client" },
-    { name = "google-auth" },
-    { name = "google-auth-oauthlib" },
-    { name = "groq" },
-    { name = "moviepy" },
-    { name = "numpy", version = "1.26.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
-    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
-    { name = "openai" },
-    { name = "pillow" },
-    { name = "pydantic" },
-    { name = "pydub" },
-    { name = "python-dotenv" },
-    { name = "requests" },
-    { name = "tzdata", marker = "sys_platform == 'win32'" },
-    { name = "yt-dlp" },
-]
-
-[package.optional-dependencies]
-media = [
-    { name = "chatterbox-tts" },
-    { name = "faster-whisper" },
-    { name = "librosa" },
-    { name = "resemblyzer" },
-    { name = "torch", version = "2.6.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
-    { name = "torch", version = "2.14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
-    { name = "torchaudio", version = "2.6.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
-    { name = "torchaudio", version = "2.11.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
-]
-test = [
-    { name = "librosa" },
-    { name = "pytest" },
-    { name = "pytest-timeout" },
-    { name = "soundfile" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "agno", specifier = "==3.2.1" },
-    { name = "chatterbox-tts", marker = "extra == 'media'", specifier = ">=0.1.7,<0.2.0" },
-    { name = "edge-tts", specifier = ">=7.2.7" },
-    { name = "elevenlabs", specifier = ">=2.77.0" },
-    { name = "faster-whisper", marker = "extra == 'media'", specifier = ">=1.2.1" },
-    { name = "filelock", specifier = ">=3.13.0" },
-    { name = "flask", specifier = ">=3.0.0" },
-    { name = "flask-cors", specifier = ">=4.0.0" },
-    { name = "flask-limiter", specifier = ">=4.0.0" },
-    { name = "flask-talisman", specifier = ">=1.1.0" },
-    { name = "fonttools", specifier = ">=4.60.0" },
-    { name = "google-api-python-client", specifier = ">=2.100.0" },
-    { name = "google-auth", specifier = ">=2.23.0" },
-    { name = "google-auth-oauthlib", specifier = ">=1.0.0" },
-    { name = "groq", specifier = ">=0.11.0" },
-    { name = "librosa", marker = "extra == 'media'", specifier = ">=0.11.0" },
-    { name = "librosa", marker = "extra == 'test'", specifier = ">=0.11.0" },
-    { name = "moviepy", specifier = ">=1.0.3,<2.0" },
-    { name = "numpy", specifier = ">=1.24.0" },
-    { name = "openai", specifier = ">=3.59.0" },
-    { name = "pillow", specifier = ">=10.0.0" },
-    { name = "pydantic", specifier = "==2.13.5" },
-    { name = "pydub", specifier = ">=0.25.1" },
-    { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
-    { name = "pytest-timeout", marker = "extra == 'test'", specifier = ">=2" },
-    { name = "python-dotenv", specifier = ">=1.0.0" },
-    { name = "requests", specifier = ">=2.31.0" },
-    { name = "resemblyzer", marker = "extra == 'media'", specifier = ">=0.1.4" },
-    { name = "soundfile", marker = "extra == 'test'", specifier = ">=0.12" },
-    { name = "torch", marker = "extra == 'media'", specifier = ">=2.0.0" },
-    { name = "torchaudio", marker = "extra == 'media'", specifier = ">=2.0.0" },
-    { name = "tzdata", marker = "sys_platform == 'win32'", specifier = ">=2024.1" },
-    { name = "yt-dlp", specifier = ">=2025.1.1" },
-]
-provides-extras = ["test", "media"]
 
 [[package]]
 name = "yt-dlp"

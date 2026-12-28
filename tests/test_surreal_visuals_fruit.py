@@ -1,4 +1,4 @@
-"""Tests for the animated-fruit procedural renderer (pipeline/surreal_visuals.py).
+"""Tests for the animated-fruit procedural renderer (src/pipeline/surreal_visuals.py).
 
 Covers three regressions seen in real render output:
 1. Every archetype must draw its own, correctly-coloured fruit.
@@ -16,7 +16,7 @@ from pipeline import surreal_visuals as sv
 from pipeline.story_generator import StoryBlueprint, StoryOutput
 
 
-# Archetype -> (fruit, setting) contract from core/archetypes.py.
+# Archetype -> (fruit, setting) contract from src/core/archetypes.py.
 ARCHETYPE_FRUIT = {
     "Banana HR": "banana",
     "Orange DMV": "orange",

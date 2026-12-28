@@ -46,7 +46,7 @@ class _ExpiredCreds(_FakeCreds):
 
 
 def _patch_client_secrets(exists: bool = True):
-    """Make only the backend/client_secrets.json probe return ``exists``."""
+    """Make only the src/backend/client_secrets.json probe return ``exists``."""
     real_exists = Path.exists
 
     def fake_exists(self):

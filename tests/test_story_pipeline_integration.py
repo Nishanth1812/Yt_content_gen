@@ -23,13 +23,13 @@ def _gate_ids(source_path, call_name="run_gates"):
 
 @pytest.mark.xfail(strict=True, reason="P4 story gates are not wired into Sideplot QA: no claim-ledger or timed-opening evidence is produced yet, so wiring them blocks every run")
 def test_sideplot_gate_list_includes_p4_gates():
-    ids = _gate_ids("pipeline/sideplot_runner.py")
+    ids = _gate_ids("src/pipeline/sideplot_runner.py")
     assert "claims" in ids
     assert "story_timing" in ids
 
 
 def test_other_lanes_unchanged():
-    for source_path in ("run_pipeline.py", "pipeline/brief_runner.py"):
+    for source_path in ("run_pipeline.py", "src/pipeline/brief_runner.py"):
         ids = _gate_ids(source_path)
         assert "claims" not in ids
         assert "story_timing" not in ids

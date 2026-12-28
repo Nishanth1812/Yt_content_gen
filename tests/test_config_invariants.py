@@ -13,7 +13,7 @@ from pipeline.audio.mixdown import resolve_ffmpeg_binary
 
 
 def test_viral_tension_pulse_keys_are_defined_once() -> None:
-    source = Path("pipeline/advanced_visual_assembler.py").read_text(encoding="utf-8")
+    source = Path("src/pipeline/advanced_visual_assembler.py").read_text(encoding="utf-8")
     assert source.count("'tension_pulse_enabled'") == 1
     assert VIRAL_CONFIG["tension_pulse_enabled"] is True
     assert VIRAL_CONFIG["tension_pulse_amount"] == 1.04
