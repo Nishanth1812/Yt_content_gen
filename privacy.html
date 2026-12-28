@@ -11,42 +11,32 @@
 <meta property="og:url" content="https://nishanth1812.github.io/sideplot/privacy.html">
 <meta property="og:type" content="website">
 <meta name="twitter:card" content="summary_large_image">
-<link rel="icon" href="favicon.svg" type="image/svg+xml">
-<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;700;800&display=swap" rel="stylesheet">
+<link rel="icon" href="favicon.png" type="image/png">
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@500;800&display=swap" rel="stylesheet">
 <style>
-:root{
-  --ink:#121A2B;
-  --card:#1D2945;
-  --gold:#F5C542;
-  --white:#FFFFFF;
-  --slate:#A9B4C7;
-}
+:root{--ink:#1b1a22;--yellow:#ffd91f;--sky:#3fa4f5;--pink:#ff5fa2;--white:#fff}
 *,*::before,*::after{box-sizing:border-box}
-html,body{margin:0;padding:0;background:var(--ink);color:var(--slate);font:400 16px/1.7 Montserrat,system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden}
-a{color:var(--gold);text-underline-offset:3px}
-a:focus-visible{outline:3px solid var(--gold);outline-offset:3px;border-radius:4px}
-img{max-width:100%;height:auto;display:block}
+body{margin:0;background:var(--white);color:var(--ink);font:500 1.0625rem/1.6 Montserrat,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--ink);text-underline-offset:3px;text-decoration-thickness:2px}
+a:focus-visible{outline:4px solid var(--pink);outline-offset:4px;border-radius:6px}
+img{display:block;max-width:100%;height:auto}
+.btn{display:inline-block;padding:13px 24px 14px;border:4px solid var(--ink);border-radius:14px;box-shadow:5px 6px 0 var(--ink);background:var(--yellow);font-weight:800;text-decoration:none}
+.btn:hover{transform:translate(2px,3px);box-shadow:3px 3px 0 var(--ink)}
+.btn:active{transform:translate(5px,6px);box-shadow:0 0 0 var(--ink)}
 
-.wrap{max-width:44rem;margin:0 auto;padding:clamp(24px,5vw,48px) clamp(16px,4vw,28px) 64px}
-.top{display:inline-flex;align-items:center;gap:12px;text-decoration:none;margin-bottom:28px}
-.top-wordmark{height:34px;width:auto}
-
-.sheet{background:var(--card);border-radius:16px;padding:clamp(22px,4vw,36px)}
-h1{margin:0 0 8px;font-size:clamp(1.5rem,4vw,2rem);font-weight:700;line-height:1.25;color:var(--white)}
-h2{margin:28px 0 8px;font-size:1.1rem;font-weight:700;line-height:1.3;color:var(--white)}
-p{margin:0 0 14px;color:var(--slate)}
-p:last-child{margin-bottom:0}
-.updated{color:var(--white);margin-bottom:20px}
-
-footer{margin-top:32px;padding-top:20px;border-top:1px solid var(--card);font-size:0.95rem}
+.top{display:block;background:var(--sky);border-bottom:8px solid var(--ink)}
+.top img{height:120px;width:auto;margin:0 auto}
+main{max-width:44rem;margin:0 auto;padding:clamp(28px,5vw,52px) 20px 64px}
+h1,h2{font-weight:800;line-height:1.2}
+h1{margin:0 0 6px;font-size:clamp(1.7rem,5vw,2.4rem);letter-spacing:-.015em}
+h2{margin:30px 0 6px;font-size:1.2rem}
+p{margin:0 0 12px}
+footer{margin-top:36px}
 </style>
 </head>
 <body>
-<main class="wrap">
-  <a class="top" href="index.html" aria-label="Sideplot home">
-    <img class="top-wordmark" src="wordmark-white.svg" width="456" height="135" alt="Sideplot">
-  </a>
-
+<a class="top" href="index.html"><img src="banner.jpg" width="1600" height="550" alt="Sideplot home"></a>
+<main>
   <article class="sheet">
     <h1>yt_sys privacy policy</h1>
     <p class="updated">Last updated 28 December 2026.</p>
@@ -68,8 +58,7 @@ footer{margin-top:32px;padding-top:20px;border-top:1px solid var(--card);font-si
     <h2>Contact</h2>
     <p>Use the support email shown on the Google sign-in screen.</p>
   </article>
-
-  <footer><a href="index.html">Back to Sideplot</a></footer>
+  <footer><a class="btn" href="index.html">Back to Sideplot</a></footer>
 </main>
 </body>
 </html>
