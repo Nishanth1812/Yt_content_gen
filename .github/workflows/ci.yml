@@ -1,5 +1,12 @@
 name: Offline CI
-on: [push, pull_request]
+on:
+  pull_request:
+  push:
+    branches: [main]
+# A newer commit on a pull request replaces the run that is still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   tests:
     runs-on: ubuntu-latest
