@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,7 +28,7 @@ from pipeline.sideplot_runner import (
 )
 
 _FFMPEG_CANDIDATES = (
-    r"C:\Users\Devab\AppData\Local\Microsoft\WinGet\Packages"
+    os.environ.get("LOCALAPPDATA", "") + r"\Microsoft\WinGet\Packages"
     r"\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe"
     r"\ffmpeg-7.1.1-full_build\bin\ffmpeg.exe",
 )

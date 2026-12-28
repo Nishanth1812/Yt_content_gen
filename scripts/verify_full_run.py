@@ -13,6 +13,7 @@ import json
 import shutil
 import subprocess
 import sys
+import os
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 FFMPEG_DIR = Path(
-    r"C:\Users\Devab\AppData\Local\Microsoft\WinGet\Packages"
+    os.environ.get("LOCALAPPDATA", "") + r"\Microsoft\WinGet\Packages"
     r"\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe"
     r"\ffmpeg-7.1.1-full_build\bin"
 )

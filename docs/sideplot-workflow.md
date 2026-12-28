@@ -130,7 +130,7 @@ bolded.
 ## Output
 
 The Sideplot work, cache, and review root defaults to
-`H:\Personal\Yt videos\Content\Sideplot` (override with `SIDEPLOT_ROOT`).
+`<content root>/Sideplot` (override with `SIDEPLOT_ROOT`).
 A normal CLI render also saves an upload-ready package in the next free
 `Video_N` under `C:\Yt_Videos\Sideplot`.
 

@@ -139,7 +139,7 @@ BANNED_PHRASES: tuple[str, ...] = (
 )
 
 _FFMPEG_KNOWN_DIR = Path(
-    r"C:\Users\Devab\AppData\Local\Microsoft\WinGet\Packages"
+    os.environ.get("LOCALAPPDATA", "") + r"\Microsoft\WinGet\Packages"
     r"\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe"
     r"\ffmpeg-7.1.1-full_build\bin"
 )
