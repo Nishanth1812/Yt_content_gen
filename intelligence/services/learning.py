@@ -8,12 +8,17 @@ descriptive uncertainty measure, not a significance test or causal estimate.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+import os
 import random
+from datetime import datetime, timezone
 from itertools import combinations
+from pathlib import Path
 from statistics import median
 from typing import Iterable, Mapping
 
+from core.atomic_io import atomic_write_json
 from intelligence.contracts import LearningProposal, MetricSnapshot
 
 MIN_COHORT_SIZE = 3
@@ -73,12 +78,14 @@ def propose_learnings(
     tolerance_seconds: int,
     scope: str,
     expiry: str,
+    min_cohort_size: int = MIN_COHORT_SIZE,
 ) -> tuple[LearningProposal, ...]:
     """Compare supplied experimental arms at a matched upload age.
 
     Missing values, unknown availability, snapshots outside the age window and
     duplicate observations for one video are omitted. Every arm in a comparison
-    needs at least three distinct videos. A proposal describes only the observed
+    needs at least ``min_cohort_size`` (default three) distinct videos; callers lower it
+    only for young channels and must label the result directional. A proposal describes only the observed
     median difference; it makes no claim that the tested variable caused it.
     """
     if not metric.strip() or not scope.strip() or not expiry.strip():
@@ -93,7 +100,7 @@ def propose_learnings(
         for arm, values in sorted(cohorts.items())
         if arm.strip()
     }
-    usable = {arm: rows for arm, rows in matched.items() if len(rows) >= MIN_COHORT_SIZE}
+    usable = {arm: rows for arm, rows in matched.items() if len(rows) >= max(1, min_cohort_size)}
     if len(usable) < 2:
         return ()
     units = {
@@ -149,3 +156,55 @@ def propose_learnings(
             )
         )
     return tuple(proposals)
+
+
+# --------------------------------------------------------------------------- persistence
+
+def _learnings_path(path: str | Path | None) -> Path:
+    configured = os.environ.get("LEARNINGS_PATH", "").strip()
+    return Path(path or configured or Path(__file__).resolve().parents[2] / "output" / "state" / "learnings.json")
+
+
+def _stored(path: Path) -> list[dict]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    rows = data.get("learnings") if isinstance(data, dict) else None
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def store_learnings(proposals: Iterable[LearningProposal], *, path: str | Path | None = None) -> int:
+    """Merge proposals into the learnings file by ``proposal_id``; returns how many are stored.
+
+    Scope is ``"<lane>:<variable>"`` (for example ``sideplot:title_pattern``), which
+    :func:`active_learnings` matches on the lane prefix.
+    """
+    target = _learnings_path(path)
+    rows = {row.get("proposal_id"): row for row in _stored(target)}
+    for proposal in proposals:
+        rows[proposal.proposal_id] = proposal.model_dump()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(target, {"schema": "learnings/v1", "learnings": list(rows.values())})
+    return len(rows)
+
+
+def active_learnings(
+    lane: str, *, path: str | Path | None = None, now: datetime | None = None
+) -> tuple[LearningProposal, ...]:
+    """Unexpired, non-rejected learnings for ``lane``; empty when nothing is stored or readable."""
+    now = now or datetime.now(timezone.utc)
+    active = []
+    for row in _stored(_learnings_path(path)):
+        scope = str(row.get("scope", ""))
+        if scope != lane and not scope.startswith(lane + ":"):
+            continue
+        try:
+            expiry = datetime.fromisoformat(str(row.get("expiry", "")).replace("Z", "+00:00"))
+            expiry = expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry
+            if expiry < now or row.get("status") == "rejected":
+                continue
+            active.append(LearningProposal.model_validate(row))
+        except (ValueError, TypeError):
+            continue
+    return tuple(active)

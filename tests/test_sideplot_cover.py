@@ -67,7 +67,11 @@ class CoverFrameTests(unittest.TestCase):
         command = commands[0]
         self.assertEqual(command[command.index("-ss") + 1], "4.000")
         self.assertEqual(Path(command[command.index("-i") + 1]), work / "visual.mp4")
-        self.assertEqual(record, {"source": "visual.mp4", "frame_time": 4.0, "text": "THE SIGNAL THAT NEVER STOPS"})
+        self.assertEqual({k: record[k] for k in ("source", "frame_time", "text")},
+                         {"source": "visual.mp4", "frame_time": 4.0, "text": "THE SIGNAL THAT NEVER STOPS"})
+        self.assertEqual(Path(record["path"]), work / "cover.jpg")  # publish code finds the cover here
+        self.assertGreaterEqual(len(record["candidates"]), 2)
+        self.assertTrue(all(c["y"] + 100 <= 1250 for c in record["candidates"]), "text stays above the Shorts UI line")
         self.assertTrue((work / "cover.jpg").is_file())
         self.assertFalse((work / ".cover_frame.jpg").exists(), "the extracted frame is an intermediate")
 

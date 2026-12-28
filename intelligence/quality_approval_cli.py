@@ -73,6 +73,28 @@ def _load_gates(path: str | Path) -> dict[str, str]:
     return gates
 
 
+def gates_from_run_qa(path: str | Path) -> dict[str, str]:
+    """Derive deterministic gate statuses from a run's own ``qa_report.json`` (one QA schema).
+
+    PASS maps to ``pass``; FAIL and ERROR to ``fail``; WARN (a gate that ran without all its
+    inputs) to ``warn``, which the approval policy refuses as not passed. ``path`` may be the
+    run directory or the report file.
+    """
+    from pipeline.qa.gates import QaReport
+
+    source = Path(path)
+    source = source / "qa_report.json" if source.is_dir() else source
+    try:
+        report = QaReport.load(source)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise ApprovalError(f"cannot read run QA report: {source}") from exc
+    mapping = {"PASS": "pass", "WARN": "warn", "FAIL": "fail", "ERROR": "fail"}
+    gates = {result.gate_id: mapping[result.status.value] for result in report.results}
+    if not gates:
+        raise ApprovalError("run QA report has no gate results")
+    return gates
+
+
 def _hash_upload_assets(
     folder: str | Path, hasher: Callable[[Path], str]
 ) -> dict[str, str]:
@@ -106,10 +128,11 @@ def _validate_output_path(approval: str | Path, folder: str | Path) -> Path:
 def issue_approval(
     *,
     qa_report: str | Path,
-    gates: str | Path,
-    folder: str | Path,
+    gates: str | Path | None = None,
+    folder: str | Path = "",
     approval: str | Path,
     revisions: int = 0,
+    run_qa: str | Path | None = None,
     writer: Callable[..., tuple[Path, dict]] = write_quality_approval,
     hasher: Callable[[Path], str] = _stream_sha256,
 ) -> tuple[Path, dict]:
@@ -123,7 +146,11 @@ def issue_approval(
         raise ApprovalError("revisions must be a non-negative integer")
     target = _validate_output_path(approval, folder)
     report = _load_qa_report(qa_report)
-    gate_statuses = _load_gates(gates)
+    if gates is None and run_qa is None:
+        raise ApprovalError("supply --run-qa (a run's qa_report.json) and/or --gates")
+    # Explicit --gates entries (for example a documented waiver) override the derived ones.
+    gate_statuses = {**(gates_from_run_qa(run_qa) if run_qa is not None else {}),
+                     **(_load_gates(gates) if gates is not None else {})}
     artifact_hashes = _hash_upload_assets(folder, hasher)
     try:
         return writer(
@@ -155,11 +182,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--gates",
         type=Path,
-        required=True,
         help=(
             "JSON object mapping gate names to pass/waived/fail statuses; a "
             "waived gate requires an explicit user-approved waiver in the QaReport"
         ),
+    )
+    parser.add_argument(
+        "--run-qa",
+        type=Path,
+        help="a run directory or qa_report.json whose gate results become the deterministic gates",
     )
     parser.add_argument(
         "--approval",
@@ -173,11 +204,14 @@ def main(argv: list[str] | None = None) -> int:
         "--revisions", type=int, default=0, help="revision count (default: 0)"
     )
     args = parser.parse_args(argv)
+    if args.gates is None and args.run_qa is None:
+        parser.error("one of --gates or --run-qa is required")
 
     try:
         issue_approval(
             qa_report=args.qa_report,
             gates=args.gates,
+            run_qa=args.run_qa,
             folder=args.folder,
             approval=args.approval,
             revisions=args.revisions,

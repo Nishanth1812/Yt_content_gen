@@ -12,7 +12,6 @@ named ``qa_report.json``, in call order, next to every gate call.
 import ast
 import hashlib
 import json
-import runpy
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,7 +19,6 @@ from unittest.mock import patch
 
 import pytest
 
-import pipeline.clipnova.runner as clipnova_runner
 import pipeline.qa.gates as gates
 import pipeline.sideplot_runner as sideplot_runner
 from pipeline.artifacts import file_hash
@@ -102,122 +100,6 @@ def _passing(gate_id):
 
 def _failing(gate_id):
     return GateResult(gate_id, Status.FAIL, f"{gate_id} failed", {"failed": True}, True)
-
-
-# --- ClipNova -----------------------------------------------------------------
-
-def _clipnova_exports():
-    """Entries under the real ClipNova export folder; a refused export may leave it empty, never populated."""
-    parent = clipnova_runner.channel_export_dir("ClipNova")
-    return sorted(parent.iterdir()) if parent.exists() else []
-
-
-def _clipnova_run(tmp_path, monkeypatch, outcomes, *, tamper_after_finalize=False, resume_run_id=None):
-    from pipeline.clipnova.highlights import HighlightWindow
-    from pipeline.clipnova.runner import run_clipnova_complete
-
-    monkeypatch.setenv("YT_OUTPUT_ROOT", str(tmp_path / "exports"))
-    source = tmp_path / "incoming.mp4"
-    source.write_bytes(b"input")
-    listing = tmp_path / "clips.txt"
-    listing.write_text(str(source))
-    windows = [HighlightWindow(clip_id="incoming", start=i, end=i + 1, energy_score=1) for i in (0, 1)]
-    helpers = runpy.run_path(str(ROOT / "tests" / "test_clipnova_runner.py"))
-    recorder = QaRecorder()
-    calls = iter(outcomes)
-
-    def validator(path, *args, **kwargs):
-        recorder.events.append(("gate", str(path)))
-        outcome = next(calls)
-        if isinstance(outcome, BaseException):
-            raise outcome
-        if callable(outcome):
-            return outcome(Path(path))
-        return outcome
-
-    tampered = []
-    real_finalize = clipnova_runner.finalize_qa_report
-
-    def finalize_then_tamper(report, run_dir):
-        path = real_finalize(report, run_dir)
-        if tamper_after_finalize:
-            target = Path(report.results[0].evidence["path"])
-            target.write_bytes(b"tampered after QA")
-            tampered.append(target)
-        return path
-
-    with ExitStack() as stack:
-        for mock in helpers["_standard_mocks"]():
-            stack.enter_context(mock)
-        stack.enter_context(patch("pipeline.clipnova.runner.detect_highlights_from_audio", return_value=windows))
-        stack.enter_context(patch("pipeline.clipnova.runner.validate_clipnova_output", side_effect=validator))
-        if tamper_after_finalize:
-            stack.enter_context(patch.object(clipnova_runner, "finalize_qa_report", finalize_then_tamper))
-        else:
-            stack.enter_context(qa_recording(recorder, clipnova_runner))
-        result = run_clipnova_complete(listing, content_root=tmp_path, resume_run_id=resume_run_id)
-    return result, recorder, tampered
-
-
-PASS_MP4 = {"passed": True, "reason": "ok"}
-
-
-def test_clipnova_early_pass_then_failing_final_gate_persists_the_fail(tmp_path, monkeypatch):
-    result, _, _ = _clipnova_run(tmp_path, monkeypatch, [PASS_MP4, {"passed": False, "reason": "broken second"}])
-    assert result.status == "failed" and not result.success
-    report = QaReport.load(result.final_videos_dir / "qa_report.json")
-    assert [r.status for r in report.results] == [Status.PASS, Status.FAIL]
-    assert report.blocks_publish
-
-
-def test_clipnova_early_pass_then_raising_final_gate_persists_an_error(tmp_path, monkeypatch):
-    result, _, _ = _clipnova_run(tmp_path, monkeypatch, [PASS_MP4, RuntimeError("qa exploded")])
-    assert result.status == "failed" and not result.success
-    report = QaReport.load(result.final_videos_dir / "qa_report.json")
-    assert [r.status for r in report.results] == [Status.PASS, Status.ERROR]
-    assert report.blocks_publish
-
-
-def test_clipnova_writes_the_verdict_once_after_every_gate(tmp_path, monkeypatch):
-    result, recorder, _ = _clipnova_run(tmp_path, monkeypatch, [PASS_MP4, PASS_MP4])
-    assert result.status == "complete" and result.success
-    assert len(recorder.gate_indexes()) == 2
-    assert_single_final_write_after_last_gate(recorder)
-    report = QaReport.load(result.final_videos_dir / "qa_report.json")
-    assert [r.status for r in report.results] == [Status.PASS, Status.PASS]
-    for item in report.results:
-        output = Path(item.evidence["path"])
-        assert output.is_file()
-        assert item.evidence["sha256"] == hashlib.sha256(output.read_bytes()).hexdigest()
-        deliverables = item.evidence["deliverables"]
-        assert set(deliverables) == {"master.mp4", "cover.jpg", "metadata.txt"}
-        for record in deliverables.values():
-            delivered = Path(record["path"])
-            assert record["sha256"] == hashlib.sha256(delivered.read_bytes()).hexdigest()
-            assert record["size"] == delivered.stat().st_size
-
-
-def test_clipnova_output_changed_during_qa_is_an_error_and_exports_nothing(tmp_path, monkeypatch):
-    def mutate(path):
-        path.write_bytes(b"changed while QA ran")
-        return {"passed": True, "reason": "ok"}
-
-    result, _, _ = _clipnova_run(tmp_path, monkeypatch, [PASS_MP4, mutate])
-    assert result.status == "failed" and not result.success
-    report = QaReport.load(result.final_videos_dir / "qa_report.json")
-    assert report.results[1].status == Status.ERROR and "changed" in report.results[1].message
-    assert report.blocks_publish
-    assert _clipnova_exports() == []
-
-
-def test_clipnova_output_tampered_after_qa_is_refused_at_export(tmp_path, monkeypatch):
-    result, _, tampered = _clipnova_run(
-        tmp_path, monkeypatch, [PASS_MP4, PASS_MP4], tamper_after_finalize=True,
-    )
-    assert tampered, "the tamper hook did not run"
-    assert result.status == "failed" and not result.success
-    assert "QA hash mismatch" in result.reason
-    assert _clipnova_exports() == []
 
 
 # --- Sideplot -----------------------------------------------------------------
@@ -470,24 +352,6 @@ def test_shorts_main_finalizes_exactly_once_and_never_writes_the_report_directly
     assert not any(isinstance(n, ast.Constant) and n.value == "qa_report.json" for n in ast.walk(main))
 
 
-def test_clipnova_resume_does_not_reuse_a_qa_report_whose_cover_changed(tmp_path, monkeypatch):
-    # M-3: a resumed run must re-check the three shipped files and rerun the gates.
-    first, _, _ = _clipnova_run(tmp_path, monkeypatch, [PASS_MP4, PASS_MP4])
-    assert first.status == "complete"
-    first_report = QaReport.load(first.final_videos_dir / "qa_report.json")
-    cover = Path(first_report.results[0].evidence["deliverables"]["cover.jpg"]["path"])
-    cover.write_bytes(b"\xff\xd8edited after QA")
-
-    resumed, recorder, _ = _clipnova_run(
-        tmp_path, monkeypatch, [PASS_MP4, PASS_MP4], resume_run_id=first.run_id,
-    )
-    assert recorder.gate_indexes(), "resume reused the prior QA verdict without running any gate"
-    report = QaReport.load(resumed.final_videos_dir / "qa_report.json")
-    for item in report.results:
-        record = item.evidence["deliverables"]["cover.jpg"]
-        assert record["sha256"] == hashlib.sha256(Path(record["path"]).read_bytes()).hexdigest()
-
-
 # --- Shorts: every shipped file is bound, and admission re-checks them ------
 
 def _shorts_shipped(short_dir):
@@ -573,7 +437,7 @@ def test_shorts_main_passes_every_shipped_file_to_qa_and_to_queue_admission():
     admit = named("admit_short_for_queue")
     assert len(admit) == 1
     assert isinstance(admit[0].args[2], ast.Name) and admit[0].args[2].id == "shipped_files"
-    queue_calls = named("QueueManager")
+    queue_calls = named("enqueue_short")  # computes slot/digest/thumbnail, then QueueManager.add_short
     assert queue_calls and all(admit[0].lineno < call.lineno for call in queue_calls)
 
     keys = set()

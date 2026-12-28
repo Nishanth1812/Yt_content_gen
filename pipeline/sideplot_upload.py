@@ -100,8 +100,15 @@ _OWNED_LICENSES = frozenset(
     }
 )
 
-#: Written when an asset has no documented license, instead of inventing one.
+#: Internal-only wording for an asset with no documented license (QA/reports).
+#: It must never reach public copy; ``_strip_internal_lines`` enforces that.
 UNKNOWN_LICENSE_NOTE = "license unknown - verify rights before publishing"
+
+#: Verification/operator wording that is never valid in a public description.
+_INTERNAL_COPY_RE = re.compile(
+    r"verify rights|license unknown|licence unknown|unverified|needs? review|\bTODO\b|\bFIXME\b",
+    re.IGNORECASE,
+)
 
 #: Reach/growth tags and latent "true story" claims that describe neither the
 #: story nor the channel. They are filtered here, at the packaging boundary, so
@@ -161,7 +168,7 @@ def _asset_credit_lines(assets: Sequence[Mapping[str, Any]] | None) -> list[str]
 
     Generated/procedural media and operator-supplied media are not third-party
     credits and are skipped by their recorded license. Unknown or blank licenses
-    are kept and flagged, never guessed. Duplicate records are collapsed to one
+    never print a license (and are dropped without a url/author); QA flags them. Duplicate records are collapsed to one
     line.
     """
     lines: list[str] = []
@@ -180,7 +187,8 @@ def _asset_credit_lines(assets: Sequence[Mapping[str, Any]] | None) -> list[str]
         owned = license_name.casefold() in _OWNED_LICENSES
         if owned:
             continue
-        if not (url or author or unknown):
+        # An unknown license is an internal QA matter, never public credit text.
+        if not (url or author):
             continue
         note = str(asset.get("provenance_note") or "").strip()
         # The same source reused under two asset ids is one credit, not two.
@@ -194,7 +202,8 @@ def _asset_credit_lines(assets: Sequence[Mapping[str, Any]] | None) -> list[str]
         parts = [_asset_label(asset)]
         if author:
             parts.append(author)
-        parts.append(UNKNOWN_LICENSE_NOTE if unknown else license_name)
+        if not unknown:
+            parts.append(license_name)
         if note and note.casefold() != license_name.casefold():
             parts.append(note)
         if url:
@@ -400,7 +409,12 @@ def build_metadata_txt(
         parts.append(_section("SOURCE / RIGHTS CREDIT", "\n".join(credit_lines)))
 
     text = "\n".join(part.rstrip() for part in parts)
-    return text.rstrip() + "\n"
+    return _strip_internal_lines(text).rstrip() + "\n"
+
+
+def _strip_internal_lines(text: str) -> str:
+    """Drop any line carrying internal verification wording from public text."""
+    return "\n".join(line for line in text.split("\n") if not _INTERNAL_COPY_RE.search(line))
 
 
 def _credit_lines(sources: Sequence[Mapping[str, Any]]) -> list[str]:

@@ -33,6 +33,7 @@ from backend.youtube_analytics import (
     PLANNING_REPORT_PATH,
     RetentionEvidence,
     VideoFeedback,
+    directional_retention_evidence,
     read_report,
     refresh_planning_report,
     retention_evidence,
@@ -112,7 +113,8 @@ def analytics_block(cues: Any, *, source: str = "") -> dict[str, Any]:
         }
     payload = evidence.to_dict()
     return {
-        "available": payload.get("status") == "ready",
+        "available": payload.get("status") in ("ready", "directional"),
+        "directional": payload.get("status") == "directional",
         "advisory_only": True,
         "source": source or payload.get("source", "") or Path(PLANNING_REPORT_PATH).name,
         "source_date": payload.get("as_of", ""),
@@ -209,7 +211,13 @@ def planning_cues(
     report_path: str | Path = PLANNING_REPORT_PATH, *, today=None, plan: Any | None = None
 ) -> PlanningCues:
     """Read the local curves and, when a plan is given, the warnings they imply."""
-    cues = PlanningCues(evidence=retention_evidence(report_path, today=today))
+    evidence = retention_evidence(report_path, today=today)
+    if getattr(evidence, "status", "") == "small_sample":
+        # Young channel: fall back to a labelled "directional" read (3+ videos, lower floors).
+        directional = directional_retention_evidence(report_path, today=today)
+        if directional.status == "directional":
+            evidence = directional
+    cues = PlanningCues(evidence=evidence)
     return cues.for_plan(plan) if plan is not None else cues
 
 

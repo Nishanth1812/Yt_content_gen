@@ -51,7 +51,7 @@ class TestModelConfig(unittest.TestCase):
                 "openrouter-test",
             )
 
-    def test_openrouter_default_model_is_nemotron(self):
+    def test_openrouter_default_model_is_reliable_paid_with_free_fallbacks(self):
         # The analytical profile depends on this default accepting both
         # response_format and tools, so assert the configured default itself
         # rather than only get_model's fallback behaviour.
@@ -62,17 +62,19 @@ class TestModelConfig(unittest.TestCase):
                 os.environ.pop("OPENROUTER_MODEL", None)
                 importlib.reload(model_config)
                 self.assertEqual(
-            model_config.OPENROUTER_MODEL, "nvidia/nemotron-3.5-super-vl:free"
+            model_config.OPENROUTER_MODEL, "google/gemini-2.5-flash"
                 )
                 self.assertEqual(
-            model_config.GEMINI_MODEL, "nvidia/nemotron-3.5-super-vl:free"
+            model_config.GEMINI_MODEL, "google/gemini-2.5-flash"
                 )
+                # The free routes are kept as fallbacks, not the daily default.
+                self.assertTrue(model_config.OPENROUTER_FALLBACK_MODEL.endswith(":free"))
         finally:
             importlib.reload(model_config)
 
     def test_story_generator_uses_current_provider_defaults(self):
         config = AIConfig()
-        self.assertEqual(config.gemini_model, "nvidia/nemotron-3.5-super-vl:free")
+        self.assertEqual(config.gemini_model, "google/gemini-2.5-flash")
         self.assertEqual(config.groq_model, "openai/gpt-oss-120b")
         self.assertEqual(config.groq_fallback_model, "openai/gpt-oss-20b")
 

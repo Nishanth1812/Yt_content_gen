@@ -146,7 +146,7 @@ def test_wrong_lane_legacy_manifest_rejected_without_backup_or_migration(tmp_pat
     before = _snapshot(tmp_path)
 
     with pytest.raises(RunStateError, match="lane"):
-        RunState.load_or_create(tmp_path, lane="clipnova", inputs=INPUTS)
+        RunState.load_or_create(tmp_path, lane="sideplot", inputs=INPUTS)
 
     assert _snapshot(tmp_path) == before
     assert not (tmp_path / BACKUP_FILENAME).exists()
@@ -222,18 +222,18 @@ def test_legacy_migration_is_idempotent(tmp_path):
 def test_real_run_manifest_output_migrates_for_its_lane(tmp_path):
     layout = ContentLayout(tmp_path)
     manifest = RunManifest.create(
-        "run-001", layout, {"mode": "clipnova", "clip_list_path": None}, stages=("fetch", "render")
+        "run-001", layout, {"mode": "brief"}, stages=("brief", "scripts")
     )
-    manifest.finish_stage("fetch", {"path": str(tmp_path / "clips.json")})
+    manifest.finish_stage("brief", {"path": str(tmp_path / "brief.json")})
     manifest.write()
     run_dir = layout.manifest_path("run-001").parent
     original_bytes = layout.manifest_path("run-001").read_bytes()
 
-    state = RunState.load_or_create(run_dir, lane="clipnova", inputs=INPUTS)
+    state = RunState.load_or_create(run_dir, lane="brief", inputs=INPUTS)
 
     assert (run_dir / BACKUP_FILENAME).read_bytes() == original_bytes
-    assert state.can_resume_stage("fetch") is False
-    assert state.can_resume_stage("render") is False
+    assert state.can_resume_stage("brief") is False
+    assert state.can_resume_stage("scripts") is False
 
 
 def test_legacy_sideplot_manifest_migrates_for_sideplot_only(tmp_path):
@@ -261,7 +261,7 @@ def test_legacy_sideplot_manifest_refused_for_other_lanes(tmp_path):
 
 @pytest.mark.parametrize(
     ("mode", "lane"),
-    [("shorts", "plotflicks"), ("brief", "brief"), ("clipnova", "clipnova")],
+    [("shorts", "plotflicks"), ("brief", "brief")],
 )
 def test_legacy_shared_mode_attributes_its_lane(tmp_path, mode, lane):
     _write_legacy(tmp_path, _legacy_shared(mode=mode))
@@ -274,7 +274,7 @@ def test_legacy_shared_mode_attributes_its_lane(tmp_path, mode, lane):
 
 @pytest.mark.parametrize(
     ("mode", "wrong_lane"),
-    [("shorts", "sideplot"), ("brief", "clipnova"), ("clipnova", "brief")],
+    [("shorts", "sideplot"), ("brief", "plotflicks")],
 )
 def test_legacy_shared_mode_mismatch_rejected(tmp_path, mode, wrong_lane):
     _write_legacy(tmp_path, _legacy_shared(mode=mode))
@@ -411,12 +411,11 @@ def test_legacy_serializer_roundtrip(tmp_path):
 
 
 BRIEF_PIPELINE = ("brief", "scripts", "audio", "assets", "edit", "render", "package", "qa")
-CLIPNOVA_PIPELINE = ("fetch", "ingest", "highlights", "commentary", "render", "package", "qa")
 
 
 @pytest.mark.parametrize(
     "lane, mode, stages",
-    [("brief", "brief", BRIEF_PIPELINE), ("clipnova", "clipnova", CLIPNOVA_PIPELINE)],
+    [("brief", "brief", BRIEF_PIPELINE)],
 )
 def test_real_run_manifest_migrates_in_pipeline_order(tmp_path, lane, mode, stages):
     """RunManifest writes sorted keys; a migrated run must keep the lane's pipeline order, not alphabetical."""
@@ -436,11 +435,9 @@ def test_real_run_manifest_migrates_in_pipeline_order(tmp_path, lane, mode, stag
 def test_lane_stage_orders_match_the_lanes_own_stage_tuples():
     import pipeline.run_state as run_state_module
     from pipeline import brief_runner
-    from pipeline.clipnova.runner import CLIPNOVA_STAGES
 
     orders = run_state_module.LANE_STAGE_ORDERS
     assert tuple(orders["brief"]) == tuple(brief_runner.BRIEF_STAGES)
-    assert tuple(orders["clipnova"]) == tuple(CLIPNOVA_STAGES)
 
 
 def test_real_legacy_fruit_inserts_new_captions_before_downstream_stages(tmp_path):

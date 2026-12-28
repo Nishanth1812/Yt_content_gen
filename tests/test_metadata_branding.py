@@ -70,7 +70,8 @@ def test_brand_tags_lead_both_tracks_and_respect_count_limits():
     assert len(brief_tags) <= 8
     assert sideplot_tags[: 1 + len(BRAND_TAGS)] == ["#shorts", *BRAND_TAGS]
     assert len(sideplot_tags) <= 8
-    assert description_tags == ["#shorts", *BRAND_TAGS]
+    assert description_tags[: 1 + len(BRAND_TAGS)] == ["#shorts", *BRAND_TAGS]
+    assert "#sideplot" not in [*brief_tags, *sideplot_tags]
     assert len(description_tags) == _DESCRIPTION_TAG_COUNT == 3
 
 

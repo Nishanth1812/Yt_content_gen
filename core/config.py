@@ -235,11 +235,12 @@ class SideplotProfile:
     fps: int = 30
     min_duration_seconds: float = 15.0
     max_duration_seconds: float = 30.0
-    video_crf: int = 21
-    video_preset: str = "veryfast"
+    video_crf: int = 19
+    video_preset: str = "medium"
     audio_bitrate: str = "192k"
     # The mixed WAV is normalized once before the AAC mux.
-    target_lufs: float = -16.0
+    # Two-pass loudnorm to the shared delivery target for Sideplot and render_short.
+    target_lufs: float = -14.0
     true_peak_db: float = -1.5
     loudness_range: float = 11.0
 
@@ -255,14 +256,17 @@ class SideplotProfile:
     # more is refused rather than truncated.
     max_scenes: int = 24
     min_scenes: int = 4
-    caption_max_words: int = 5
+    caption_max_words: int = 4
     overlay_max_chars: int = 20
     max_overlays: int = 4
     overlay_scene_gap: int = 3
 
     # Caption and overlay typography (ASS colours are BGR with alpha prefix)
-    caption_font: str = "Arial"
-    caption_size: int = 48
+    # Montserrat Bold is bundled in assets/fonts (scripts/fetch_fonts.py); the renderer passes
+    # fontsdir, and libass falls back to a system font if the files are missing.
+    caption_font: str = "Montserrat"
+    caption_size: int = 68
+    caption_outline_width: int = 5
     caption_primary: str = "&H00F4F1EA"
     caption_outline: str = "&H70000000"
     caption_margin_v: int = 700
@@ -273,11 +277,12 @@ class SideplotProfile:
     overlay_margin_v: Dict[str, int] = None  # type: ignore[assignment]
 
     # Sound design
-    music_gain_db: float = 0.0
+    # Procedural beds stay under the voice (no licensed music/SFX library exists yet).
+    music_gain_db: float = -4.0
     ambience_gain_db: float = -30.0
     sfx_gain_db: float = -16.0
     source_gain_db: float = -10.0
-    duck_db: float = -6.0
+    duck_db: float = -14.0
     bed_gain_db: float = 0.0
 
     # Asset sourcing
@@ -461,51 +466,6 @@ class PipelineConfig:
     sfx_dir: str = str(_CONTENT_ROOT / "Assets" / "library" / "audio" / "sfx")
     visuals_dir: str = str(_CONTENT_ROOT / "Assets" / "library" / "visuals")
     cache_dir: str = str(_CONTENT_ROOT / "Assets" / "cache")
-
-    # ClipNova keeps source ingestion isolated from the existing Shorts asset
-    # library and final-video folders.
-    clipnova_root: str = str(_CONTENT_ROOT / "ClipNova")
-    clipnova_incoming_dir: str = str(_CONTENT_ROOT / "ClipNova" / "Incoming")
-    clipnova_manifest_dir: str = str(_CONTENT_ROOT / "ClipNova" / "Manifest")
-    clipnova_working_dir: str = str(_CONTENT_ROOT / "ClipNova" / "Working")
-    clipnova_final_videos_dir: str = str(_VIDEO_EXPORT_ROOT / "ClipNova")
-    clipnova_rejected_dir: str = str(_CONTENT_ROOT / "ClipNova" / "Rejected")
-
-    # ClipNova-specific configuration options
-    clipnova_max_highlights: int = 1
-    clipnova_min_highlight_duration: float = 15.0
-    clipnova_max_highlight_duration: float = 30.0
-    clipnova_max_clip_seconds: float = 30.0
-    clipnova_enable_metadata: bool = True
-    clipnova_music_volume: float = 0.1
-    clipnova_highlight_energy_threshold: float = 1.5
-    clipnova_metadata_provider: str = "groq"
-
-    # ClipNova auto-fetch configuration (trending gaming clip discovery)
-    clipnova_max_clips: int = 1
-    clipnova_max_source_minutes: int = 30
-    clipnova_region: str = "US"
-
-    # ClipNova AI commentary voiceover
-    clipnova_enable_commentary: bool = True
-    clipnova_commentary_voice: str = "en-US-ChristopherNeural"
-    clipnova_commentary_volume: float = 1.0
-    clipnova_game_audio_volume: float = 0.25
-    clipnova_commentary_provider: str = "openrouter"
-
-    @classmethod
-    def get_clipnova_dirs(cls, content_root: str | Path | None = None) -> Dict[str, Path]:
-        """Return ClipNova directories, optionally rooted in a test workspace."""
-        root = Path(content_root or cls.content_root).expanduser()
-        clipnova = root / "ClipNova"
-        return {
-            "root": clipnova,
-            "incoming": clipnova / "Incoming",
-            "manifest": clipnova / "Manifest",
-            "working": clipnova / "Working",
-            "final_videos": clipnova / "Final Videos",
-            "rejected": clipnova / "Rejected",
-        }
 
     @classmethod
     def get_video_preset(cls) -> VideoPreset:

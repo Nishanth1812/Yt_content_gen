@@ -741,10 +741,31 @@ def _join_segments(
 # --------------------------------------------------------------------------- #
 
 
-def _audio_filter(options: RenderOptions) -> str:
-    """Loudness-normalise the mix to the delivery target (single pass)."""
+def _measure_audio(audio: Path, options: RenderOptions) -> dict[str, object] | None:
+    """Pass 1 of the two-pass loudnorm: measure ``audio`` (None when it cannot be measured)."""
+    if options.target_lufs >= 0.0:
+        return None
+    from pipeline.audio.mixdown import _last_loudnorm_json, _loudnorm_filter
+
+    try:
+        completed = _run(
+            [ffmpeg_bin(), "-hide_banner", "-nostats", "-i", str(audio), "-af",
+             _loudnorm_filter(options.target_lufs, options.true_peak_db, 11.0), "-f", "null", "-"],
+            label="loudnorm pass 1", timeout=300.0)
+        return _last_loudnorm_json(completed.stderr_tail or "")
+    except (RenderError, RuntimeError):
+        return None
+
+
+def _audio_filter(options: RenderOptions, measured: dict[str, object] | None = None) -> str:
+    """Loudness-normalise the mix to the delivery target (two-pass when ``measured``)."""
     if options.target_lufs >= 0.0:
         return ""
+    if measured:
+        from pipeline.audio.mixdown import _loudnorm_filter
+
+        return _loudnorm_filter(options.target_lufs, options.true_peak_db, 11.0, measured,
+                                linear=True, print_format="summary")
     parts = [f"loudnorm=I={options.target_lufs:.1f}"]
     if options.true_peak_db < 0.0:
         parts.append(f"TP={options.true_peak_db:.1f}")
@@ -785,6 +806,7 @@ def _final_command(
     audio_duration: float,
     visual_duration: float,
     fonts_dir: bool = False,
+    measured_loudness: dict[str, object] | None = None,
 ) -> list[str]:
     gop = max(2, int(round(fps * 2)))
     command = [ffmpeg_bin(), "-y", "-v", "error", "-i", str(visual_path)]
@@ -804,8 +826,9 @@ def _final_command(
         filters.append(
             f"tpad=stop_mode=clone:stop_duration={audio_duration - visual_duration + 0.02:.3f}"
         )
-    if filters:
-        command += ["-vf", ",".join(filters)]
+    # Filter graphs reset colour metadata; restate bt709 limited range so players never guess.
+    filters.append("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
+    command += ["-vf", ",".join(filters)]
 
     command += ["-map", "0:v:0"]
     if audio_path is not None:
@@ -834,6 +857,8 @@ def _final_command(
         "bt709",
         "-colorspace",
         "bt709",
+        "-color_range",
+        "tv",
         "-g",
         str(gop),
         "-keyint_min",
@@ -850,7 +875,7 @@ def _final_command(
         "cfr",
     ]
     if audio_path is not None:
-        audio_filter = _audio_filter(options)
+        audio_filter = _audio_filter(options, measured_loudness)
         if audio_filter:
             command += ["-af", audio_filter]
         command += [
@@ -1020,6 +1045,7 @@ def render_short(
             audio_duration=audio_duration,
             visual_duration=visual_duration,
             fonts_dir=fonts_staged,
+            measured_loudness=_measure_audio(audio, settings) if audio is not None else None,
         )
         try:
             _run(command, cwd=workdir, label="final encode")

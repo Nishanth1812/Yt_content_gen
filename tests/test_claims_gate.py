@@ -12,7 +12,7 @@ def test_missing_source_or_approval_blocks(tmp_path):
     ledger.write(tmp_path)
     with pytest.raises(ClaimsNotApproved):
         ledger.require_approved(tmp_path)
-    result = claims_gate(GateContext("run", "clipnova", tmp_path, None, {}))
+    result = claims_gate(GateContext("run", "sideplot", tmp_path, None, {}))
     assert result.status is Status.FAIL
     assert result.blocks_publish
 
@@ -22,7 +22,7 @@ def test_approved_ledger_passes(tmp_path):
     ledger.write(tmp_path)
     ledger.approve(tmp_path)
     ledger.require_approved(tmp_path)
-    result = claims_gate(GateContext("run", "clipnova", tmp_path, None, {}))
+    result = claims_gate(GateContext("run", "sideplot", tmp_path, None, {}))
     assert result.status is Status.PASS
     assert not result.blocks_publish
 

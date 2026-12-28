@@ -45,7 +45,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
-from pipeline.qa.gates import GateContext, GateResult as P1GateResult
+from pipeline.qa.gates import GateContext, GateResult as P1GateResult, HARD_BLOCKERS, hard_gates_enabled
 
 __all__ = [
     "BANNED_PHRASES",
@@ -209,6 +209,8 @@ class QaContext:
     height: int = 1920
     content_id_claim: bool = False  # an active Content ID claim, if known
     caption_style: dict | None = None  # design tokens: block centre / max height
+    asset_licenses: Sequence = ()  # one licence string (or {"license": ...} dict) per asset used
+    cover_path: str = ""  # delivered cover image, checked against the Shorts UI overlay
 
 
 @dataclass(frozen=True)
@@ -591,6 +593,18 @@ class _QaInputs:
         self._tail_black: tuple[list[tuple[float, float]], str] | None = None
         self._freeze: tuple[list[float], str] | None = None
         self._head_silence: tuple[float, str] | None = None
+        self._frames: tuple[Any, str] | None = None
+
+    def frames(self) -> tuple[Any, str]:
+        """Sampled grayscale frames (or an error string), decoded once per run."""
+        if self._frames is None:
+            try:
+                from pipeline.qa.frame_checks import read_gray_frames
+
+                self._frames = (read_gray_frames(self.video_path), "")
+            except Exception as error:  # noqa: BLE001 - reported per gate
+                self._frames = (None, str(error) or type(error).__name__)
+        return self._frames
 
     # -- probe views -------------------------------------------------------
 
@@ -773,7 +787,7 @@ def _gate(name: str):
                     NOT_MEASURED,
                     "gate raised an exception; see detail",
                     f"{name} gate raised: {error}",
-                    _GATE_SEVERITY.get(name, "error"),
+                    _default_severity(name, _GATE_SEVERITY.get(name, "error")),
                 )
 
         wrapper.gate_name = name  # type: ignore[attr-defined]
@@ -789,7 +803,12 @@ def _not_measured(name: str, expected: str, detail: str) -> GateResult:
     keeps this advisory so a legacy report lacking a newer input is not
     silently turned into a hard failure by the scheduler.
     """
-    return GateResult(name, False, NOT_MEASURED, expected, detail, "error" if name in {"video.black_frames", "video.final_black", "video.frozen_frames", "captions.safe_area"} else "warning")
+    return GateResult(name, False, NOT_MEASURED, expected, detail, _default_severity(name, "warning"))
+
+
+def _default_severity(name: str, fallback: str) -> str:
+    """Hard blockers stay errors when unmeasured unless ``QA_ALLOW_SOFT_GATES`` relaxes them."""
+    return "error" if name in HARD_BLOCKERS and hard_gates_enabled() else fallback
 
 
 def _hard_unavailable(name: str, expected: str, detail: str) -> GateResult:
@@ -882,7 +901,8 @@ def _gate_voice_drift(inputs: _QaInputs) -> GateResult:
         return _not_measured(
             name,
             expected,
-            "no drift report was supplied; run the voice drift scorer and supply QaContext.drift",
+            "WARN missing input: no drift report was supplied, so voice consistency is unverified; "
+            "run the voice drift scorer and supply QaContext.drift",
         )
     threshold = _number_or(drift.get("threshold"), DEFAULT_DRIFT_THRESHOLD)
     # The drift report now measures speaker SIMILARITY (1.0 = same speaker),
@@ -896,7 +916,7 @@ def _gate_voice_drift(inputs: _QaInputs) -> GateResult:
         return _not_measured(
             name,
             expected,
-            f"the supplied drift report has no similarity value: {sorted(drift)}",
+            f"WARN missing input: the supplied drift report has no similarity value: {sorted(drift)}",
         )
     passed = similarity >= threshold
     method = str(drift.get("method", "")) or "unknown"
@@ -919,14 +939,15 @@ def _gate_alignment(inputs: _QaInputs) -> GateResult:
         return _not_measured(
             name,
             expected,
-            "no word alignment was supplied; align the narration and supply QaContext.alignment",
+            "WARN missing input: no word alignment was supplied, so script/audio match is unverified; "
+            "align the narration and supply QaContext.alignment",
         )
     ratio = _number_or(alignment.get("script_ratio"), alignment.get("ratio"))
     if ratio is None:
         return _not_measured(
             name,
             expected,
-            f"the supplied alignment has no script_ratio: {sorted(alignment)}",
+            f"WARN missing input: the supplied alignment has no script_ratio: {sorted(alignment)}",
         )
     passed = ratio >= 0.98
     return GateResult(
@@ -1676,6 +1697,99 @@ def _gate_banned_phrases(inputs: _QaInputs) -> GateResult:
     return GateResult(name, True, "none found", expected, "", "error")
 
 
+@_gate("policy.rights")
+def _gate_rights(inputs: _QaInputs) -> GateResult:
+    name = "policy.rights"
+    expected = "every asset has a stated licence and there is no active Content ID claim"
+    context = inputs.context
+    if context.content_id_claim:
+        return GateResult(name, False, "active Content ID claim", expected, "resolve the claim before publishing", "error")
+    licences = [
+        str(item.get("license", "") if isinstance(item, dict) else item or "").strip().lower()
+        for item in (context.asset_licenses or ())
+    ]
+    if not licences:
+        return _not_measured(
+            name, expected, "no asset licences were supplied; supply QaContext.asset_licenses (one entry per asset used)"
+        )
+    unlicensed = [i for i, value in enumerate(licences) if value in {"", "unknown", "unlicensed", "none"}]
+    detail = f"assets without a stated licence: {unlicensed[:10]}" if unlicensed else ""
+    return GateResult(name, not unlicensed, f"{len(licences) - len(unlicensed)}/{len(licences)} assets licensed", expected, detail, "error")
+
+
+@_gate("video.hook_motion")
+def _gate_hook_motion(inputs: _QaInputs) -> GateResult:
+    name = "video.hook_motion"
+    expected = "at least one visible change in the first 3 s (rendered frames)"
+    if not inputs.video_ready:
+        return _hard_unavailable(name, expected, _video_missing(inputs))
+    frames, error = inputs.frames()
+    if error:
+        return _not_measured(name, expected, f"frame extraction failed: {error}")
+    from pipeline.qa.frame_checks import visual_change_in_window
+
+    result = visual_change_in_window(frames)
+    if not result["measured"]:
+        return _not_measured(name, expected, "the video is too short to compare frames")
+    return GateResult(
+        name, result["changed"], f"max frame delta {result['max_delta']}", expected,
+        "" if result["changed"] else "the opening 3 s is a still image; add a cut, zoom or motion", "error",
+    )
+
+
+@_gate("video.pacing_variance")
+def _gate_pacing_variance(inputs: _QaInputs) -> GateResult:
+    name = "video.pacing_variance"
+    expected = "shot lengths vary (no monotone pacing)"
+    if not inputs.video_ready:
+        return _not_measured(name, expected, _video_missing(inputs))
+    frames, error = inputs.frames()
+    if error:
+        return _not_measured(name, expected, f"frame extraction failed: {error}")
+    from pipeline.qa.frame_checks import pacing_report, shot_durations
+
+    report = pacing_report(shot_durations(frames))
+    if not report["measured"]:
+        return _not_measured(name, expected, "no frames decoded")
+    return GateResult(
+        name, not report["monotone"], f"{report['shots']} shots, cv {report.get('cv')}", expected,
+        "monotone pacing: vary shot length" if report["monotone"] else "", "warning",
+    )
+
+
+@_gate("captions.ui_overlap")
+def _gate_ui_overlap(inputs: _QaInputs) -> GateResult:
+    name = "captions.ui_overlap"
+    expected = "caption and cover text clear of the Shorts UI overlay zones (rendered frames)"
+    if not inputs.video_ready:
+        return _not_measured(name, expected, _video_missing(inputs))
+    from pipeline.qa import frame_checks as fc
+
+    captions = _safe_captions(inputs) or []
+    times = fc.sample_times([(start, end) for _text, start, end in captions])
+    cover = str(inputs.context.cover_path or "").strip()
+    if not times and not cover:
+        return _not_measured(name, expected, "no captions or cover_path were supplied")
+    hits: list[str] = []
+    found = 0
+    try:
+        for entry in fc.caption_boxes(inputs.video_path, times):
+            found += entry["box"] is not None
+            hits += [f"caption@{entry['at']}s:{zone}" for zone in entry["hits"]]
+        if cover:
+            result = fc.cover_box(cover)
+            found += result["box"] is not None
+            hits += [f"cover:{zone}" for zone in result["hits"]]
+    except Exception as error:  # noqa: BLE001 - reported as unmeasured
+        return _not_measured(name, expected, f"frame text check failed: {error}")
+    if not found:
+        return _not_measured(name, expected, "no outlined caption/cover text was detected in the sampled frames")
+    return GateResult(
+        name, not hits, f"{found} text box(es), {len(hits)} overlap(s)", expected,
+        "; ".join(hits[:8]), "warning",
+    )
+
+
 def _safe_captions(inputs: _QaInputs) -> list[tuple[str, float, float]] | None:
     """Normalized captions, or None when any entry is unusable."""
     try:
@@ -1696,10 +1810,12 @@ _GATE_SEVERITY.update(
         "captions.text_share": "warning",
         "captions.safe_area": "warning",
         "policy.duration_over_60": "warning",
+        "video.pacing_variance": "warning",
+        "captions.ui_overlap": "warning",
     }
 )
 
-#: All 27 evaluated gates, in report order.
+#: Every evaluated gate, in report order.
 _GATES: tuple[Callable[[_QaInputs], GateResult], ...] = (
     _gate_audio_loudness,
     _gate_audio_true_peak,
@@ -1728,6 +1844,10 @@ _GATES: tuple[Callable[[_QaInputs], GateResult], ...] = (
     _gate_safe_area,
     _gate_duration_over_60,
     _gate_banned_phrases,
+    _gate_rights,
+    _gate_hook_motion,
+    _gate_pacing_variance,
+    _gate_ui_overlap,
 )
 
 GATE_NAMES: tuple[str, ...] = tuple(gate.gate_name for gate in _GATES)  # type: ignore[attr-defined]
@@ -1761,11 +1881,16 @@ def production_gate(ctx: GateContext) -> P1GateResult:
         else:
             supplied = replace(supplied, video_path=str(path))
         report = run_production_qa(supplied)
-        critical = {"video.black_frames", "video.final_black", "video.frozen_frames", "captions.safe_area"}
+        critical = set(HARD_BLOCKERS) if hard_gates_enabled() else {"video.black_frames", "video.final_black", "video.frozen_frames", "captions.safe_area"}
         unavailable = any(g.name in critical and g.status == "not_measured" for g in report.gates)
         failed = not report.passed or any(g.name in critical and not g.passed for g in report.gates)
         status = Status.ERROR if unavailable else Status.FAIL if failed else Status.PASS
-        return P1Result("production", status, "Production QA " + status.value.lower(),
-                        {"sha256": digest, "video_path": str(path), "measurements": report.to_dict()}, True)
+        message = "Production QA " + status.value.lower()
+        unmeasured = [g.name for g in report.gates if g.status == "not_measured"]
+        if status == Status.PASS and unmeasured:
+            # Missing inputs are surfaced, never reported as a clean pass.
+            status, message = Status.WARN, "Production QA passed with unmeasured gates: " + ", ".join(unmeasured)
+        return P1Result("production", status, message,
+                        {"sha256": digest, "video_path": str(path), "measurements": report.to_dict(), "unmeasured": unmeasured}, True)
     except Exception as exc:
         return P1Result("production", Status.ERROR, str(exc), {"exception": repr(exc)}, True)

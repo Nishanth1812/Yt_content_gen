@@ -51,7 +51,7 @@ class TestRunManifest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             layout = ContentLayout(Path(temp_dir))
             manifest = RunManifest.create(
-                "run-004", layout, {"mode": "clipnova"},
+                "run-004", layout, {"mode": "brief"},
                 stages=("fetch", "ingest", "render", "qa"),
             )
             self.assertEqual(

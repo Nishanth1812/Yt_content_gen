@@ -235,6 +235,9 @@ def select_best_title(
     titles: list[str],
     category: str = "mystery",
     hook_line: str = "",
+    *,
+    topic: str = "",
+    opening: str = "",
 ) -> Tuple[str, dict]:
     """
     Select the best title from a list based on CTR scoring.
@@ -244,20 +247,24 @@ def select_best_title(
         category: Story category for optimization
         hook_line: Optional hook the video opens with; a candidate repeating
             it verbatim is penalized so the title adds something new
+        topic, opening: grounding for the topic/opening fit score; ``opening``
+            defaults to ``hook_line`` so callers that pass a hook are grounded.
 
     Returns:
         (best_title, full_score_dict_for_best_title)
     """
+    opening = opening or hook_line
+    fit = {"topic": topic, "opening": opening}
     if not titles:
-        return "Watch this twice", score_title("Watch this twice", category)
+        return "Watch this twice", score_title("Watch this twice", category, **fit)
 
     if len(titles) == 1:
-        return titles[0], score_title(titles[0], category)
+        return titles[0], score_title(titles[0], category, **fit)
 
     # Score all titles
     scores: list[tuple[str, dict]] = []
     for title in titles:
-        score_data = dict(score_title(title, category))
+        score_data = dict(score_title(title, category, **fit))
         _hook_repeat_penalty(score_data, title, hook_line)
         scores.append((title, score_data))
 
@@ -273,7 +280,8 @@ def select_best_title(
 def generate_ctr_optimized_titles(
     hook_line: str,
     category: str,
-    existing_titles: list[str] = None
+    existing_titles: list[str] = None,
+    topic: str = "",
 ) -> dict[str, any]:
     """
     Generate CTR-optimized title candidates from a hook line.
@@ -334,13 +342,13 @@ def generate_ctr_optimized_titles(
 
     # Select best
     if unique_candidates:
-        best_title, score_data = select_best_title(unique_candidates, category, hook_line=hook_line)
+        best_title, score_data = select_best_title(unique_candidates, category, hook_line=hook_line, topic=topic)
     else:
         best_title = "Watch this twice"
-        score_data = score_title(best_title, category)
+        score_data = score_title(best_title, category, topic=topic, opening=hook_line)
 
     # Build response
-    all_titled = [(t, score_title(t, category)["score"]) for t in unique_candidates[:5]]
+    all_titled = [(t, score_title(t, category, topic=topic, opening=hook_line)["score"]) for t in unique_candidates[:5]]
     all_titled.sort(key=lambda x: x[1], reverse=True)
 
     return {
@@ -353,6 +361,6 @@ def generate_ctr_optimized_titles(
 
 
 # Convenience function
-def get_ctr_score(title: str, category: str = "mystery") -> int:
+def get_ctr_score(title: str, category: str = "mystery", *, topic: str = "", opening: str = "") -> int:
     """Quick CTR score extraction."""
-    return score_title(title, category)["score"]
+    return score_title(title, category, topic=topic, opening=opening)["score"]

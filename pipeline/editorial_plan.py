@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 
-_PIPELINES = {"plotflicks", "clipnova"}
+_PIPELINES = {"plotflicks"}
 _ROLE_POLICIES = {
     "plotflicks": {
         "hook": ("cut", "hook_zoom", "hook", 0.05),
@@ -17,20 +17,13 @@ _ROLE_POLICIES = {
         "reframe": ("crossfade", "none", "reveal", 0.02),
         "context": ("cut", "none", "kinetic", 0.03),
     },
-    "clipnova": {
-        "context": ("cut", "none", "hook", 0.02),
-        "anticipation": ("cut", "none", "kinetic", 0.02),
-        "action": ("cut", "action_punch_in", "kinetic", 0.04),
-        "reaction": ("cut", "none", "kinetic", 0.02),
-        "payoff": ("crossfade", "none", "reveal", 0.01),
-    },
 }
 _DEFAULT_POLICY = ("cut", "none", "kinetic", 0.03)
-# The opening beat always uses the hook policy, even for pipelines (clipnova)
+# The opening beat always uses the hook policy, even for pipelines
 # that do not declare one, so the first frame punches in.
 _HOOK_POLICY = ("cut", "hook_zoom", "hook", 0.05)
 # The closing beat always lands on the pipeline's payoff role.
-_FINAL_ROLE_BY_PIPELINE = {"plotflicks": "reveal", "clipnova": "payoff"}
+_FINAL_ROLE_BY_PIPELINE = {"plotflicks": "reveal"}
 # Beats shorter than this cannot carry a caption card or a readable cut.
 MIN_BEAT_SECONDS = 0.3
 # Tolerance used when checking that consecutive beats touch exactly.

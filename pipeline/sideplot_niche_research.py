@@ -26,7 +26,8 @@ YouTube Data API v3, nothing else:
 
 Run ``python -m pipeline.sideplot_niche_research --query "submarine sirens"
 --query "cold war signals"`` to write a report. Use ``--config config.json``
-for a reusable explicit query config. Nothing here runs as part of the build.
+for a reusable explicit query config. Nothing here runs as part of the build;
+a scheduler can call ``run_daily(queries)`` (never raises) and consumers read ``latest_report()``.
 """
 
 from __future__ import annotations
@@ -651,3 +652,72 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+# --------------------------------------------------------------------------- orchestrator entry points
+
+def run_daily(
+    queries: Sequence[str] | None = None,
+    *,
+    service: Any | None = None,
+    output_path: Path | str | None = None,
+    **overrides: Any,
+) -> dict[str, Any]:
+    """One call for a scheduler: research, write the report, never raise.
+
+    ``queries`` default to ``SIDEPLOT_NICHE_QUERIES`` (``;``-separated). Returns
+    ``{"status", "path", "videos", "calls_used", "error"}``; ``status`` is
+    ``unavailable`` when credentials/network are missing and ``no_queries`` when
+    nothing was asked, so a daily job degrades instead of failing.
+    """
+    chosen = [q.strip() for q in (queries if queries is not None else os.environ.get("SIDEPLOT_NICHE_QUERIES", "").split(";")) if q and q.strip()]
+    if not chosen:
+        return {"status": "no_queries", "path": None, "videos": 0, "calls_used": 0, "error": "no niche queries supplied"}
+    try:
+        config = NicheResearchConfig(queries=tuple(chosen), output_path=Path(output_path) if output_path else None, **overrides)
+        result = run(config, service=service)
+    except Exception as exc:  # noqa: BLE001 - a scheduler must get a status, not a traceback
+        return {"status": "unavailable", "path": None, "videos": 0, "calls_used": 0, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    return {"status": result.status, "path": result.output_path, "videos": len(result.videos),
+            "calls_used": result.calls_used, "error": None}
+
+
+def latest_report(max_age_days: int = 7, directory: Path | str | None = None, today: date | None = None) -> dict[str, Any] | None:
+    """The newest ``sideplot_niche_research_<date>.json`` no older than ``max_age_days``, or None."""
+    folder = Path(directory) if directory else DEFAULT_OUTPUT_DIR
+    today = today or date.today()
+    best: tuple[date, Path] | None = None
+    for path in folder.glob("sideplot_niche_research_*.json") if folder.is_dir() else ():
+        try:
+            stamp = date.fromisoformat(path.stem.rsplit("_", 1)[1])
+        except ValueError:
+            continue
+        if 0 <= (today - stamp).days <= max_age_days and (best is None or stamp > best[0]):
+            best = (stamp, path)
+    if best is None:
+        return None
+    try:
+        report = json.loads(best[1].read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return report if isinstance(report, dict) and report.get("schema") == SCHEMA else None
+
+
+def topics_from_report(report: Mapping[str, Any], limit: int = 5) -> list[dict[str, Any]]:
+    """Real-data topic candidates: the researched queries ranked by median public views.
+
+    Each carries its evidence (sample size, median views, report date). The query is the
+    topic; nothing is invented and no video title is copied.
+    """
+    rows = []
+    for block in report.get("evidence") or ():
+        views = block.get("view_count") or {}
+        if block.get("query") and block.get("videos_sampled") and views.get("median") is not None:
+            rows.append({
+                "topic": str(block["query"]),
+                "median_views": views["median"],
+                "videos_sampled": block["videos_sampled"],
+                "reason": (f"{block['videos_sampled']} public <=60s YouTube videos, median {views['median']:g} views "
+                           f"(YouTube Data API, {str(report.get('generated_at', ''))[:10]})"),
+            })
+    return sorted(rows, key=lambda r: r["median_views"], reverse=True)[:limit]

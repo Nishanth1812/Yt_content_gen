@@ -15,7 +15,7 @@ from pipeline.story_timing_gate import first_two_seconds_gate
 
 def test_claims_gate_blocks_unapproved_claim(tmp_path):
     ClaimLedger([Claim("A factual claim", "https://example.test", "Source quote")]).write(tmp_path)
-    ctx = GateContext("run", "clipnova", tmp_path, None, {})
+    ctx = GateContext("run", "sideplot", tmp_path, None, {})
     report = run_gates([("claims", claims_gate)], ctx)
     finalize_qa_report(report, tmp_path)
     with pytest.raises(PublishBlocked):
@@ -23,7 +23,7 @@ def test_claims_gate_blocks_unapproved_claim(tmp_path):
 
 
 def test_missing_timing_evidence_blocks(tmp_path):
-    ctx = GateContext("run", "clipnova", tmp_path, None, {})
+    ctx = GateContext("run", "sideplot", tmp_path, None, {})
     report = run_gates([("story_timing", first_two_seconds_gate)], ctx)
     finalize_qa_report(report, tmp_path)
     with pytest.raises(PublishBlocked):
@@ -34,7 +34,7 @@ def test_approved_claims_and_timed_evidence_publish(tmp_path):
     ledger = ClaimLedger([Claim("A factual claim", "https://example.test", "Source quote")])
     ledger.write(tmp_path)
     ledger.approve(tmp_path)
-    ctx = GateContext("run", "clipnova", tmp_path, None, {
+    ctx = GateContext("run", "sideplot", tmp_path, None, {
         "hook_start_s": 0.0,
         "anomaly_start_s": 1.5,
         "anomaly_description": "A clock jumps backward",

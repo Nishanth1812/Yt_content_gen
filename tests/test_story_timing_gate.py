@@ -5,7 +5,7 @@ from pipeline.story_timing_gate import first_two_seconds_gate
 
 
 def context(extra):
-    return GateContext("run", "clipnova", Path("."), None, extra)
+    return GateContext("run", "sideplot", Path("."), None, extra)
 
 
 def test_measured_aligned_hook_and_anomaly_pass():

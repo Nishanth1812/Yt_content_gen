@@ -5467,6 +5467,7 @@ dependencies = [
     { name = "pydub" },
     { name = "python-dotenv" },
     { name = "requests" },
+    { name = "tzdata", marker = "sys_platform == 'win32'" },
     { name = "yt-dlp" },
 ]
 
@@ -5521,6 +5522,7 @@ requires-dist = [
     { name = "soundfile", marker = "extra == 'test'", specifier = ">=0.12" },
     { name = "torch", marker = "extra == 'media'", specifier = ">=2.0.0" },
     { name = "torchaudio", marker = "extra == 'media'", specifier = ">=2.0.0" },
+    { name = "tzdata", marker = "sys_platform == 'win32'", specifier = ">=2024.1" },
     { name = "yt-dlp", specifier = ">=2025.1.1" },
 ]
 provides-extras = ["test", "media"]

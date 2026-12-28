@@ -173,12 +173,13 @@ class Scheduler:
             'posting_window': f"{self.config['posting_window_start']}:00-{self.config['posting_window_end']}:00"
         }
 
-    def process_publish_queue_once(self, uploader=None, worker_id='scheduler', now_utc=None):
-        """Claim and process one durable publish job, failing closed on uncertainty."""
+    def process_publish_queue_once(self, uploader=None, worker_id='scheduler', now_utc=None, channel=None, thumbnailer=None):
+        """Claim and process one durable publish job, failing closed on uncertainty.
+
+        Returns scheduled | retry | failed | uncertain | quota | auth | paused | blocked | idle.
+        """
         from datetime import timezone
-        from backend.publish_queue import UploadState
-        from backend.retry_policy import PreRequestNetworkError, classify_error
-        from backend.youtube_uploader import UploadOutcomeUncertain, upload_to_youtube
+        from backend.youtube_uploader import upload_to_youtube
 
         queue = getattr(self.queue_manager, 'queue', self.queue_manager)
         if not hasattr(queue, 'claim_next'):
@@ -188,21 +189,57 @@ class Scheduler:
         if uploader is None:
             uploader = upload_to_youtube
         now_utc = now_utc or datetime.now(timezone.utc)
-        job = queue.claim_next(now_utc, worker_id)
+        job = queue.claim_next(now_utc, worker_id, channel=channel)
         if job is None:
-            return 'idle'
+            self.retry_pending_thumbnails(queue, thumbnailer)
+            return 'blocked' if queue.blocked_until() else 'idle'
         with self._pause_lock:
             self._in_flight = job.job_id
         try:
-            return self._finish_claimed_job(queue, job, uploader)
+            return self._finish_claimed_job(queue, job, uploader, now_utc=now_utc, thumbnailer=thumbnailer)
         finally:
             with self._pause_lock:
                 self._in_flight = None
 
-    def _finish_claimed_job(self, queue, job, uploader):
+    @staticmethod
+    def _alert(event, message, level='error'):
+        try:
+            from core.notify import notify
+            notify(event, message, level=level)
+        except Exception:
+            pass
+
+    def retry_pending_thumbnails(self, queue, thumbnailer=None):
+        """Retry the cover step of already-scheduled jobs; never re-uploads a video."""
+        done = 0
+        for job_id in queue.pending_thumbnails():
+            done += self._apply_thumbnail(queue, job_id, thumbnailer)
+        return done
+
+    def _apply_thumbnail(self, queue, job_id, thumbnailer=None):
+        """thumbnails.set as its own step (50 quota units); a failure only marks the cover pending."""
+        try:
+            job = queue.get(job_id)
+            if not job.thumbnail_path or job.thumbnail_state == 'done' or not job.youtube_video_id:
+                return 0
+            if thumbnailer is None:
+                from backend.youtube_uploader import set_thumbnail as thumbnailer
+            thumbnailer(job.youtube_video_id, job.thumbnail_path, expected_sha256=job.thumbnail_sha256)
+            queue.record_thumbnail(job_id, True)
+            return 1
+        except Exception as exc:
+            try:
+                queue.record_thumbnail(job_id, False, f'{type(exc).__name__}: {exc}')
+            except Exception:
+                pass
+            return 0
+
+    def _finish_claimed_job(self, queue, job, uploader, now_utc=None, thumbnailer=None):
+        from datetime import timezone
         from backend.publish_queue import UploadState
-        from backend.retry_policy import PreRequestNetworkError, classify_error
-        from backend.youtube_uploader import UploadOutcomeUncertain
+        from backend.retry_policy import PreRequestNetworkError, classify_error, next_quota_reset
+        from backend.youtube_uploader import CredentialsUnavailable, PastPublishTime, UploadOutcomeUncertain
+        now_utc = now_utc or datetime.now(timezone.utc)
         if queue.is_paused():
             queue.release_claim(job.job_id, job.claim_token)
             return 'paused'
@@ -224,37 +261,71 @@ class Scheduler:
             'tags': list(job.tags),
             'video_path': str(job.video_path),
             'scheduled_upload_time': job.publish_at_utc.isoformat(),
+            '_heartbeat': lambda: queue.heartbeat(job.job_id, job.claim_token),
         }
+        if job.thumbnail_path:
+            payload.update(thumbnail_path=str(job.thumbnail_path), thumbnail_sha256=job.thumbnail_sha256,
+                           thumbnail_deferred=True)  # applied below as its own retryable step
+        def uncertain(reason):
+            self._alert('publish_uncertain', f'{job.title[:60]} ({job.job_id[:12]}): {reason[:200]}; reconcile before replay')
+            return 'uncertain'
+
         try:
             outcome = uploader(payload, receipt_callback=receipt)
             if outcome is False:
                 queue.mark_pre_request_failure(job.job_id, 'upload unavailable before request', job.claim_token)
-                return 'retry' if queue.get(job.job_id).state == UploadState.QUEUED else 'failed'
+                state = queue.get(job.job_id).state
+                if state != UploadState.QUEUED:
+                    self._alert('publish_failed', f'{job.title[:60]}: upload unavailable after retries')
+                return 'retry' if state == UploadState.QUEUED else 'failed'
             if queue.get(job.job_id).youtube_video_id is None:
                 queue.mark_uncertain(job.job_id, 'upload completed without receipt', job.claim_token)
-                return 'uncertain'
+                return uncertain('upload completed without receipt')
             queue.mark_scheduled(job.job_id, queue.get(job.job_id).youtube_video_id,
                                  'private', job.publish_at_utc, job.claim_token)
+            self._apply_thumbnail(queue, job.job_id, thumbnailer)
             return 'scheduled'
+        except CredentialsUnavailable as exc:
+            # No request was made. Wait for the owner to re-authorize instead of burning retries.
+            queue.defer_before_request(job.job_id, job.claim_token, now_utc + timedelta(hours=1),
+                                       f'oauth: {exc}', block_all=True)
+            return 'auth'
         except PreRequestNetworkError as exc:
             queue.mark_pre_request_failure(job.job_id, str(exc), job.claim_token)
             return 'retry' if queue.get(job.job_id).state == UploadState.QUEUED else 'failed'
+        except PastPublishTime as exc:
+            # Raised before any request: move to the next free slot (new approval digest) and requeue.
+            try:
+                from backend.publish_state import reslot_job
+                reslot_job(queue, job, now_utc)
+                return 'reslotted'
+            except Exception as reslot_error:  # no slot or QA evidence gone: fail closed
+                queue.mark_upload_rejected(job.job_id, job.claim_token)
+                self._alert('publish_failed', f'{job.title[:60]}: publish time passed and re-slot failed ({reslot_error})')
+                return 'failed'
         except UploadOutcomeUncertain as exc:
             if exc.video_id and not queue.get(job.job_id).youtube_video_id:
                 receipt(exc.video_id)
             current = queue.get(job.job_id)
             if current.state == UploadState.UPLOADING:
                 queue.mark_uncertain(job.job_id, str(exc), job.claim_token)
-            return 'uncertain'
+            return uncertain(str(exc))
         except Exception as exc:
             classification = classify_error(exc)
             if classification == 'fatal':
                 queue.mark_upload_rejected(job.job_id, job.claim_token)
+                self._alert('publish_failed', f'{job.title[:60]}: rejected by YouTube ({type(exc).__name__})')
                 return 'failed'
             if classification == 'retryable':
                 queue.mark_pre_request_failure(job.job_id, str(exc), job.claim_token)
                 return 'retry'
             current = queue.get(job.job_id)
+            if classification == 'quota' and current.state == UploadState.UPLOADING and not current.youtube_video_id:
+                # Quota is refused at session start, so nothing exists remotely: retry after the reset.
+                reset = next_quota_reset(now_utc)
+                queue.defer_before_request(job.job_id, job.claim_token, reset, 'quotaExceeded', block_all=True)
+                self._alert('quota_hit', f'YouTube quota exhausted; uploads resume after {reset.isoformat()}')
+                return 'quota'
             if current.state == UploadState.UPLOADING:
                 queue.mark_uncertain(job.job_id, str(exc), job.claim_token)
-            return 'uncertain'
+            return uncertain(str(exc))

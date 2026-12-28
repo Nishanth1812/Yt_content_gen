@@ -420,7 +420,7 @@ class DirectRunnerAnalyticsTests(unittest.TestCase):
     """The runner writes sanitized evidence on every call path, not just the CLI."""
 
     @staticmethod
-    def _drive(tmp_path, cues, *, scene_seconds=(8.0, 8.0)):
+    def _drive(tmp_path, cues, *, scene_seconds=(8.0, 8.0), cta=False):
         tmp_path.mkdir(parents=True, exist_ok=True)
         package_file = tmp_path / "package.json"
         package = {
@@ -439,6 +439,8 @@ class DirectRunnerAnalyticsTests(unittest.TestCase):
             "captions": {"timing": "narration"},
             "metadata": {"youtube_description": "A story.", "instagram_caption": "A story."},
         }
+        if cta:  # the sign-off card is off by default; only an opted-in package can hit the duration ceiling
+            package["branding"] = {"cta_enabled": True}
         package_file.write_text(json.dumps(package), encoding="utf-8")
         package["_package_path"] = str(package_file)
         probe = {
@@ -520,7 +522,7 @@ class DirectRunnerAnalyticsTests(unittest.TestCase):
     def test_near_25s_edit_omits_the_cta_and_says_why_without_touching_narration(self):
         with TemporaryDirectory() as folder:
             output, _package, _refresh = self._drive(
-                Path(folder) / "run", unavailable("offline"), scene_seconds=(23.5,)
+                Path(folder) / "run", unavailable("offline"), scene_seconds=(23.5,), cta=True
             )
             report = json.loads((output / "build_report.json").read_text(encoding="utf-8"))
             self.assertNotIn("cta", report)

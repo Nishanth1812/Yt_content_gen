@@ -120,7 +120,16 @@ SCOPES = (
 
 DEFAULT_TOKEN_PATH = Path.home() / ".sideplot_youtube_schedule_token.json"
 DEFAULT_STATE_PATH = Path.home() / ".sideplot_youtube_schedule_state.json"
-DEFAULT_QUEUE_PATH = Path.home() / ".publish_queue.sqlite3"
+# One shared SQLite store for every lane (YT_PUBLISH_DB overrides). The old
+# ~/.publish_queue.sqlite3 and the JSON state files are imported once, read-only.
+from backend.publish_state import (  # noqa: E402
+    active_job_for_sha,
+    default_publish_db,
+    migrate_legacy_state,
+    occupied_ist_days,
+)
+
+DEFAULT_QUEUE_PATH = default_publish_db()
 STATE_VERSION = 1
 STATE_LOCK_TIMEOUT_SECONDS = 10
 
@@ -397,7 +406,7 @@ def _active_ist_days(
     return days
 
 
-def _choose_daily_publish_at(state: Mapping[str, Any], now: datetime) -> datetime:
+def _choose_daily_publish_at(state: Mapping[str, Any], now: datetime, extra_days: set[date] | None = None) -> datetime:
     """Pick the next free 18:30 IST slot.
 
     Today's slot wins when it is still in the future and no active record owns
@@ -406,7 +415,7 @@ def _choose_daily_publish_at(state: Mapping[str, Any], now: datetime) -> datetim
     """
     reference = now.astimezone(timezone.utc)
     today = _ist_day(reference)
-    used = _active_ist_days(state)
+    used = _active_ist_days(state) | set(extra_days or ())
 
     todays_slot = _daily_slot(today)
     if todays_slot > reference and today not in used:
@@ -419,7 +428,8 @@ def _choose_daily_publish_at(state: Mapping[str, Any], now: datetime) -> datetim
 
 
 def _check_same_day_collision(
-    state: Mapping[str, Any], folder_key: str, publish_at_dt: datetime
+    state: Mapping[str, Any], folder_key: str, publish_at_dt: datetime,
+    extra_days: set[date] | None = None,
 ) -> None:
     """Refuse an explicit slot that another active record already occupies.
 
@@ -428,7 +438,7 @@ def _check_same_day_collision(
     changed master or time is already refused there).
     """
     day = _ist_day(publish_at_dt)
-    if day in _active_ist_days(state, exclude_key=folder_key):
+    if day in _active_ist_days(state, exclude_key=folder_key) | set(extra_days or ()):
         raise ScheduleError(
             f"another active Sideplot upload already occupies {day.isoformat()} IST. "
             "Pick a different --publish-at date, or omit it to claim the next free "
@@ -1044,7 +1054,8 @@ def _schedule_video_with_queue(
     report = require_publishable(run_dir)
     spec = PublishJobSpec(
         channel="Sideplot",
-        video_path=master,
+        # QA evidence names the work-dir master (verified byte-identical to the Video_N copy).
+        video_path=run_dir / "master.mp4",
         video_sha256=master_sha256,
         title=snippet["title"],
         description=snippet["description"],
@@ -1091,7 +1102,7 @@ def _schedule_video_with_queue(
 
     service = youtube if youtube is not None else build_youtube_service(token_file)
     channel = verify_brand_channel(service, expect_channel, expect_channel_id)
-    claim = queue.claim_next(now, "sideplot-youtube-schedule")
+    claim = queue.claim_next(now, "sideplot-youtube-schedule", channel="Sideplot")
     if claim is None:
         raise ScheduleError("shared publish queue is paused or has no claimable Sideplot job")
     if claim.job_id != job_id:
@@ -1234,6 +1245,17 @@ def schedule_video(
         key = _record_key(folder)
         existing = state["videos"].get(key)
 
+        # With the shared queue, SQLite is the only source of slot occupancy. The
+        # legacy JSON is mirrored into it once (executing runs); a dry run merely
+        # reads both so a preview never creates the database.
+        slot_state, extra_days = state, None
+        if queue_db is not None:
+            if execute:
+                from backend.publish_queue import PublishQueue as _Queue
+                migrate_legacy_state(_Queue(queue_db), lane_states={"Sideplot": Path(state_file)})
+                slot_state = {"videos": {}}
+            extra_days = occupied_ist_days(queue_db, "Sideplot")
+
         # Slot choice and the idempotency check share the state lock, so two
         # concurrent runs cannot claim the same IST day.
         if (
@@ -1252,8 +1274,10 @@ def schedule_video(
             auto_slot = False
             noop = dict(existing)
         elif publish_at is None:
-            publish_at_dt = _choose_daily_publish_at(state, now)
-            auto_slot = True
+            # The same master already queued/scheduled keeps its slot (SHA-256 duplicate protection).
+            prior = active_job_for_sha(queue_db, "Sideplot", master_sha256) if queue_db is not None else None
+            publish_at_dt = prior[1] if prior else _choose_daily_publish_at(slot_state, now, extra_days)
+            auto_slot = prior is None
             publish_at_rfc3339 = format_publish_at(publish_at_dt)
             noop = _check_existing_record(existing, master_sha256, publish_at_rfc3339)
         else:
@@ -1265,6 +1289,10 @@ def schedule_video(
             auto_slot = False
             publish_at_rfc3339 = format_publish_at(publish_at_dt)
             noop = _check_existing_record(existing, master_sha256, publish_at_rfc3339)
+            if queue_db is not None:
+                prior = active_job_for_sha(queue_db, "Sideplot", master_sha256)
+                if not (prior and prior[1] == publish_at_dt):  # an idempotent rerun owns its own day
+                    _check_same_day_collision(slot_state, key, publish_at_dt, extra_days)
 
         if queue_db is not None:
             return _schedule_video_with_queue(

@@ -1,13 +1,12 @@
 # YT Content Generator
 
 A production toolkit for generating, validating, rendering and packaging vertical
-short-form video. It contains three independently runnable content lines and a
+short-form video. It contains two independently runnable content lines and a
 shared, measured-audio production core:
 
 | Line | Entry point | Output |
 |---|---|---|
 | **PlotFlicks** (default, surreal mini-stories) | `python run_pipeline.py` | 9:16 Shorts in `Content/Final Videos/<run_id>/` |
-| **ClipNova** (gaming highlights) | `python run_pipeline.py --mode clipnova` | 9:16 gaming shorts with AI commentary |
 | **Sideplot** (script → Reel) | `python -m pipeline.sideplot --script ...` | Reviewed 1080×1920 Reel/Short |
 
 All lines are **generate-only by default**: nothing is uploaded unless an
@@ -25,9 +24,9 @@ Run state is managed by `pipeline.run_state` with `schema_version` 2. The
 publish queue uses SQLite; legacy queues import once, and uncertain jobs are
 marked `UNCERTAIN` for owner reconciliation. Owner controls are
 `python -m backend.publish_cli status`, `reconcile`, `pause`, and `resume`.
-ClipNova's opt-in `render_shot_plan` route has not replaced existing MoviePy/
-ffmpeg paths; cut-over to `render_timeline` is not complete. Run the documented
-test suite with pytest; `YT_OUTPUT_ROOT` selects the export root.
+The opt-in `render_shot_plan` route has not replaced existing MoviePy/ffmpeg
+paths; cut-over to `render_timeline` is not complete. Run the documented test
+suite with pytest; `YT_OUTPUT_ROOT` selects the export root.
 
 ---
 
@@ -42,8 +41,7 @@ test suite with pytest; `YT_OUTPUT_ROOT` selects the export root.
   or in generated media. Which keys are required depends on the line and options:
   `OPENROUTER_API_KEY` (narration/models), `ELEVENLABS_API_KEY` (Sideplot default
   voice), `NVIDIA_API_KEY` (measured Sideplot caption word timing),
-  `PEXELS_API_KEY` (stock visuals), `YOUTUBE_API_KEY` / Twitch credentials
-  (ClipNova auto-fetch). Missing optional keys degrade to documented fallbacks.
+  `PEXELS_API_KEY` (stock visuals). Missing optional keys degrade to documented fallbacks.
 
 Install from the committed lockfile with [uv](https://docs.astral.sh/uv/). The
 `test` extra provides pytest and audio analysis dependencies; the `media` extra
@@ -89,7 +87,6 @@ Yt_content_gen/
 │   ├── audio/                # Alignment, voice locking, mixdown
 │   ├── render/               # FFmpeg renderer, shot plan
 │   ├── qa/                   # Production QA gates
-│   ├── clipnova/             # Gaming-clip line
 │   ├── sideplot*.py          # Sideplot build, planner, media, package, upload, ...
 │   ├── story_engine.py       # Retention-engineered story contract
 │   ├── design_system.py      # Typography tokens, safe areas, ASS captions
@@ -115,13 +112,12 @@ Yt_content_gen/
 │   ├── make_voice_anchor.py
 │   └── verify_full_run.py
 ├── examples/                 # Sample scripts, packages and URL lists
-│   ├── clips.txt
 │   ├── sideplot_001.json
 │   ├── video_brief.json
 │   └── scripts/              # e.g. uvb76.txt, fruit_*.txt + overrides
 ├── assets/                   # fonts, music, visuals, audio, voice
 ├── output/                   # Generated intermediates (e.g. output/temp)
-├── run_pipeline.py           # PlotFlicks / ClipNova / brief CLI
+├── run_pipeline.py           # PlotFlicks / brief CLI
 ├── benchmark_pipeline.py     # Read-only run-manifest summary
 ├── PIPELINE.md               # Execution model and tuning notes
 ├── pyproject.toml
@@ -208,55 +204,6 @@ when explicitly selected. Viral score is a prioritisation hypothesis, not a
 promise of reach — review the hook, pacing, caption safe area, audio QA and
 first thumbnail frame before publishing.
 
-### ClipNova — clips from supplied videos
-
-Use this workflow for gaming and non-gaming footage, including mixed batches.
-It selects spoken and visual moments, preserves source audio and the gameplay
-HUD, and captions speech. Each ready clip gets its own folder under
-`C:\Yt_Videos\ClipNova` with `master.mp4`, `cover.jpg`, and `metadata.txt`.
-
-```powershell
-$ffmpegBin = 'C:\Users\Devab\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-7.1.1-full_build\bin'
-$env:Path = "$ffmpegBin;$env:Path"
-.\.venv-impl\Scripts\python.exe -m pipeline.clips --url "https://www.youtube.com/watch?v=VIDEO_ID"
-.\.venv-impl\Scripts\python.exe -m pipeline.clips --urls .\examples\clips_urls.txt
-.\.venv-impl\Scripts\python.exe -m pipeline.clips --resume RUN_ID
-```
-
-- Edit `examples/clips_urls.txt` with one link per line. For a single video,
-  add `--kind gaming` or `--kind non-gaming` to set editorial preference.
-- Configure `OPENROUTER_API_KEY` in `.env` for spoken-clip ranking. Set
-  `CLIPNOVA_RANK_MODEL` to override the default OpenRouter Nemotron model.
-  Only transcript text goes to the ranking provider. Transcription detects the
-  source language locally using `CLIPNOVA_WHISPER_MODEL` (default `small`).
-  Provision that faster-whisper model before an offline run.
-- Pass `--source-files .\local-sources.json` to use creator-provided copies.
-  The JSON is keyed by video ID, each with `path`, `creator`, and `title`.
-  Keep the YouTube URL in the command or list for attribution.
-- Use `--output-root .\scratch-clips` for an isolated run. The CLI prints the
-  run ID, finished paths, and report. Reuse the same root with `--resume` to
-  retry failed work. Review visual highlights against the source before upload.
-
-### ClipNova — legacy gaming discovery
-
-```powershell
-python run_pipeline.py --mode clipnova
-python run_pipeline.py --mode clipnova --urls .\examples\clips.txt
-python run_pipeline.py --mode clipnova --resume <run_id>
-```
-
-ClipNova auto-discovers trending gaming videos (needs `YOUTUBE_API_KEY`; add
-`TWITCH_CLIENT_ID` / `TWITCH_CLIENT_SECRET` for Twitch clips), or accepts a
-plain URL list (`examples/clips.txt`). It downloads and checksum-dedupes clips,
-detects energetic highlights, writes a short AI commentary script (OpenRouter →
-Gemini chain, with templates when no key is configured), synthesizes it with
-edge-tts, ducks game audio to ~25%, renders 9:16 with a blurred background, and
-packages metadata and thumbnails. New finished clips each get a folder under
-`C:/Yt_Videos/ClipNova/`. Source files and run records stay in the existing
-Content workspace. Tuning knobs (`clipnova_max_clips`,
-`clipnova_max_source_minutes`, `clipnova_region`, commentary settings) live in
-`core/config.py`.
-
 ### Sideplot — finished script to reviewable Reel
 
 ```powershell
@@ -309,7 +256,7 @@ python -m pipeline.sideplot_niche_research --query "submarine sirens" --query "c
 
 ## Artifact layout
 
-Each PlotFlicks / ClipNova run gets a unique ID and writes to three workspace
+Each PlotFlicks run gets a unique ID and writes to three workspace
 areas (the manifest is persisted after every stage for resumability):
 
 ```text
@@ -351,8 +298,6 @@ groups:
 - **Sideplot tuning:** `SIDEPLOT_WORDS_PER_SECOND`, `SIDEPLOT_MAX_SHOT_SECONDS`,
   `SIDEPLOT_MAX_SCENES`, `SIDEPLOT_CAPTION_MAX_WORDS`, `SIDEPLOT_VIDEO_CRF`,
   `SIDEPLOT_SEARCH_PROVIDERS`, `SIDEPLOT_STRICT_QA`.
-- **ClipNova:** `YOUTUBE_API_KEY`, `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`,
-  plus the `clipnova_*` settings in `core/config.py`.
 
 The startup check reports only whether each provider is configured and how many
 keys were detected — never key values. Keep `render_workers=1` for CPU-bound

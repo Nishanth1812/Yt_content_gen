@@ -71,6 +71,36 @@ _SEARCH_BUDGET = 8
 _IRRELEVANT_SCORE = -1000.0
 _MIN_QUERY_OVERLAP = 0.25
 _BONUS_QUERY_OVERLAP = 0.34
+# Rights gate, applied before a candidate can be ranked or downloaded.
+# Internet Archive hosts many YouTube re-uploads; those carry third-party
+# rights, so only identifiers on this allowlist (SIDEPLOT_IA_ALLOWLIST, comma
+# separated) may use a mirror-looking name.
+_IA_MIRROR = re.compile(r"(^|[-_])(youtube|yt|ytdl|youtubedl)([-_]|$)|\[[A-Za-z0-9_-]{11}\]", re.I)
+# Stock agencies whose previews and downloads carry burned-in watermarks.
+_WATERMARKED_SOURCES = (
+    "shutterstock", "gettyimages", "istockphoto", "alamy", "depositphotos", "adobestock",
+    "dreamstime", "123rf", "videoblocks", "storyblocks", "pond5", "envato", "vecteezy",
+)
+
+
+def _ia_allowlist() -> set[str]:
+    return {item.strip().lower() for item in os.getenv("SIDEPLOT_IA_ALLOWLIST", "").split(",") if item.strip()}
+
+
+def rights_rejection(candidate: "AssetCandidate") -> str:
+    """Why this candidate may never be used, or '' when its rights look publishable."""
+    if str(candidate.license or "unknown").strip().lower() in {"", "unknown", "license unknown"}:
+        return "license unknown"
+    haystack = f"{candidate.url} {candidate.page_url} {candidate.title}".lower()
+    if any(name in haystack for name in _WATERMARKED_SOURCES) or "watermark" in haystack:
+        return "known watermarked source"
+    if candidate.provider == "internet_archive":
+        identifier = urllib.parse.unquote(candidate.page_url.rstrip("/").rsplit("/", 1)[-1]).lower()
+        if identifier not in _ia_allowlist() and (_IA_MIRROR.search(identifier) or _IA_MIRROR.search(candidate.title)):
+            return "non-allowlisted Internet Archive YouTube mirror"
+    return ""
+
+
 # Wikimedia and Internet Archive both reject or throttle clients without one.
 USER_AGENT = "SideplotShorts/1.0 (vertical documentary research pipeline)"
 
@@ -250,7 +280,7 @@ class PexelsProvider:
                     provider=self.name,
                     media_type="image",
                     url=url,
-                    title=_page_title(item.get("url")) or _clean_html(item.get("alt")) or query,
+                    title=" ".join(part for part in (_page_title(item.get("url")), _clean_html(item.get("alt"))) if part),
                     page_url=item.get("url", ""),
                     license="Pexels License",
                     author=(item.get("photographer") or ""),
@@ -276,7 +306,7 @@ class PexelsProvider:
             provider=self.name,
             media_type="video",
             url=chosen["link"],
-            title=_page_title(item.get("url")) or _clean_html(item.get("url") or query),
+            title=_page_title(item.get("url")),
             page_url=item.get("url", ""),
             license="Pexels License",
             author=str(user.get("name", "")),
@@ -518,9 +548,15 @@ def score_candidate(
     elif scene.preferred_asset in {"image", "graphic"} and candidate.media_type == "video":
         score -= 0.5
 
+    blocked = rights_rejection(candidate)
+    if blocked:
+        return replace(candidate, score=_IRRELEVANT_SCORE, reasons=(f"rights: {blocked}",))
     title_tokens = _relevance_tokens(candidate.title)
     query_tokens = _relevance_tokens(candidate.query)
     overlap = 0.0
+    if query_tokens and not title_tokens:
+        # No title/alt text to check against the query: relevance is unverifiable.
+        return replace(candidate, score=_IRRELEVANT_SCORE, reasons=("no title or alt text to verify relevance",))
     if title_tokens and query_tokens:
         # When the subject is named by an identifier (a call sign, a frequency,
         # a model number) the result has to contain it. Without this, a story
@@ -596,9 +632,6 @@ def score_candidate(
     if any(term in lowered_title for term in _REJECTED_TITLE_TERMS):
         score -= 5.0
         reasons.append("title advertises stock/template material")
-    if candidate.license == "unknown":
-        score -= 0.5
-        reasons.append("license not stated by the source")
     if candidate.size_bytes and candidate.size_bytes > profile.max_asset_bytes:
         score -= 2.5
         reasons.append("source file is larger than the download budget")
@@ -754,6 +787,7 @@ def acquire(
     used_identities: set[str] | None = None,
     rejected_identities: set[str] | None = None,
     force: bool = False,
+    ledger: Any | None = None,
 ) -> ResolvedAsset:
     """Acquire one scene's assets using a shared, short-lived HTTP session."""
     import requests
@@ -767,10 +801,21 @@ def acquire(
                 scene, providers, destination=destination, cache_dir=cache_dir, asset_id=asset_id,
                 profile=profile, seen_titles=seen_titles, used_hashes=used_hashes,
                 used_identities=used_identities, rejected_identities=rejected_identities, force=force,
+                ledger=ledger,
             )
         finally:
             for provider, old_session in previous:
                 provider.session = old_session
+
+
+_MOOD_MIN_OVERLAP = 0.34
+
+
+def _mood_is_relevant(candidate: AssetCandidate, profile: SideplotProfile) -> bool:
+    """A mood-level fallback still has to share words with its query and score clearly above the floor."""
+    query_tokens = _relevance_tokens(candidate.query)
+    overlap = len(_relevance_tokens(candidate.title) & query_tokens) / len(query_tokens) if query_tokens else 0.0
+    return overlap >= _MOOD_MIN_OVERLAP and candidate.score >= profile.min_candidate_score + 1.0
 
 
 def _acquire(
@@ -786,6 +831,7 @@ def _acquire(
     used_identities: set[str] | None = None,
     rejected_identities: set[str] | None = None,
     force: bool = False,
+    ledger: Any | None = None,
 ) -> ResolvedAsset:
     """Choose, download and verify the best material for one scene.
 
@@ -814,6 +860,7 @@ def _acquire(
             if item.score >= profile.min_candidate_score
             and item.identity not in used
             and item.identity not in rejected
+            and (item.query != mood_query or _mood_is_relevant(item, profile))
         ]
         # Anything that matched a real subject outranks a mood-level match,
         # however well the mood result happens to score.
@@ -832,6 +879,16 @@ def _acquire(
                 if rejected_identities is not None:
                     rejected_identities.add(candidate.identity)
                 continue
+            phash = None
+            if ledger is not None:
+                from pipeline.sideplot_asset_ledger import perceptual_hash
+
+                phash = perceptual_hash(path, candidate.media_type)
+                if digest in ledger.recent_hashes() or ledger.is_similar(phash):
+                    attempts.append(f"{candidate.provider}:recent_repeat")
+                    if rejected_identities is not None:
+                        rejected_identities.add(candidate.identity)
+                    continue
             if _opens_black(path, candidate.media_type):
                 attempts.append(f"{candidate.provider}:opens_on_black")
                 if rejected_identities is not None:
@@ -849,6 +906,8 @@ def _acquire(
                 if rejected_identities is not None:
                     rejected_identities.add(candidate.identity)
                 continue
+            if ledger is not None:
+                ledger.record(candidate.identity, digest, phash)
             if used_hashes is not None:
                 used_hashes.add(digest)
             if used_identities is not None:
@@ -954,11 +1013,12 @@ def generated_card(scene: ScenePlan, destination: Path, *, profile: SideplotProf
     from PIL import Image, ImageDraw
 
     width, height = profile.width, profile.height
-    image = Image.new("RGB", (width, height), "#1b1f26")
+    image = Image.new("RGB", (width, height), "#344050")
     draw = ImageDraw.Draw(image)
+    # Mid-tone gradient: a card must never read as a black or missing frame.
     for row in range(height):
-        shade = int(27 + 12 * (row / height))
-        draw.line([(0, row), (width, row)], fill=(shade, shade + 3, shade + 8))
+        shade = int(54 + 44 * (row / height))
+        draw.line([(0, row), (width, row)], fill=(shade, shade + 10, shade + 28))
     subject = scene.text_overlay or (scene.entities[0] if scene.entities else "") or " ".join(scene.narration.split()[:4])
     lines = _wrap_label(str(subject))[:3]
     longest = max(len(line) for line in lines) or 1
@@ -971,7 +1031,7 @@ def generated_card(scene: ScenePlan, destination: Path, *, profile: SideplotProf
         if index == 0:
             draw.line(
                 [((width - (box[2] - box[0])) // 2, top + line_height - int(font.size * 0.18)), ((width + (box[2] - box[0])) // 2, top + line_height - int(font.size * 0.18))],
-                fill="#3d4653",
+                fill="#8fa3bd",
                 width=4,
             )
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1037,6 +1097,8 @@ def search_authentic_audio(
             break
         try:
             for candidate in provider.search(query, media_type="audio", limit=limit):
+                if rights_rejection(candidate):
+                    continue
                 if candidate.duration_seconds and candidate.duration_seconds > max_seconds:
                     continue
                 found.setdefault(candidate.identity, candidate)

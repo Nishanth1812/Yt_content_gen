@@ -784,12 +784,12 @@ def test_wrong_lane_state_is_rejected_without_write(world):
     assert _run(world) == 0
     run_id = world.run_id()
     data = _read_state(world)
-    data["lane"] = "clipnova"
+    data["lane"] = "sideplot"
     raw = json.dumps(data).encode("utf-8")
     _state_path(world).write_bytes(raw)
 
     world.reset_calls()
-    with pytest.raises(RunStateError, match="belongs to lane 'clipnova'"):
+    with pytest.raises(RunStateError, match="belongs to lane 'sideplot'"):
         _run(world, resume=run_id)
     assert _state_path(world).read_bytes() == raw
     assert world.calls == []
@@ -803,14 +803,14 @@ def test_wrong_lane_legacy_manifest_is_refused_without_backup(world):
     legacy = {
         "schema_version": 1,
         "run_id": run_id,
-        "inputs": {"mode": "clipnova"},
+        "inputs": {"mode": "shorts"},
         "stages": {"brief": {"status": "completed", "artifact": None}},
     }
     raw = json.dumps(legacy).encode("utf-8")
     (run_dir / LEGACY_MANIFEST_FILENAME).write_bytes(raw)
 
     world.reset_calls()
-    with pytest.raises(RunStateError, match="belongs to lane 'clipnova'"):
+    with pytest.raises(RunStateError, match="belongs to lane 'plotflicks'"):
         _run(world, resume=run_id)
     assert not (run_dir / "manifest.json.v1.bak").exists()
     assert not _state_path(world).exists()

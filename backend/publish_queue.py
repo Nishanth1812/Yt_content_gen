@@ -43,6 +43,10 @@ class PublishJobSpec:
     tags: tuple[str, ...]
     publish_at_utc: datetime
     approval_hash: str
+    # Optional cover. Not part of approval_digest (that would invalidate every
+    # existing approval); the SHA-256 is re-checked right before thumbnails.set.
+    thumbnail_path: Path | None = None
+    thumbnail_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +63,10 @@ class PublishJob:
     attempts: int
     youtube_video_id: str | None
     claim_token: str | None = None
+    thumbnail_path: Path | None = None
+    thumbnail_sha256: str | None = None
+    thumbnail_state: str | None = None  # None (no cover) | pending | done | failed
+    next_attempt: str | None = None
 
 
 def _utc(value):
@@ -95,13 +103,17 @@ def approval_digest(spec, report):
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')).hexdigest()
 
 
+SCHEMA_VERSION = 2
+LEASE_MINUTES = 10
+
+
 class PublishQueue:
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
         with self._connect() as db:
             db.execute('PRAGMA journal_mode=WAL')
             version = db.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1):
+            if version not in (0, 1, SCHEMA_VERSION):
                 raise ValueError('unsupported queue schema')
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS jobs (job_id TEXT PRIMARY KEY, channel TEXT NOT NULL, video_path TEXT NOT NULL, video_sha256 TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, tags TEXT NOT NULL, publish_at_utc TEXT NOT NULL, approval_hash TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, youtube_video_id TEXT, claim_token TEXT, lease_until TEXT, next_attempt TEXT);
@@ -110,8 +122,15 @@ class PublishQueue:
                 CREATE TABLE IF NOT EXISTS receipts (job_id TEXT PRIMARY KEY, youtube_video_id TEXT NOT NULL, created_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS reconciliations (job_id TEXT NOT NULL, outcome TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS audit_events (id INTEGER PRIMARY KEY, job_id TEXT, event TEXT NOT NULL, created_at TEXT NOT NULL);
-                PRAGMA user_version=1;
             ''')
+            # v2: thumbnail columns. ALTER is additive, so a v1 DB (and its rows) migrates in place.
+            have = {row[1] for row in db.execute('PRAGMA table_info(jobs)')}
+            for column, ddl in (('thumbnail_path', 'TEXT'), ('thumbnail_sha256', 'TEXT'),
+                                ('thumbnail_state', 'TEXT'), ('thumbnail_attempts', 'INTEGER NOT NULL DEFAULT 0'),
+                                ('last_error', 'TEXT')):
+                if column not in have:
+                    db.execute(f'ALTER TABLE jobs ADD COLUMN {column} {ddl}')
+            db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
 
     def _connect(self):
         db = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
@@ -144,11 +163,13 @@ class PublishQueue:
                 db.commit(); return key
             report = require_publishable(run_dir)
             admitted = require_admission(run_dir, job_spec.video_path)
-            if report != admitted or report.lane != job_spec.channel:
+            if report != admitted or report.lane.casefold() != job_spec.channel.casefold():
                 raise ValueError('QA report lane or identity mismatch')
             if job_spec.approval_hash != approval_digest(job_spec, report):
                 raise ValueError('approval digest mismatch: binding only, not human authentication; human approval authority is deferred')
-            db.execute('INSERT INTO jobs(job_id,channel,video_path,video_sha256,title,description,tags,publish_at_utc,approval_hash,state) VALUES(?,?,?,?,?,?,?,?,?,?)', (key, job_spec.channel, str(job_spec.video_path), digest, job_spec.title, job_spec.description, json.dumps(job_spec.tags), instant, job_spec.approval_hash, UploadState.QUEUED.value))
+            thumb = job_spec.thumbnail_path
+            thumb_sha = (job_spec.thumbnail_sha256 or _stream_sha256(Path(thumb))) if thumb else None
+            db.execute('INSERT INTO jobs(job_id,channel,video_path,video_sha256,title,description,tags,publish_at_utc,approval_hash,state,thumbnail_path,thumbnail_sha256,thumbnail_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', (key, job_spec.channel, str(job_spec.video_path), digest, job_spec.title, job_spec.description, json.dumps(job_spec.tags), instant, job_spec.approval_hash, UploadState.QUEUED.value, str(thumb) if thumb else None, thumb_sha, 'pending' if thumb else None))
             if adapter_record is not None:
                 record_id, payload = adapter_record
                 record = json.loads(payload)
@@ -161,9 +182,10 @@ class PublishQueue:
         with self._connect() as db:
             row = db.execute('SELECT * FROM jobs WHERE job_id=?', (job_id,)).fetchone()
         if row is None: raise KeyError(job_id)
-        return PublishJob(row['job_id'], row['channel'], Path(row['video_path']), row['video_sha256'], row['title'], row['description'], tuple(json.loads(row['tags'])), datetime.fromisoformat(row['publish_at_utc']), UploadState(row['state']), row['attempts'], row['youtube_video_id'], row['claim_token'])
+        return PublishJob(row['job_id'], row['channel'], Path(row['video_path']), row['video_sha256'], row['title'], row['description'], tuple(json.loads(row['tags'])), datetime.fromisoformat(row['publish_at_utc']), UploadState(row['state']), row['attempts'], row['youtube_video_id'], row['claim_token'], Path(row['thumbnail_path']) if row['thumbnail_path'] else None, row['thumbnail_sha256'], row['thumbnail_state'], row['next_attempt'])
 
-    def claim_next(self, now_utc, worker_id):
+    def claim_next(self, now_utc, worker_id, channel=None):
+        """Claim the earliest-due QUEUED job (optionally only ``channel``'s)."""
         now = _utc(now_utc)
         if not worker_id: raise ValueError('worker required')
         with self._connect() as db:
@@ -174,10 +196,14 @@ class PublishQueue:
                 db.execute("UPDATE jobs SET state=?,claim_token=CASE WHEN ?='UNCERTAIN' THEN claim_token ELSE NULL END,lease_until=NULL WHERE job_id=?", (state, state, row['job_id']))
                 self._audit(db, row['job_id'], 'lease_expired_' + state.lower())
             paused = db.execute("SELECT value FROM settings WHERE key='paused'").fetchone()
-            row = None if paused and paused[0] == '1' else db.execute("SELECT job_id FROM jobs WHERE state='QUEUED' AND (next_attempt IS NULL OR next_attempt<=?) ORDER BY rowid LIMIT 1", (now,)).fetchone()
+            blocked = db.execute("SELECT value FROM settings WHERE key='blocked_until'").fetchone()
+            if (paused and paused[0] == '1') or (blocked and blocked[0].split('|')[0] > now):
+                row = None
+            else:
+                row = db.execute("SELECT job_id FROM jobs WHERE state='QUEUED' AND (next_attempt IS NULL OR next_attempt<=?) AND (? IS NULL OR channel=?) ORDER BY publish_at_utc, rowid LIMIT 1", (now, channel, channel)).fetchone()
             if row:
                 token = uuid.uuid4().hex
-                db.execute("UPDATE jobs SET state='CLAIMED',claim_token=?,lease_until=?,attempts=attempts+1 WHERE job_id=?", (token, _utc(now_utc + timedelta(minutes=10)), row['job_id']))
+                db.execute("UPDATE jobs SET state='CLAIMED',claim_token=?,lease_until=?,attempts=attempts+1 WHERE job_id=?", (token, _utc(now_utc + timedelta(minutes=LEASE_MINUTES)), row['job_id']))
                 self._audit(db, row['job_id'], 'claimed')
             db.commit()
         return self.get(row['job_id']) if row else None
@@ -252,16 +278,76 @@ class PublishQueue:
         next_at = _utc(datetime.now(timezone.utc) + timedelta(seconds=60 * 2 ** (job.attempts - 1))) if retry else None
         self._transition(job_id, claim_token, ('CLAIMED',), 'QUEUED' if retry else 'FAILED', 'retry' if retry else 'failed', retry_at=next_at)
 
+    def heartbeat(self, job_id, claim_token, now_utc=None):
+        """Extend the lease of a live claim; False if the claim is no longer ours."""
+        now_utc = now_utc or datetime.now(timezone.utc)
+        with self._connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            changed = db.execute("UPDATE jobs SET lease_until=? WHERE job_id=? AND claim_token=? AND state IN ('CLAIMED','UPLOADING') AND lease_until>?",
+                                 (_utc(now_utc + timedelta(minutes=LEASE_MINUTES)), job_id, claim_token, _utc(now_utc))).rowcount
+            db.commit()
+        return bool(changed)
+
+    def defer_before_request(self, job_id, claim_token, retry_at, reason, *, block_all=False):
+        """Requeue an UPLOADING job whose upload provably never started (quota, auth).
+
+        The attempt is refunded so waiting for a quota reset cannot exhaust the
+        retry budget. ``block_all`` also stops every claim until ``retry_at``
+        (the quota is project-wide), without touching the owner's pause flag.
+        """
+        until = _utc(retry_at)
+
+        def check(db, row):
+            if row['youtube_video_id']:
+                raise ValueError('a receipt exists; the upload outcome is not deferrable')
+            db.execute('UPDATE jobs SET attempts=MAX(attempts-1,0),last_error=? WHERE job_id=?', (reason[:300], job_id))
+            if block_all:
+                db.execute("INSERT INTO settings(key,value) VALUES('blocked_until',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (until + '|' + reason[:100],))
+        self._transition(job_id, claim_token, ('UPLOADING',), 'QUEUED', 'deferred', retry_at=until, check=check)
+
+    def blocked_until(self):
+        """(until_iso, reason) while claims are blocked by a quota/auth deferral, else None."""
+        with self._connect() as db:
+            row = db.execute("SELECT value FROM settings WHERE key='blocked_until'").fetchone()
+        if not row:
+            return None
+        until, _, reason = row[0].partition('|')
+        return (until, reason) if until > _utc(datetime.now(timezone.utc)) else None
+
+    def reslot(self, job_id, claim_token, new_publish_at, approval_hash):
+        """Requeue a job whose publish time passed before any request, at a new slot with a re-bound digest."""
+        instant = _utc(new_publish_at)
+
+        def check(db, row):
+            if row['youtube_video_id']:
+                raise ValueError('a receipt exists; the job cannot be re-slotted')
+            db.execute('UPDATE jobs SET publish_at_utc=?,approval_hash=?,attempts=MAX(attempts-1,0) WHERE job_id=?', (instant, approval_hash, job_id))
+        self._transition(job_id, claim_token, ('CLAIMED', 'UPLOADING'), 'QUEUED', 'reslotted', check=check)
+
+    def pending_thumbnails(self):
+        with self._connect() as db:
+            rows = db.execute("SELECT job_id FROM jobs WHERE state='SCHEDULED' AND youtube_video_id IS NOT NULL AND thumbnail_state IN ('pending','failed') AND thumbnail_attempts<5 ORDER BY rowid").fetchall()
+        return [row[0] for row in rows]
+
+    def record_thumbnail(self, job_id, ok, error=None):
+        """Record the outcome of the separate thumbnails.set step (never touches the video state)."""
+        with self._connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('UPDATE jobs SET thumbnail_state=?,thumbnail_attempts=thumbnail_attempts+1,last_error=? WHERE job_id=?',
+                       ('done' if ok else 'failed', None if ok else (error or '')[:300], job_id))
+            self._audit(db, job_id, 'thumbnail_done' if ok else 'thumbnail_failed'); db.commit()
+
     def reconcile(self, job_id, outcome, youtube_video_id, note):
         if not note or not note.strip() or outcome not in ('uploaded', 'not_uploaded') or (outcome == 'uploaded' and not youtube_video_id) or (outcome == 'not_uploaded' and youtube_video_id): raise ValueError('outcome, note and uploaded ID required')
         with self._connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM jobs WHERE job_id=?', (job_id,)).fetchone()
             if not row or row['state'] != 'UNCERTAIN': raise ValueError('job is not uncertain')
-            if outcome == 'not_uploaded' and not row['approval_hash']:
+            lane_mirror = job_id.startswith('lane:')  # ledger row of a lane that uploads itself
+            if outcome == 'not_uploaded' and not row['approval_hash'] and not lane_mirror:
                 raise ValueError('legacy job requires reapproval before it can be queued')
             if row['youtube_video_id'] and (outcome != 'uploaded' or row['youtube_video_id'] != youtube_video_id): raise ValueError('receipt conflicts with reconciliation')
-            db.execute('UPDATE jobs SET state=?,youtube_video_id=?,claim_token=NULL,lease_until=NULL,next_attempt=NULL WHERE job_id=?', ('SCHEDULED' if outcome == 'uploaded' else 'QUEUED', youtube_video_id if outcome == 'uploaded' else None, job_id))
+            db.execute('UPDATE jobs SET state=?,youtube_video_id=?,claim_token=NULL,lease_until=NULL,next_attempt=NULL WHERE job_id=?', ('SCHEDULED' if outcome == 'uploaded' else ('CANCELLED' if lane_mirror else 'QUEUED'), youtube_video_id if outcome == 'uploaded' else None, job_id))
             db.execute('INSERT INTO reconciliations VALUES(?,?,?,?)', (job_id, outcome, note, _utc(datetime.now(timezone.utc))))
             self._audit(db, job_id, 'reconciled_' + outcome); db.commit()
 
@@ -276,7 +362,7 @@ class PublishQueue:
             path = Path(row['video_path'])
             report = require_admission(path.parent, path)
             digest = _stream_sha256(path)
-            if report.lane != row['channel'] or (row['video_sha256'] and row['video_sha256'] != digest):
+            if report.lane.casefold() != row['channel'].casefold() or (row['video_sha256'] and row['video_sha256'] != digest):
                 raise ValueError('legacy media or channel mismatch')
             spec = PublishJobSpec(row['channel'], path, digest, row['title'], row['description'], tuple(json.loads(row['tags'])), datetime.fromisoformat(row['publish_at_utc']), approval_digest)
             if globals()['approval_digest'](spec, report) != approval_digest:

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import sqlite3
 from datetime import datetime, timezone
 
 import pytest
@@ -69,8 +70,8 @@ def _make_run(tmp_path, *, review=True):
     )
     digest = hashlib.sha256(master.read_bytes()).hexdigest()
     (tmp_path / "master.mp4").write_bytes(master.read_bytes())
-    qa = QaReport("fixture", "Sideplot", [GateResult(
-        "video", Status.PASS, "passed", {"video_path": str(master), "video_sha256": digest}, True,
+    qa = QaReport("fixture", "sideplot", [GateResult(
+        "video", Status.PASS, "passed", {"video_path": str(tmp_path / "master.mp4"), "video_sha256": digest}, True,
     )], datetime.now(timezone.utc).isoformat())
     qa.write(folder / "qa_report.json")
     work_report = tmp_path / "build_report.json"
@@ -88,7 +89,7 @@ def _make_run(tmp_path, *, review=True):
     }
     (tmp_path / "qa_report.json").write_text(json.dumps(merged), encoding="utf-8")
     from pipeline.qa.gates import require_publishable
-    spec = PublishJobSpec("Sideplot", master, digest, "A Quiet Signal", "A work of fiction.", ("shorts", "Sideplot", "fiction"), datetime.fromisoformat(PUBLISH_AT.replace("Z", "+00:00")), "")
+    spec = PublishJobSpec("Sideplot", tmp_path / "master.mp4", digest, "A Quiet Signal", "A work of fiction.", ("shorts", "Sideplot", "fiction"), datetime.fromisoformat(PUBLISH_AT.replace("Z", "+00:00")), "")
     spec = PublishJobSpec(
         spec.channel, spec.video_path, spec.video_sha256, spec.title,
         spec.description, spec.tags, spec.publish_at_utc,
@@ -116,6 +117,17 @@ def test_copy_same_master_no_second_upload(tmp_path):
     assert second["status"] == "already_completed"
     assert youtube._videos.insert_calls == 1
     assert PublishQueue(db).get(first["job_id"]).state == UploadState.SCHEDULED
+
+
+def test_other_channel_backlog_does_not_block(tmp_path):
+    folder, _, work_report, _ = _make_run(tmp_path)
+    db = tmp_path / "publish.db"
+    PublishQueue(db)
+    with sqlite3.connect(db) as raw:
+        raw.execute("INSERT INTO jobs(job_id,channel,video_path,video_sha256,title,description,tags,publish_at_utc,approval_hash,state) "
+                    "VALUES('old','shorts','x','y','t','d','[]','2000-01-01T00:00:00+00:00','','QUEUED')")
+    assert _schedule(folder, work_report, db, _YouTube())["status"] == "scheduled"
+    assert PublishQueue(db).get("old").state == UploadState.QUEUED
 
 
 def test_thumbnail_failure_preserves_id(tmp_path):

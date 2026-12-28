@@ -47,7 +47,6 @@ _MANIFEST_KEYS = ("schema_version", "lane", "inputs_fingerprint", "status", "sta
 # comes from here. Each lane's own stage tuple must equal its entry (tests/test_run_state_migration.py).
 LANE_STAGE_ORDERS: dict[str, tuple[str, ...]] = {
     "brief": ("brief", "scripts", "audio", "assets", "edit", "render", "package", "qa"),
-    "clipnova": ("fetch", "ingest", "highlights", "commentary", "render", "package", "qa"),
 }
 
 

@@ -63,7 +63,7 @@ def test_visual_offsets_follow_story_order_when_workers_start_in_reverse(tmp_pat
 
 
 def test_post_payoff_cta_is_actionable_held_two_seconds_and_in_safe_geometry(tmp_path):
-    package = _story_package()
+    package = _story_package(branding={"cta_enabled": True})  # the generic sign-off is opt-in now
     scenes, duration = _timeline(package, _two_voices())
     reserved = _reserve_ending(package, scenes, duration, profile=SIDELPLOT_PROFILE)
     assert reserved - duration == pytest.approx(2.0)
@@ -133,12 +133,12 @@ def test_cta_overrides_are_schema_allowed_and_top_level_cta_is_ignored(tmp_path)
 
 
 def test_cta_and_reserve_are_skipped_together_near_the_25s_brief():
-    package = {"scenes": [{"id": "s", "narration": "Long take.", "visual_asset_id": "v", "duration_hint": 23.5}]}
+    package = {"branding": {"cta_enabled": True}, "scenes": [{"id": "s", "narration": "Long take.", "visual_asset_id": "v", "duration_hint": 23.5}]}
     scenes, duration = _timeline(package, [(Path("a.wav"), 23.5)])
     assert _reserve_ending(package, scenes, duration, profile=SIDELPLOT_PROFILE) == duration
     assert _cta_overlay(package, scenes, duration, profile=SIDELPLOT_PROFILE) is None
 
-    fits = {"scenes": [{"id": "s", "narration": "Almost full.", "visual_asset_id": "v", "duration_hint": 22.5}]}
+    fits = {"branding": {"cta_enabled": True}, "scenes": [{"id": "s", "narration": "Almost full.", "visual_asset_id": "v", "duration_hint": 22.5}]}
     fit_scenes, fit_duration = _timeline(fits, [(Path("b.wav"), 22.5)])
     assert _reserve_ending(fits, fit_scenes, fit_duration, profile=SIDELPLOT_PROFILE) == pytest.approx(24.5)
     assert _cta_overlay(fits, fit_scenes, 24.5, profile=SIDELPLOT_PROFILE) is not None
@@ -150,3 +150,55 @@ def test_loops_and_test_renders_skip_both_the_hold_and_the_sign_off():
         scenes, duration = _timeline(package, _two_voices())
         assert _reserve_ending(package, scenes, duration, profile=SIDELPLOT_PROFILE) == duration
         assert _cta_overlay(package, scenes, duration, profile=SIDELPLOT_PROFILE) is None
+
+
+def test_captions_keep_every_script_word_when_the_recognizer_drops_one(tmp_path, monkeypatch):
+    from pipeline import sideplot_runner
+    from pipeline.audio import aligner
+
+    heard = tuple(aligner.AlignedWord(w, i, i + 0.5) for i, w in enumerate("In 1980 the matched".split()))
+    monkeypatch.setattr(aligner, "align_narration", lambda *a, **k: aligner.WordAlignment(heard, 0.9, "faster-whisper", 4.0))
+    audio = tmp_path / "narration.wav"
+    audio.write_bytes(b"x")
+    scenes = [{"narration": "In 1980 the bills matched.", "start": 0.0, "narration_end": 4.0}]
+    words = sideplot_runner._narration_transcript(scenes, audio)["words"]
+    assert [w["text"] for w in words] == "In 1980 the bills matched.".split()
+
+
+def test_captions_keep_a_word_the_recognizer_timed_at_zero_length(tmp_path, monkeypatch):
+    from pipeline import sideplot_runner
+    from pipeline.audio import aligner
+
+    heard = tuple(aligner.AlignedWord(w, i, i + (0 if w == "1983" else 0.5)) for i, w in enumerate("On September 1983".split()))
+    monkeypatch.setattr(aligner, "align_narration", lambda *a, **k: aligner.WordAlignment(heard, 1.0, "faster-whisper", 3.0))
+    audio = tmp_path / "narration.wav"
+    audio.write_bytes(b"x")
+    scenes = [{"narration": "On September 1983.", "start": 0.0, "narration_end": 3.0}]
+    words = sideplot_runner._narration_transcript(scenes, audio)["words"]
+    assert [w["text"] for w in words] == "On September 1983.".split()
+    assert all(w["end"] - w["start"] >= 0.09 for w in words)
+    # every heard word still falls inside a caption slot, which the coverage gate requires
+    assert all(any(w["start"] <= h.start and h.end <= w["end"] for w in words) for h in heard)
+
+
+def test_a_skipped_word_with_no_room_joins_its_neighbour(tmp_path, monkeypatch):
+    from pipeline import sideplot_runner
+    from pipeline.audio import aligner
+
+    heard = (aligner.AlignedWord("the", 0.0, 0.5), aligner.AlignedWord("matched", 0.5, 1.0))
+    monkeypatch.setattr(aligner, "align_narration", lambda *a, **k: aligner.WordAlignment(heard, 0.8, "faster-whisper", 1.0))
+    audio = tmp_path / "narration.wav"
+    audio.write_bytes(b"x")
+    scenes = [{"narration": "the bills matched", "start": 0.0, "narration_end": 1.0}]
+    words = sideplot_runner._narration_transcript(scenes, audio)["words"]
+    assert [(w["text"], w["start"], w["end"]) for w in words] == [("the bills", 0.0, 0.5), ("matched", 0.5, 1.0)]
+
+
+def test_no_caption_stays_up_longer_than_four_seconds():
+    from pipeline.audio.scribe import captions_from_transcript
+
+    words = [("Brazil", 0.0, 0.7), ("nineteen sixty-six", 0.7, 3.0), ("two", 3.0, 3.6), ("dead", 3.6, 4.1)]
+    transcript = {"words": [{"type": "word", "text": t, "start": s, "end": e} for t, s, e in words]}
+    captions, _ = captions_from_transcript(transcript, "Brazil nineteen sixty-six two dead", max_words=4)
+    assert all(end - start <= 4.0 for _, start, end in captions)
+    assert " ".join(text for text, _, _ in captions) == "Brazil nineteen sixty-six two dead"

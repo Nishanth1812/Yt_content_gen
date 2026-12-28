@@ -198,7 +198,7 @@ def test_wrong_lane_manifest_is_rejected_without_overwrite(tmp_path):
     before = (tmp_path / MANIFEST_FILENAME).read_bytes()
 
     with pytest.raises(ValueError):
-        RunState.load_or_create(tmp_path, lane="clipnova", inputs=INPUTS)
+        RunState.load_or_create(tmp_path, lane="brief", inputs=INPUTS)
 
     assert (tmp_path / MANIFEST_FILENAME).read_bytes() == before
 
@@ -622,7 +622,7 @@ def test_peek_legacy_is_read_only_and_refuses_the_wrong_lane(tmp_path):
     assert RunState.peek_legacy(tmp_path, lane="brief") == legacy
     assert sorted(p.name for p in tmp_path.iterdir()) == ["manifest.json"]  # no backup, no state
     with pytest.raises(run_state_module.RunStateError, match="belongs to lane 'brief'"):
-        RunState.peek_legacy(tmp_path, lane="clipnova")
+        RunState.peek_legacy(tmp_path, lane="sideplot")
     assert (tmp_path / "manifest.json").read_bytes() == raw
 
 

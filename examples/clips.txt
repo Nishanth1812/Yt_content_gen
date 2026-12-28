@@ -1,7 +1,0 @@
-# ClipNova manual clip list - one URL (or local file path) per line.
-# Optional: run with no --urls file to auto-fetch trending gaming clips.
-# Blank lines and lines starting with # are ignored.
-
-https://www.youtube.com/watch?v=dQw4w9WgXcQ
-https://clips.twitch.tv/ExampleClip
-C:/path/to/a/local/clip.mp4

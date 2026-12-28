@@ -3,6 +3,9 @@
 This runs only the checked-in JSON-driven composition and never accepts a source
 file, shell command, or final-render operation. It is not an OS/network sandbox;
 do not expose it to the video-editor agent until a restricted worker is available.
+
+Scope note: production rendering stays on FFmpeg. Remotion is not expanded until it
+supports clips, transitions and the brand typography the FFmpeg lanes already ship.
 """
 
 from __future__ import annotations

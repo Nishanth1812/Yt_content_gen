@@ -47,6 +47,7 @@ __all__ = [
     "FRUIT_HUE_WINDOWS",
     "archetype_fruit",
     "check_final_video",
+    "check_lane_neutral",
     "main",
 ]
 
@@ -818,18 +819,23 @@ def _motion_check(frames: list[tuple[float, np.ndarray]], error: str | None) -> 
 # ---------------------------------------------------------------------------
 
 
-def check_final_video(run_dir: str | Path, archetype_name: str, *, video_path: Path | None = None, raise_errors: bool = False) -> dict:
+def check_final_video(run_dir: str | Path, archetype_name: str | None, *, video_path: Path | None = None, raise_errors: bool = False) -> dict:
     """Run the content QA gates over one finished fruit video.
 
     Returns ``{"passed": bool, "checks": [{"name", "passed", "detail"}, ...]}``.
     Every check runs even when an earlier one failed, so a report explains the
     whole story rather than stopping at the first problem.
+
+    ``archetype_name=None`` selects the lane-neutral checks (technical specs,
+    caption fit, motion): no fruit text match and no character colour, so
+    Sideplot can use this gate too.
     """
     run_path = Path(run_dir)
-    fruit = archetype_fruit(archetype_name)
+    neutral = archetype_name is None
+    fruit = None if neutral else archetype_fruit(archetype_name)
     video_path = Path(video_path) if video_path is not None else _find_video(run_path)
 
-    checks: list[dict] = [_text_check(run_path, archetype_name, fruit)]
+    checks: list[dict] = [] if neutral else [_text_check(run_path, archetype_name, fruit)]
 
     probe = _probe_video(video_path) if video_path is not None else None
     checks.append(_technical_check(video_path, probe))
@@ -864,7 +870,7 @@ def check_final_video(run_dir: str | Path, archetype_name: str, *, video_path: P
     # sees a real failure (passed=False) instead of silently passing the video.
     internal_errors: list[str] = []
     for label, factory in (
-        ("character_colour", lambda: _character_colour_check(frames, fruit, sample_error)),
+        *([] if neutral else [("character_colour", lambda: _character_colour_check(frames, fruit, sample_error))]),
         ("caption_fit", lambda: _caption_fit_check(frames, sample_error)),
         ("motion", lambda: _motion_check(frames, sample_error)),
     ):
@@ -893,6 +899,11 @@ def check_final_video(run_dir: str | Path, archetype_name: str, *, video_path: P
         "run_dir": str(run_path),
         "video": str(video_path) if video_path is not None else None,
     }
+
+
+def check_lane_neutral(run_dir: str | Path, *, video_path: Path | None = None, raise_errors: bool = False) -> dict:
+    """Content QA that makes no fruit assumptions (Sideplot)."""
+    return check_final_video(run_dir, None, video_path=video_path, raise_errors=raise_errors)
 
 
 def _freeze_intervals(video_path: Path) -> list[dict]:
@@ -945,8 +956,11 @@ def content_gate(ctx: GateContext) -> GateResult:
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
-    report = check_final_video(ctx.run_dir, ctx.extra.get("archetype_name", ""),
-                               video_path=path, raise_errors=True)
+    # Only the fruit lane (or a caller naming an archetype) gets the fruit text/colour checks.
+    archetype = ctx.extra.get("archetype_name")
+    if archetype is None and ctx.lane == "fruit":
+        archetype = ""
+    report = check_final_video(ctx.run_dir, archetype, video_path=path, raise_errors=True)
     intervals = _freeze_intervals(path)
     def covered(interval):
         cursor = interval["start"]
