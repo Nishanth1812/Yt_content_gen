@@ -20,6 +20,3 @@ def test_output_dir_option_is_not_supported(tmp_path):
     assert result.returncode == 2
     assert 'unrecognized arguments' in result.stderr
     assert not list(tmp_path.iterdir())
-
-def test_windows_baseline_pending():
-    assert 'Windows owner baseline: PENDING' in (ROOT / 'docs/V2_BASELINE_RESULTS.md').read_text()

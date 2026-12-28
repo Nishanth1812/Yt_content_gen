@@ -1,350 +1,160 @@
-# YT Content Generator
+![Sideplot: story videos, from script to schedule](docs/brand/banner.svg)
 
-A production toolkit for generating, validating, rendering and packaging vertical
-short-form video. It contains two independently runnable content lines and a
-shared, measured-audio production core:
+The production pipeline behind the Sideplot channel. It writes, voices, renders,
+checks, packages and schedules vertical short-form video.
 
 | Line | Entry point | Output |
 |---|---|---|
-| **PlotFlicks** (default, surreal mini-stories) | `python run_pipeline.py` | 9:16 Shorts in `Content/Final Videos/<run_id>/` |
-| **Sideplot** (script → Reel) | `python -m pipeline.sideplot --script ...` | Reviewed 1080×1920 Reel/Short |
+| **Roblox stories** | `python roblox/videos/make.py <slug> <step>` | Narrated 9:16 story with cover and post text |
+| **Sideplot** | `python -m pipeline.sideplot --script ...` | Reviewable 1080×1920 Reel or Short from a finished script |
+| **PlotFlicks** | `python run_pipeline.py` | Surreal mini-story Shorts |
 
-All lines are **generate-only by default**: nothing is uploaded unless an
-explicit opt-in path is invoked (for example Sideplot's `--publish` copies files
-to a local upload folder; the backend scheduler is a separate, opt-in module).
+Every line only generates by default. Nothing is uploaded unless you run a
+publishing command.
 
-The export root defaults to `C:/Yt_Videos` on Windows and `~/Yt_Videos` elsewhere; set `YT_OUTPUT_ROOT` to override it. The workspace defaults to `<output root>/Content` and can be overridden with `CONTENT_ROOT`.
+## Requirements
 
-## V2 operator notes
+- Python 3.11
+- FFmpeg and ffprobe on `PATH`
+- [uv](https://docs.astral.sh/uv/)
+- API keys in `.env`, copied from [.env.example](.env.example). Which keys you
+  need depends on the line and options you use.
 
-See [V2 migration and current interface status](docs/V2_MIGRATION.md) before
-migrating a workspace or operating the publish queue. Owner-only release checks
-are listed in [V2_RELEASE_CHECKLIST.md](docs/V2_RELEASE_CHECKLIST.md).
-Run state is managed by `pipeline.run_state` with `schema_version` 2. The
-publish queue uses SQLite; legacy queues import once, and uncertain jobs are
-marked `UNCERTAIN` for owner reconciliation. Owner controls are
-`python -m backend.publish_cli status`, `reconcile`, `pause`, and `resume`.
-The opt-in `render_shot_plan` route has not replaced existing MoviePy/ffmpeg
-paths; cut-over to `render_timeline` is not complete. Run the documented test
-suite with pytest; `YT_OUTPUT_ROOT` selects the export root.
-
----
-
-## Prerequisites and setup
-
-- **Python 3.11+** (`.python-version` pins `3.11`; CI/tested environment is 3.11).
-- **FFmpeg / ffprobe** on `PATH`. They are used throughout audio generation,
-  probing, mixing, rendering and independent verification. They are not on the
-  default `PATH` in this repo's development environment; the project conventions
-  (`AGENTS.md`) document the WinGet FFmpeg `bin` directory used by the scripts.
-- **API keys in `.env`** (see `.env.example`). No key values belong in the repo
-  or in generated media. Which keys are required depends on the line and options:
-  `OPENROUTER_API_KEY` (narration/models), `ELEVENLABS_API_KEY` (Sideplot default
-  voice), `NVIDIA_API_KEY` (measured Sideplot caption word timing),
-  `PEXELS_API_KEY` (stock visuals). Missing optional keys degrade to documented fallbacks.
-
-Install from the committed lockfile with [uv](https://docs.astral.sh/uv/). The
-`test` extra provides pytest and audio analysis dependencies; the `media` extra
-adds local speech synthesis, transcription and voice embedding models.
-
-On Linux, for the lightweight test environment:
-
-```bash
-uv sync --locked --extra test
-uv run --locked python scripts/fetch_fonts.py
-uv run --locked python -m pytest -m "not ffmpeg and not windows and not network"
-```
-
-Install FFmpeg and ffprobe on PATH for media tests, and fetch the project fonts
-using the command above. On Windows, install the full media environment:
+## Setup
 
 ```powershell
 uv sync --locked --extra test --extra media
 uv run --locked python scripts/fetch_fonts.py
 ```
 
-To roll back to the previous dependency configuration, restore `pyproject.toml`
-and `uv.lock` from the revision immediately before this change, then recreate
-the environment from those files. Existing output roots (`YT_OUTPUT_ROOT` and
-`CONTENT_ROOT`) are independent of the installation and need not change.
+Leave out `--extra media` for a lighter install without local speech synthesis,
+transcription and voice models.
 
----
+## Usage
 
-## Project structure
+### Roblox stories
 
-This is a flat package layout (there is **no** `src/` directory):
-
-```text
-Yt_content_gen/
-├── core/                     # Shared configuration, constraints, archetypes, keys
-│   ├── config.py             # PipelineConfig, quality presets, env overrides
-│   ├── api_keys.py
-│   ├── archetypes.py
-│   ├── constraints.py
-│   ├── gemini_client.py
-│   └── model_config.py
-├── pipeline/                 # Generation, audio, render, QA and all content lines
-│   ├── audio/                # Alignment, voice locking, mixdown
-│   ├── render/               # FFmpeg renderer, shot plan
-│   ├── qa/                   # Production QA gates
-│   ├── sideplot*.py          # Sideplot build, planner, media, package, upload, ...
-│   ├── story_engine.py       # Retention-engineered story contract
-│   ├── design_system.py      # Typography tokens, safe areas, ASS captions
-│   ├── surreal_visuals.py    # Procedural beat-aware visual bed
-│   └── ...                   # Assets, metadata, trends, encoding, content QA, etc.
-├── backend/                  # Library modules for scheduling / analytics / upload
-│   ├── scheduler.py
-│   ├── sideplot_youtube_schedule.py
-│   ├── youtube_analytics.py
-│   ├── youtube_uploader.py
-│   └── queue_manager.py
-├── tests/                    # unittest suite (unit + integration + CLI tests)
-├── docs/                     # Durable briefs, audits, plans and research
-│   ├── SIDEPLOT_STYLE.md     # Sideplot creative brief (authoritative)
-│   ├── sideplot-workflow.md  # Sideplot production/CLI/output reference
-│   ├── brief-video-workflow.md
-│   ├── plotflicks-quality-operating-model.md
-│   ├── youtube-analytics.md
-│   └── research/ , superpowers/
-├── scripts/                  # Standalone maintenance/verification utilities
-│   ├── cleanup_output_temp.py
-│   ├── fetch_fonts.py
-│   ├── make_voice_anchor.py
-│   └── verify_full_run.py
-├── examples/                 # Sample scripts, packages and URL lists
-│   ├── sideplot_001.json
-│   ├── video_brief.json
-│   └── scripts/              # e.g. uvb76.txt, fruit_*.txt + overrides
-├── assets/                   # fonts, music, visuals, audio, voice
-├── output/                   # Generated intermediates (e.g. output/temp)
-├── run_pipeline.py           # PlotFlicks / brief CLI
-├── benchmark_pipeline.py     # Read-only run-manifest summary
-├── PIPELINE.md               # Execution model and tuning notes
-├── pyproject.toml
-├── uv.lock
-└── AGENTS.md                 # Operator conventions for this workspace
-```
-
-`backend/` remains a library package used by pipeline, scheduling and analytics
-flows. There is **no** Flask web entrypoint in this repo (no `backend/app.py`).
-
----
-
-## Production architecture: one measured clock
-
-The renderer is built around a single measured timeline. Narration is
-synthesised, force-aligned to word level, and every downstream decision
-(caption timing, shot cuts, SFX hits, music ducking, QA) is derived from that
-alignment rather than estimated from word counts.
-
-```text
-story contract ─► narration ─► forced word alignment ─┬─► caption cards (ASS/libass)
-                                                      ├─► measured shot plan / cuts
-                                                      ├─► SFX + music ducking
-                                                      └─► production QA gates
-```
-
-- `pipeline/audio/aligner.py` — faster-whisper word-level forced alignment.
-- `pipeline/audio/voice_lock.py` — persistent voice anchor + speaker-drift
-  detection. The overhaul record in the docs measured three identical-text
-  calls improving from 0.710 to 0.965 speaker similarity (same-file ceiling
-  0.963).
-- `pipeline/audio/mixdown.py` — two-pass `loudnorm`, sidechain ducking, master mix.
-- `pipeline/design_system.py` — Montserrat karaoke captions, Anton hook cards,
-  YouTube Shorts / Instagram Reels safe areas.
-- `pipeline/render/shot_plan.py`, `pipeline/render/ffmpeg_renderer.py` — measured
-  shot plan and FFmpeg-native vertical renderer.
-- `pipeline/qa/production_qa.py` — objective delivery gates over the finished
-  master: loudness, true peak, A/V delta, caption coverage/overlap, black and
-  frozen frames, static shots, hook timing, banned phrases. Missing inputs are
-  reported as **not measured**, never as a pass.
-
-### Loudness and delivery
-
-The delivered PlotFlicks master targets **−14 LUFS integrated, −1.0 dBTP,
-48 kHz stereo**, produced with a two-pass `loudnorm` (with a dynamic-mode
-fallback). The music bed is ducked under the voice with `sidechaincompress`, and
-the mix uses `amix=...:normalize=0` (the default would make a three-input mix
-about 9.5 dB quiet). Sideplot uses its own documented target
-(`loudnorm=I=-16:TP=-2.0` then `alimiter`) and treats true peaks above −1.0 dBTP
-as a QA failure.
-
-Research and measured results live in `docs/research/` and
-`docs/superpowers/plans/`.
-
----
-
-## Running the lines
-
-### PlotFlicks — surreal mini-stories (default)
+Each story is an entry in `roblox/videos/stories.json` with its own scene file.
+Read the [story playbook](docs/story-playbook.md), then run from `roblox/videos/`:
 
 ```powershell
-python run_pipeline.py
-python run_pipeline.py --candidates 3 --archetype "Unsettling Mystery"
-python run_pipeline.py --resume 20260817_120000_123456
-python run_pipeline.py --content-lane legacy --archetype "Unsettling Mystery"
+python make.py <slug> check                 # hook, length, title and caption rules
+python make.py <slug> voice                 # narration and timing
+python make.py <slug> snap                  # one still per line, as a contact sheet
+python make.py <slug> render                # out/<slug>/<slug>.mp4
+python make.py <slug> cover                 # out/<slug>/cover.jpg
+python make.py <slug> export                # next Video_N folder
+python make.py <slug> qa <Video_N folder>   # then: python -m pipeline.roblox.qa out/<slug>/run
 ```
 
-The default `--content-lane surreal` builds an original animated micro-story
-(one impossible rule, a recurring abstract protagonist, a visual payoff) and
-reuses the measured narration, caption, music, loudness, thumbnail and QA
-stages. `--content-lane legacy` keeps the older trend-driven stock-footage
-categories. Other flags: `--qa-warn` (record QA failures as warnings),
-`--legacy-render` (old MoviePy renderer, for comparison), and
-`--brief <file>` (build one branded video from a JSON brief; see
-`examples/video_brief.json`).
+This line also needs Node.js, `edge-tts` 7.4.x and two local animation kits that
+are not part of this repository (`~/.claude/skills/roblox` and
+`~/claude-animation-skills/kit`).
 
-Each candidate makes one AI call (a batched multi-candidate reply was
-truncated by the provider). Content contracts are validated before any TTS,
-downloads or rendering. The selected story becomes a performance plan with
-delivery, emotion and intensity per beat; segmented Fish narration is measured,
-and the audio timeline is the authority for captions and edit beats. If
-OpenRouter is unavailable the fallback is Edge-TTS; Chatterbox is available only
-when explicitly selected. Viral score is a prioritisation hypothesis, not a
-promise of reach — review the hook, pacing, caption safe area, audio QA and
-first thumbnail frame before publishing.
-
-### Sideplot — finished script to reviewable Reel
+### Sideplot
 
 ```powershell
 python -m pipeline.sideplot --script examples/scripts/uvb76.txt --topic "UVB-76 / The Buzzer"
 python -m pipeline.sideplot --script script.txt --dry-run
 python -m pipeline.sideplot --package examples/sideplot_001.json
-python -m pipeline.sideplot --script script.txt --publish
 ```
 
-Sideplot parses the script into shots, ranks real material from Wikimedia
-Commons, Internet Archive and Pexels, narrates, times cuts to measured narration,
-burns in captions, mixes a restrained bed and effects, renders, and validates the
-result. Plain narration is the expected input; optional `[0:00-0:03]` blocks with
-`VOICE:`, `VISUAL:`, `SFX:`, `TEXT:`, `MOVE:` and `TRANSITION:` refine the plan.
-Narration defaults to calm documentary delivery via ElevenLabs
-(`ELEVENLABS_API_KEY`); Fish Audio through OpenRouter can be selected with
-`voice.provider: "openrouter"` or `SIDEPLOT_TTS_PROVIDER`. By default caption word
-timing comes from NVIDIA Parakeet transcribing `narration.wav` (requires
-`NVIDIA_API_KEY`); a package can supply `captions.word_timing_file`, or
-`--caption-timing narration` uses measured scene spans. An optional
-`sideplot.overrides.json` beside the script can replace footage, music, voice or
-caption settings. A normal run writes a full review folder and saves the
-upload-ready `master.mp4`, `cover.jpg` and `metadata.txt` in the next
-`C:/Yt_Videos/Sideplot/Video_N` folder. The export is local.
+See the [Sideplot workflow](docs/sideplot-workflow.md) for every flag and the
+output layout, and the [channel style guide](docs/SIDEPLOT_STYLE.md) for the
+creative rules.
 
-The complete flag list, output layout, override format and limits are in
-[docs/sideplot-workflow.md](docs/sideplot-workflow.md). The durable creative
-brief for every Sideplot script, edit, cover and metadata item is
-[docs/SIDEPLOT_STYLE.md](docs/SIDEPLOT_STYLE.md).
-
-### Sideplot planning modules
+### PlotFlicks
 
 ```powershell
-python -m pipeline.sideplot_story_workflow --topic "the lighthouse keeper" --genre mystery
-python -m pipeline.sideplot_niche_research --query "submarine sirens" --query "cold war signals"
+python run_pipeline.py
+python run_pipeline.py --candidates 3 --archetype "Unsettling Mystery"
+python run_pipeline.py --resume <run_id>
 ```
 
-- `sideplot_story_workflow` writes a reviewable `script.txt` plus a
-  `story_brief.json` into the Sideplot work area. It is a planning step only —
-  no rendering, synthesis, upload or scheduling. Without `--generate` it uses a
-  deterministic, clearly labelled local template; `--generate` makes a bounded
-  call through the existing free-provider interface. Research and private
-  analytics contribute only aggregate, sanitised cues.
-- `sideplot_niche_research` is a read-only, quota-bounded YouTube Data API v3
-  report over explicitly supplied queries. It writes a public-data JSON report
-  to a user-private local path (default `~/SideplotAnalytics/`), never inside
-  the repository, and contains no keys, tokens or private channel analytics.
+## Publishing
 
----
+**YouTube.** The scheduler uploads one finished `Video_N` folder as a private
+video with a publish time. Without `--execute` it only runs local checks.
 
-## Artifact layout
-
-Each PlotFlicks run gets a unique ID and writes to three workspace
-areas (the manifest is persisted after every stage for resumability):
-
-```text
-Content/
-  Assets/
-    library/{visuals,music,audio/sfx}/
-    cache/audio/
-    runs/<run_id>/
-  Scripts/<run_id>/
-    selected_script.json
-    performance_plan.json
-    candidates.json
-    prompt_snapshot.txt
-  Final Videos/<run_id>/
-    manifest.json
-    *.mp4
-    qa_report.json
-    post_metadata.json
-    *_thumbnail.jpg
+```powershell
+python -m backend.sideplot_youtube_schedule <Video_N folder> --publish-at 2027-01-01T18:30:00+05:30 --work-report <qa_report.json>
+python -m backend.sideplot_youtube_schedule <Video_N folder> --work-report <qa_report.json> --cover --execute
 ```
 
-Sideplot uses `SIDEPLOT_ROOT` for its work, cache, and review folders. It defaults
-to `H:\Personal\Yt videos\Content\Sideplot`. Finished uploads go under
-`C:\Yt_Videos\Sideplot`. See `docs/sideplot-workflow.md` for the layout.
+**Instagram.** Reels are scheduled by hand in Meta Business Suite; see
+[Instagram scheduling](docs/instagram-scheduling.md).
 
----
+**Google sign-in.** Put a Desktop-app OAuth client in
+`backend/client_secrets.json` (never commit it), then sign in once per task:
+
+```powershell
+python -m backend.sideplot_youtube_schedule --auth     # upload token
+python -m backend.youtube_analytics --authorize        # read-only report token
+```
+
+Tokens are stored in your home folder. The app's
+[home page](https://nishanth1812.github.io/Yt_content_gen/) and
+[privacy policy](https://nishanth1812.github.io/Yt_content_gen/privacy.html) are
+served from the `gh-pages` branch.
+
+## Run state and publish queue
+
+Run state is managed by `pipeline.run_state` (`schema_version` 2). The publish
+queue is SQLite, and uploads with an unknown outcome are marked `UNCERTAIN` until
+you reconcile them:
+
+```powershell
+python -m backend.publish_cli status    # also: reconcile, pause, resume
+```
+
+See [publishing recovery](docs/publishing-recovery.md). The `render_shot_plan`
+route is opt-in; the cut-over to `render_timeline` is not complete.
 
 ## Configuration
 
-Configuration is centralised in `core/config.py` (`PipelineConfig`, quality
-presets, content roots). Operational overrides are read from the environment and
-belong in `.env`; see `.env.example` for the supported names. Frequently used
-groups:
+Settings live in `core/config.py` and can be overridden from `.env`.
 
-- **Providers:** `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `GROQ_MODEL`,
-  `PLOTFLICKS_TTS_PROVIDER`, `OPENROUTER_TTS_MODEL`, `PLOTFLICKS_TTS_VOICE`,
-  `ELEVENLABS_API_KEY`, `NVIDIA_API_KEY`, `PEXELS_API_KEY`.
-- **Workspaces:** `CONTENT_ROOT`, `SIDEPLOT_ROOT`, `SIDEPLOT_VIDEOS_DIR`, `SIDEPLOT_SFX_DIR`.
-- **Sideplot tuning:** `SIDEPLOT_WORDS_PER_SECOND`, `SIDEPLOT_MAX_SHOT_SECONDS`,
-  `SIDEPLOT_MAX_SCENES`, `SIDEPLOT_CAPTION_MAX_WORDS`, `SIDEPLOT_VIDEO_CRF`,
-  `SIDEPLOT_SEARCH_PROVIDERS`, `SIDEPLOT_STRICT_QA`.
+| Variable | Sets |
+|---|---|
+| `YT_OUTPUT_ROOT` | Where finished videos are exported (`C:/Yt_Videos` on Windows, `~/Yt_Videos` elsewhere) |
+| `CONTENT_ROOT` | Workspace for runs, assets and scripts (`<output root>/Content`) |
+| `SIDEPLOT_ROOT` | Sideplot work, cache and review folders (`<content root>/Sideplot`) |
 
-The startup check reports only whether each provider is configured and how many
-keys were detected — never key values. Keep `render_workers=1` for CPU-bound
-local rendering; GPU encoding (`h264_nvenc`) is never selected unless explicitly
-enabled and its runtime probe succeeds.
+## Project layout
 
----
-
-## Testing and verification
-
-```powershell
-# Unit / integration suite
-python -m unittest discover -s tests -v
-
-# Syntax smoke check for the main CLI
-python -m py_compile run_pipeline.py
-
-# Read-only summary of existing runs (no API calls, no media changes)
-python benchmark_pipeline.py
-python benchmark_pipeline.py --content-root "H:\Personal\Yt videos\Content"
-
-# Independently re-measure a finished short and build a contact sheet
-.\.venv-impl\Scripts\python.exe scripts\verify_full_run.py <run_dir>
-
-# Maintenance: report / remove stale intermediate audio in output/temp
-.\.venv-impl\Scripts\python.exe scripts\cleanup_output_temp.py
-.\.venv-impl\Scripts\python.exe scripts\cleanup_output_temp.py --delete
+```text
+backend/       Scheduling, upload, publish queue and analytics
+core/          Shared configuration, constraints and archetypes
+intelligence/  Research and planning agents, tools and services
+pipeline/      Generation, audio, rendering and quality checks
+remotion/      Optional Remotion preview renderer
+roblox/        Roblox story builder, stories and scenes
+scripts/       Maintenance and verification utilities
+examples/      Sample scripts and packages
+tests/         pytest suite
+docs/          Guides
 ```
 
-`verify_full_run.py` re-probes the delivered file and re-measures loudness
-independently of the pipeline's own QA report, so the result can be checked
-rather than trusted. `benchmark_pipeline.py` reports stage medians, cache hits,
-valid/invalid manifests and total video bytes.
+Captions, cuts, sound effects and music ducking are all timed from the measured
+narration, not estimated from word counts. [PIPELINE.md](PIPELINE.md) describes
+the execution model and quality gates.
 
----
+## Testing
 
-## Further reading
+```powershell
+python -m pytest -q
+python -m pytest -q -m "not ffmpeg and not windows and not network"   # offline subset
+```
 
-- [PIPELINE.md](PIPELINE.md) — execution model, quality gates and tuning loop.
-- [docs/sideplot-workflow.md](docs/sideplot-workflow.md) — Sideplot CLI, outputs, overrides and limits.
-- [docs/SIDEPLOT_STYLE.md](docs/SIDEPLOT_STYLE.md) — Sideplot channel/creative brief.
-- [docs/plotflicks-quality-operating-model.md](docs/plotflicks-quality-operating-model.md),
-  [docs/brief-video-workflow.md](docs/brief-video-workflow.md),
-  [docs/youtube-analytics.md](docs/youtube-analytics.md) — focused operating notes.
-- `docs/research/` and `docs/superpowers/plans/` — research and the measured
-  2026-10 pipeline-overhaul record.
+CI runs the tests listed in `ci/known_failures.txt` separately.
 
-### Offline CI and media smoke
+## Documentation
 
-Install with `uv sync --locked --extra test`, then run `uv run python -m pytest -q -m "not ffmpeg and not windows and not network" -rs`. The `ffmpeg`, `windows`, and `network` markers identify environment-dependent tests. CI deselects the documented nodes in `ci/known_failures.txt` and runs them separately for visibility. Run `uv run python scripts/smoke_media.py` with ffmpeg and ffprobe on PATH for a disposable synthetic media check.
+- [Pipeline notes](PIPELINE.md)
+- [Story playbook](docs/story-playbook.md)
+- [Sideplot workflow](docs/sideplot-workflow.md) and [agentic mode](docs/sideplot-agentic-mode.md)
+- [Brief video workflow](docs/brief-video-workflow.md)
+- [Quality operating model](docs/plotflicks-quality-operating-model.md)
+- [YouTube analytics](docs/youtube-analytics.md)
+- [Daily operations](docs/DAILY_OPS.md)
+- [Changelog](docs/CHANGELOG.md)

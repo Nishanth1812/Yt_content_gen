@@ -1,8 +1,6 @@
 # Pipeline implementation notes
 
-The v2 migration status, publish recovery commands, and lane integration limits
-are documented in [docs/V2_MIGRATION.md](docs/V2_MIGRATION.md). The owner
-release checklist is [docs/V2_RELEASE_CHECKLIST.md](docs/V2_RELEASE_CHECKLIST.md).
+Publishing and recovery commands are in [publishing recovery](docs/publishing-recovery.md).
 
 ## Execution model
 
@@ -73,7 +71,6 @@ For a read-only summary of existing runs, use:
 
 ```powershell
 python benchmark_pipeline.py
-python benchmark_pipeline.py --content-root "H:\Personal\Yt videos\Content"
 ```
 
 The command reports stage medians, cache hits, valid/invalid manifests, and

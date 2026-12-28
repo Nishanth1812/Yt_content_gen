@@ -32,7 +32,7 @@ Changing the brief or any referenced media requires a new run. Audio is generate
 
 ## Deliverables
 
-Each run is written under `CONTENT_ROOT` (default: `H:\Personal\Yt videos\Content`):
+Each run is written under `CONTENT_ROOT` (default: `<output root>/Content`):
 
 ```text
 Assets/runs/<run_id>/edit/edl.json

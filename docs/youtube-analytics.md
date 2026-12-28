@@ -16,6 +16,8 @@ After the first authorization, run without `--authorize` to refresh the local re
 
 The default output is `~/SideplotAnalytics/youtube_analytics_YYYY-MM-DD.json`, outside the repository; use `--output path.json` to choose another local path. A report is written only after all required reads succeed. It includes accessible videos in the selected channel's uploads playlist and lifetime metrics from the oldest upload through `asOfDate`: views, average view duration, average view percentage, likes, and shares. `engagedViews` is included when the Analytics API accepts that metric; otherwise it is `null`. The report gives the selected channel ID and title, each video's publication date, and age at the report date. `asOfDate` is the requested end date; YouTube reporting can lag, so it does not guarantee that data through that date is complete. Videos have different ages, so use age as context; the report does not rank them or claim that a metric caused performance.
 
+An OAuth app left in "Testing" expires its tokens after seven days; this project's app is published, so a saved token keeps renewing until access is revoked or it goes unused for six months.
+
 Choose the intended Google account and YouTube channel during OAuth. If the account exposes multiple channels, the command stops rather than choosing one silently; rerun with `--channel-id CHANNEL_ID` after checking the channel ID.
 
 To use a different OAuth client or token file, pass `--client-secrets` and `--token`. The scopes are limited to `youtube.readonly` and `yt-analytics.readonly`; no upload, edit, or monetary scope is requested.
