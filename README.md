@@ -6,22 +6,19 @@
   <a href="https://github.com/Nishanth1812/sideplot/actions/workflows/ci.yml"><img src="https://github.com/Nishanth1812/sideplot/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status" height="28"></a>
 </p>
 
-**Sideplot turns a story idea into a scheduled short.** It writes, voices,
-renders, checks, packages and schedules vertical video, so the time goes into
-the story and not into the editing.
+Sideplot writes, voices, renders, checks, packages and schedules short vertical stories with a twist.
 
 ## Watch
 
-| [<img src="docs/brand/showcase/monday-part-1.jpg" width="200" alt="Roblox story, part 1 of 2">](https://www.youtube.com/shorts/KD3vfuxfY_I) | [<img src="docs/brand/showcase/monday-part-2.jpg" width="200" alt="Roblox story, part 2 of 2">](https://www.youtube.com/shorts/Hhy4TLHpnb4) | [<img src="docs/brand/showcase/wrong-room.jpg" width="200" alt="POV: you entered the wrong room">](https://www.youtube.com/shorts/dQqqx8eCPUc) | [<img src="docs/brand/showcase/other-end.jpg" width="200" alt="The voice on the other end">](https://www.youtube.com/shorts/oUi1NKMypz4) |
+| [<img src="docs/brand/showcase/monday-part-1.jpg" width="200" alt="Monday, part 1 cover">](https://www.youtube.com/shorts/KD3vfuxfY_I) | [<img src="docs/brand/showcase/monday-part-2.jpg" width="200" alt="Monday, part 2 cover">](https://www.youtube.com/shorts/Hhy4TLHpnb4) | [<img src="docs/brand/showcase/wrong-room.jpg" width="200" alt="The wrong room cover">](https://www.youtube.com/shorts/dQqqx8eCPUc) | [<img src="docs/brand/showcase/other-end.jpg" width="200" alt="The other end cover">](https://www.youtube.com/shorts/oUi1NKMypz4) |
 |:---:|:---:|:---:|:---:|
 | **Monday**, part 1 | **Monday**, part 2 | **The wrong room** | **The other end** |
 
 ## How a video gets made
 
-![Script, voice, render, check, schedule](docs/brand/pipeline.svg)
+![How a video gets made: Script, Voice, Render, Check (a failure stops it here), and Schedule](docs/brand/pipeline.svg)
 
-Captions, cuts, sound effects and music ducking are all timed from the measured
-narration, never estimated from word counts.
+Captions, cuts, sound effects and music ducking are timed from the measured narration rather than estimated from word counts, and a failed quality check stops the video before scheduling.
 
 ## Quick start
 
@@ -191,4 +188,7 @@ CI runs the tests listed in `tests/known_failures.txt` separately.
 | [Brief video workflow](docs/brief-video-workflow.md) | [Changelog](docs/CHANGELOG.md) |
 | [Quality operating model](docs/plotflicks-quality-operating-model.md) | [Brand guide](docs/brand/README.md) |
 
-<p align="center"><img src="docs/brand/logo.svg" width="56" alt="Sideplot logo"><br><i>Every story has a side plot.</i></p>
+<p align="center">
+  <img src="docs/brand/logo.svg" width="52" alt="Sideplot mark"><br>
+  <em>Every story has a side plot.</em>
+</p>
