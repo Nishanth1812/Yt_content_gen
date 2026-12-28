@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://www.youtube.com/channel/UCVNwqFSbPsk8uv2KEraspIQ"><img src="https://img.shields.io/badge/Watch_on-YouTube-F5C542?style=for-the-badge&logo=youtube&logoColor=white&labelColor=121A2B" alt="Watch on YouTube"></a>
   <a href="https://www.instagram.com/siedplot/"><img src="https://img.shields.io/badge/Follow_on-Instagram-F5C542?style=for-the-badge&logo=instagram&logoColor=white&labelColor=121A2B" alt="Follow on Instagram"></a>
-  <a href="https://github.com/Nishanth1812/Yt_content_gen/actions/workflows/ci.yml"><img src="https://github.com/Nishanth1812/Yt_content_gen/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status" height="28"></a>
+  <a href="https://github.com/Nishanth1812/sideplot/actions/workflows/ci.yml"><img src="https://github.com/Nishanth1812/sideplot/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status" height="28"></a>
 </p>
 
 **Sideplot turns a story idea into a scheduled short.** It writes, voices,
@@ -111,7 +111,7 @@ python -m backend.sideplot_youtube_schedule <Video_N folder> --work-report <qa_r
 [Instagram scheduling](docs/instagram-scheduling.md).
 
 **Google sign-in.** Put a Desktop-app OAuth client in
-`backend/client_secrets.json` (never commit it), then sign in once per task:
+`src/backend/client_secrets.json` (never commit it), then sign in once per task:
 
 ```powershell
 python -m backend.sideplot_youtube_schedule --auth     # upload token
@@ -119,8 +119,8 @@ python -m backend.youtube_analytics --authorize        # read-only report token
 ```
 
 Tokens are stored in your home folder. The app's
-[home page](https://nishanth1812.github.io/Yt_content_gen/) and
-[privacy policy](https://nishanth1812.github.io/Yt_content_gen/privacy.html) are
+[home page](https://nishanth1812.github.io/sideplot/) and
+[privacy policy](https://nishanth1812.github.io/sideplot/privacy.html) are
 served from the `gh-pages` branch.
 
 </details>
@@ -144,7 +144,7 @@ route is opt-in; the cut-over to `render_timeline` is not complete.
 <details>
 <summary><b>Configuration</b></summary>
 
-Settings live in `core/config.py` and can be overridden from `.env`.
+Settings live in `src/core/config.py` and can be overridden from `.env`.
 
 | Variable | Sets |
 |---|---|
@@ -157,16 +157,18 @@ Settings live in `core/config.py` and can be overridden from `.env`.
 ## Project layout
 
 ```text
-backend/       Scheduling, upload, publish queue and analytics
-core/          Shared configuration, constraints and archetypes
-intelligence/  Research and planning agents, tools and services
-pipeline/      Generation, audio, rendering and quality checks
-remotion/      Optional Remotion preview renderer
-roblox/        Roblox story builder, stories and scenes
-scripts/       Maintenance and verification utilities
-examples/      Sample scripts and packages
-tests/         pytest suite
-docs/          Guides and brand artwork
+src/
+  backend/       Scheduling, upload, publish queue and analytics
+  core/          Shared configuration, constraints and archetypes
+  intelligence/  Research and planning agents, tools and services
+  pipeline/      Generation, audio, rendering and quality checks
+roblox/          Roblox story builder, stories and scenes
+remotion/        Optional Remotion preview renderer
+scripts/         Maintenance and verification utilities
+examples/        Sample scripts and packages
+tests/           pytest suite
+docs/            Guides and brand artwork
+run_pipeline.py  PlotFlicks entry point
 ```
 
 ## Testing
@@ -176,7 +178,7 @@ python -m pytest -q
 python -m pytest -q -m "not ffmpeg and not windows and not network"   # offline subset
 ```
 
-CI runs the tests listed in `ci/known_failures.txt` separately.
+CI runs the tests listed in `tests/known_failures.txt` separately.
 
 ## Read more
 

@@ -218,7 +218,7 @@ def ensure_fonts(auto_fetch: bool = True) -> dict[str, Path]:
     degrades to the system fallback chain.
     """
     global _FONT_FETCH_ATTEMPTED
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[2]
     font_dir = root / "assets" / "fonts"
     required = {
         "caption": font_dir / "Montserrat-ExtraBold.ttf",

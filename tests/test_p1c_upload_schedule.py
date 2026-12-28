@@ -68,7 +68,7 @@ def upload_paths(monkeypatch, tmp_path):
     monkeypatch.setattr(uploader, 'build', lambda *a, **k: service)
     monkeypatch.setattr(uploader, 'MediaFileUpload', lambda *a, **k: None)
     monkeypatch.setattr(uploader, '__file__', str(tmp_path / 'uploader.py'))
-    tree = ast.parse((Path(__file__).parents[1] / 'backend/youtube_uploader.py').read_text())
+    tree = ast.parse((Path(__file__).parents[1] / 'src/backend/youtube_uploader.py').read_text())
     template = next(n.value.value for n in tree.body if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str) and 'REAL YOUTUBE UPLOAD' in n.value.value)
     ns = {}
     exec(template.split('REAL YOUTUBE UPLOAD IMPLEMENTATION TEMPLATE:', 1)[1], ns)

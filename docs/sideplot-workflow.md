@@ -197,7 +197,7 @@ duplicated, and every asset exists. `cut_review.jpg` and the honest
 recommendation list are what a person reviews before publishing; the pipeline
 cannot judge whether the footage is the truth of the claim.
 
-The shared production-QA gate (`pipeline/qa/production_qa.py`) also runs over the
+The shared production-QA gate (`src/pipeline/qa/production_qa.py`) also runs over the
 delivered master and is recorded under `production_qa` in `qa_report.json`. Its
 objective failures (caption overlap/duration, frozen/black frames, pacing,
 loudness peak, banned phrases) are surfaced as warnings by default; set
@@ -277,7 +277,7 @@ records the source, frame time and text in `build_report.json` under `cover`.
 
 ## Configuration
 
-`core/config.py` holds the `SideplotProfile` used for planning, captions,
+`src/core/config.py` holds the `SideplotProfile` used for planning, captions,
 encoding and sound levels, and reads a few operational overrides from the
 environment: `SIDEPLOT_WORDS_PER_SECOND`, `SIDEPLOT_MAX_SHOT_SECONDS`,
 `SIDEPLOT_MAX_SCENES`, `SIDEPLOT_CAPTION_MAX_WORDS`, `SIDEPLOT_VIDEO_CRF`,

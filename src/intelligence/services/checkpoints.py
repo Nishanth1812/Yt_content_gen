@@ -1,7 +1,7 @@
 """JSON/artifact-backed run state with validated transitions, leases and resume.
 
-Mirrors the manifest-per-stage pattern in ``pipeline/artifacts.py`` and the
-locked-state pattern in ``backend/queue_manager.py``; it does not modify either.
+Mirrors the manifest-per-stage pattern in ``src/pipeline/artifacts.py`` and the
+locked-state pattern in ``src/backend/queue_manager.py``; it does not modify either.
 """
 
 from __future__ import annotations

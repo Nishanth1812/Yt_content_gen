@@ -276,7 +276,7 @@ def render(slug):
 
 
 def metadata(meta):
-    """Copy-ready text in the headings backend/sideplot_youtube_schedule.py reads."""
+    """Copy-ready text in the headings src/backend/sideplot_youtube_schedule.py reads."""
     tags = meta["hashtags"].replace("#", "").replace(" ", ", ")
     body = f"{meta['hook']}\n{meta['question']} 👇"
     return (f"YOUTUBE SHORTS\n==============\nTITLE\n=====\n{meta['title']}\n"
@@ -364,7 +364,7 @@ if __name__ == "__main__":
     elif sys.argv[2] == "snap":
         snap(sys.argv[1], [float(x) for x in sys.argv[3].split(",")] if len(sys.argv) > 3 else None)
     elif sys.argv[2] == "qa":
-        sys.path.insert(0, str(HERE.parents[1]))
+        sys.path.insert(0, str(HERE.parents[1] / "src"))
         qa_run(sys.argv[1], sys.argv[3])
     elif sys.argv[2] == "export":
         export(sys.argv[1])

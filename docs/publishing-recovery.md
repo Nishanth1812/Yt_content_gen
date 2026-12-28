@@ -2,14 +2,14 @@
 
 The owner CLI controls the same SQLite queue used by the publisher worker. Use
 `--db` when the worker is configured with a non-default database; the default
-is `backend/queue_state.sqlite3`, and `YT_PUBLISH_DB` can set that path. Every
+is `src/backend/queue_state.sqlite3`, and `YT_PUBLISH_DB` can set that path. Every
 lane (V2 worker, Sideplot, the daily run) uses this one database, so
 `pause` stops all of them; see [DAILY_OPS.md](DAILY_OPS.md).
 
 ```sh
-python -m backend.publish_cli --db backend/queue_state.sqlite3 status
-python -m backend.publish_cli --db backend/queue_state.sqlite3 pause
-python -m backend.publish_cli --db backend/queue_state.sqlite3 resume
+python -m backend.publish_cli --db src/backend/queue_state.sqlite3 status
+python -m backend.publish_cli --db src/backend/queue_state.sqlite3 pause
+python -m backend.publish_cli --db src/backend/queue_state.sqlite3 resume
 ```
 
 `pause` is durable across processes. Pause before maintenance or recovery and
@@ -32,8 +32,8 @@ upload. The queue does not retry it automatically. Before reconciling:
    ID is required. For a confirmed absence, provide no ID.
 
 ```sh
-python -m backend.publish_cli --db backend/queue_state.sqlite3 status
-python -m backend.publish_cli --db backend/queue_state.sqlite3 reconcile JOB_ID \
+python -m backend.publish_cli --db src/backend/queue_state.sqlite3 status
+python -m backend.publish_cli --db src/backend/queue_state.sqlite3 reconcile JOB_ID \
   --outcome uploaded --youtube-video-id YOUTUBE_ID \
   --note "Verified in YouTube Studio: private, scheduled for the expected UTC time"
 ```
@@ -45,7 +45,7 @@ privacy and schedule against the job shown by `status`. For a confirmed absence,
 queue is resumed:
 
 ```sh
-python -m backend.publish_cli --db backend/queue_state.sqlite3 reconcile JOB_ID \
+python -m backend.publish_cli --db src/backend/queue_state.sqlite3 reconcile JOB_ID \
   --outcome not_uploaded --note "Searched the authorized channel; no matching upload found"
 ```
 

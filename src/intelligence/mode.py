@@ -1,7 +1,7 @@
 """Explicit opt-in mode dispatch for the additive Sideplot 2.0 workflow.
 
 The legacy pipeline is the fail-safe default. No flag in this module alters
-``run_pipeline.py`` or ``pipeline/sideplot.py``; it is consumed only by the new
+``run_pipeline.py`` or ``src/pipeline/sideplot.py``; it is consumed only by the new
 workflow (``intelligence.workflows.foundation``).
 """
 

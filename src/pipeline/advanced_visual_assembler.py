@@ -2358,7 +2358,7 @@ def get_scary_frame() -> Optional[np.ndarray]:
         
     try:
         # Find a horror video
-        assets_dir = Path(__file__).resolve().parents[1] / "assets" / "visuals"
+        assets_dir = Path(__file__).resolve().parents[2] / "assets" / "visuals"
         horror_videos = list(assets_dir.glob("*zombie*.mp4")) + list(assets_dir.glob("*clown*.mp4")) + list(assets_dir.glob("*horror*.mp4"))
         
         if not horror_videos:

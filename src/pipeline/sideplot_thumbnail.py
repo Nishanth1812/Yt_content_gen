@@ -349,7 +349,7 @@ def _wrap(text: str, limit: int) -> list[str]:
 def _font(size: int) -> Any:
     from PIL import ImageFont
 
-    bundled = Path(__file__).resolve().parents[1] / "assets" / "fonts" / "Montserrat-ExtraBold.ttf"
+    bundled = Path(__file__).resolve().parents[2] / "assets" / "fonts" / "Montserrat-ExtraBold.ttf"
     for candidate in (str(bundled), "C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/arial.ttf"):
         if Path(candidate).exists():
             try:

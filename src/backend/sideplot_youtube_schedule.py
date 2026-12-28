@@ -62,18 +62,18 @@ Usage::
 
     # Dry run: local checks only, prints what would happen. Nothing is uploaded.
     # --publish-at may be omitted: the tool then claims the next free 18:30 IST slot.
-    python backend/sideplot_youtube_schedule.py "C:/Yt_Videos/Sideplot/Video_19" \\
+    python src/backend/sideplot_youtube_schedule.py "C:/Yt_Videos/Sideplot/Video_19" \\
         --work-report "path/to/build_report.json"
 
     # One-time authorization for the schedule token (scopes: upload + readonly):
-    python backend/sideplot_youtube_schedule.py --auth
+    python src/backend/sideplot_youtube_schedule.py --auth
 
     # Actually schedule on an explicit 18:30 +05:30 slot (private, auto-publishes):
-    python backend/sideplot_youtube_schedule.py Video_19 --videos-root "C:/Yt_Videos/Sideplot" \\
+    python src/backend/sideplot_youtube_schedule.py Video_19 --videos-root "C:/Yt_Videos/Sideplot" \\
         --publish-at 2026-11-21T18:30:00+05:30 --work-report build_report.json --execute
 
     # After an uncertain upload has been verified/recovered manually:
-    python backend/sideplot_youtube_schedule.py Video_19 --videos-root ... --clear-uncertain
+    python src/backend/sideplot_youtube_schedule.py Video_19 --videos-root ... --clear-uncertain
 """
 
 from __future__ import annotations
@@ -799,7 +799,7 @@ def build_youtube_service(token_file: Path):
     if not token_file.is_file():
         raise ScheduleError(
             f"schedule token not found: {token_file}. Create it once with: "
-            "python backend/sideplot_youtube_schedule.py --auth"
+            "python src/backend/sideplot_youtube_schedule.py --auth"
         )
     try:
         creds = Credentials.from_authorized_user_file(str(token_file), list(SCOPES))
@@ -812,7 +812,7 @@ def build_youtube_service(token_file: Path):
         except Exception as exc:
             raise ScheduleError(
                 f"schedule token at {token_file} is expired and could not be refreshed; "
-                "re-authorize with: python backend/sideplot_youtube_schedule.py --auth"
+                "re-authorize with: python src/backend/sideplot_youtube_schedule.py --auth"
             ) from exc
         try:
             _write_credentials_file(token_file, creds)
@@ -824,7 +824,7 @@ def build_youtube_service(token_file: Path):
     if not creds.valid:
         raise ScheduleError(
             f"schedule token at {token_file} is not valid; "
-            "re-authorize with: python backend/sideplot_youtube_schedule.py --auth"
+            "re-authorize with: python src/backend/sideplot_youtube_schedule.py --auth"
         )
     return build("youtube", "v3", credentials=creds, cache_discovery=False)
 

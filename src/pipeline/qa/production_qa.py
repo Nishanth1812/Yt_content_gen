@@ -2,8 +2,8 @@
 
 One module that measures the rendered artifact once the render is finished
 and fails the build with a named reason when a gate breaks. It replaces the
-scattered parts of the old QA lane (`pipeline/content_qa.py` returns
-hard-coded "passed" strings for most checks and `pipeline/visual_quality.py`
+scattered parts of the old QA lane (`src/pipeline/content_qa.py` returns
+hard-coded "passed" strings for most checks and `src/pipeline/visual_quality.py`
 is never called) and adds the gates that never existed: integrated loudness,
 true peak, audio/video sync, black and frozen frames, caption safety and
 content policy.

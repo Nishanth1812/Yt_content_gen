@@ -782,7 +782,7 @@ def _stage_fonts(workdir: Path) -> bool:
     handed over with ``fontsdir=.``. Returns True when at least one face was
     staged.
     """
-    source_dir = Path(__file__).resolve().parents[2] / "assets" / "fonts"
+    source_dir = Path(__file__).resolve().parents[3] / "assets" / "fonts"
     if not source_dir.is_dir():
         return False
     staged = False

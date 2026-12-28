@@ -32,7 +32,7 @@ TEXT_FIELDS = ("title", "premise", "hook")
 DEFAULT_THRESHOLD = 0.6
 SHINGLE_SIZE = 2
 _STOPWORDS = frozenset("a an the and or of to in on at is it this that for with you your".split())
-_REPO_ROOT = Path(__file__).resolve().parents[1]
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def default_path() -> Path:

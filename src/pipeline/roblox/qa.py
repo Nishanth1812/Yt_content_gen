@@ -4,7 +4,7 @@ usage: python -m pipeline.roblox.qa <run_dir> --waive GATE [--waive GATE ...]
 
 The gates were tuned for the noir format. A waiver must be named by the operator, is written
 into the report, and can never cover the claims ledger, rights or black/frozen frames.
-The printed --waive-gate flags are what backend/sideplot_youtube_schedule.py needs.
+The printed --waive-gate flags are what src/backend/sideplot_youtube_schedule.py needs.
 """
 
 from __future__ import annotations

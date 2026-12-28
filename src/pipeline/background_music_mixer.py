@@ -34,7 +34,7 @@ class BackgroundMusicMixer:
     """Mixes voiceover with either local music or a generated cinematic bed."""
 
     def __init__(self, music_dir: Optional[Path] = None):
-        self.music_dir = music_dir or Path(__file__).parent.parent / "assets" / "music"
+        self.music_dir = music_dir or Path(__file__).parent.parent.parent / "assets" / "music"
         self.music_tracks = self._scan_music_library()
 
     def _ffmpeg_available(self) -> bool:

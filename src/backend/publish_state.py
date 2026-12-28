@@ -1,9 +1,9 @@
 """Single publish state: one SQLite queue for every lane, legacy files imported once.
 
 ``default_publish_db()`` is the only place that decides the database path
-(``YT_PUBLISH_DB`` or ``backend/queue_state.sqlite3``). Slot occupancy, runway
+(``YT_PUBLISH_DB`` or ``src/backend/queue_state.sqlite3``). Slot occupancy, runway
 and pause state are all read from that database. Legacy JSON state files
-(``backend/queue_state.json`` and the per-lane ``~/.*_youtube_schedule_state.json``)
+(``src/backend/queue_state.json`` and the per-lane ``~/.*_youtube_schedule_state.json``)
 and the old ``~/.publish_queue.sqlite3`` are treated as read-only inputs: they
 are imported idempotently (INSERT OR IGNORE, never overwritten, never deleted),
 so nothing scheduled is lost or booked twice.

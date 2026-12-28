@@ -24,7 +24,7 @@ jobs:
       - name: Offline suite
         shell: bash
         run: |
-          mapfile -t known < <(sed '/^#/d; /^$/d' ci/known_failures.txt)
+          mapfile -t known < <(sed '/^#/d; /^$/d' tests/known_failures.txt)
           args=()
           for node in "${known[@]}"; do args+=("--deselect=$node"); done
           uv run python -m pytest -q -m "not ffmpeg and not windows and not network" -rs "${args[@]}"
@@ -33,7 +33,7 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
-          mapfile -t known < <(sed '/^#/d; /^$/d' ci/known_failures.txt)
+          mapfile -t known < <(sed '/^#/d; /^$/d' tests/known_failures.txt)
           set -o pipefail
           uv run python -m pytest -q -rs "${known[@]}" 2>&1 | tee known-failures.log
       - uses: actions/upload-artifact@v4

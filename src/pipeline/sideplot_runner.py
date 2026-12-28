@@ -1841,7 +1841,7 @@ def _shared_qa_gate(production_qa: dict[str, Any], master: Path, *, strict: bool
 class _SideplotQaReport(QaReport):
     """The admission QaReport plus the legacy summary keys the scheduler reads.
 
-    ``backend/sideplot_youtube_schedule.py`` reads ``status``, ``summary``,
+    ``src/backend/sideplot_youtube_schedule.py`` reads ``status``, ``summary``,
     ``production_qa`` and ``master_sha256`` from this file. ``QaReport.load``
     ignores extra keys, so admission and the scheduler both see what they expect.
     """
@@ -2462,7 +2462,7 @@ def run_sideplot(
                 video_inputs += ["-loop", "1", "-framerate", "30", "-i", logo]
                 position = package["branding"].get("logo_position", "top_left")
                 x, y = ("w-overlay_w-80", "h-overlay_h-300") if position == "bottom_right" else ("80", "140")
-            fonts_dir = Path(__file__).resolve().parents[1] / "assets" / "fonts"
+            fonts_dir = Path(__file__).resolve().parents[2] / "assets" / "fonts"
             subtitles = (f"ass='{sub_path}'" + (f":fontsdir='{_filter_path(fonts_dir)}'" if fonts_dir.is_dir() else "")
                          if captions or overlays else "null") + "," + _BT709_FILTER
             if logo:

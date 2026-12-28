@@ -21,4 +21,4 @@ def test_documented_python_modules_exist_and_flags_are_supported():
         for module in re.findall(r'python -m ([\w.]+)', content):
             if module in {'pytest', 'unittest', 'py_compile'}:
                 continue  # Standard test runners, not project modules.
-            assert (ROOT / (module.replace('.', '/') + '.py')).is_file() or (ROOT / module.replace('.', '/') / '__main__.py').is_file(), f'{path.name}: python -m {module}'
+            assert any((base / (module.replace('.', '/') + '.py')).is_file() or (base / module.replace('.', '/') / '__main__.py').is_file() for base in (ROOT, ROOT / 'src')), f'{path.name}: python -m {module}'

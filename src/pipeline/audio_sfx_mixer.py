@@ -110,7 +110,7 @@ class AudioSFXMixer:
         if sfx_dir:
             self.sfx_dir = Path(sfx_dir)
         else:
-            self.sfx_dir = Path(__file__).parent.parent / "assets" / "audio" / "sfx"
+            self.sfx_dir = Path(__file__).parent.parent.parent / "assets" / "audio" / "sfx"
         
         self.sfx_available = self._check_sfx_available()
 
@@ -424,7 +424,7 @@ def generate_placeholder_sfx(sfx_dir: str = None):
     In production, replace these with actual sound effects.
     """
     if sfx_dir is None:
-        sfx_dir = Path(__file__).parent.parent / "assets" / "audio" / "sfx"
+        sfx_dir = Path(__file__).parent.parent.parent / "assets" / "audio" / "sfx"
     
     sfx_path = Path(sfx_dir)
     sfx_path.mkdir(parents=True, exist_ok=True)

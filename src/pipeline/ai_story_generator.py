@@ -25,7 +25,7 @@ _story_cache: dict[tuple[str, int, int, str, str], tuple[str, float]] = {}
 _CACHE_TTL: int = 86400
 
 # Disk cache file for cross-run persistence
-_CACHE_DIR: Path = Path(__file__).parent.parent / "output" / "cache"
+_CACHE_DIR: Path = Path(__file__).parent.parent.parent / "output" / "cache"
 _CACHE_FILE: Path = _CACHE_DIR / "story_cache.json"
 
 
@@ -71,7 +71,7 @@ def _trending_hash(trending_topics: Optional[list[str]]) -> str:
     return hashlib.sha1(joined.encode("utf-8")).hexdigest()[:12]
 
 
-load_dotenv(dotenv_path=Path(__file__).parent.parent / '.env')
+load_dotenv(dotenv_path=Path(__file__).parent.parent.parent / '.env')
 _load_story_cache()
 
 from core.constraints import ContentConstraints, fruit_coherence_issue
@@ -89,7 +89,7 @@ from core.model_config import (
     GROQ_MODEL,
 )
 
-load_dotenv(dotenv_path=Path(__file__).parent.parent / '.env')
+load_dotenv(dotenv_path=Path(__file__).parent.parent.parent / '.env')
 
 # --- GROQ rate limiting ---
 _last_groq_call_time: float = 0.0

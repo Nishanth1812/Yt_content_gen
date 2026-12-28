@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_missing_ffmpeg_skips_marked_test(pytester):
-    pytester.makeconftest((ROOT / "conftest.py").read_text() + '\nshutil.which = lambda name: None\n')
+    pytester.makeconftest((ROOT / "tests" / "conftest.py").read_text() + '\nshutil.which = lambda name: None\n')
     pytester.makepyfile('import pytest\n@pytest.mark.ffmpeg\ndef test_media():\n    assert False\n')
     result = pytester.runpytest_subprocess('-q', '-rs')
     result.assert_outcomes(skipped=1)
@@ -21,14 +21,14 @@ def test_network_marker_is_deselected(pytester):
 
 
 def test_available_ffmpeg_and_unmarked_test_run(pytester):
-    pytester.makeconftest((ROOT / "conftest.py").read_text() + "\nshutil.which = lambda name: '/usr/bin/ffmpeg'\n")
+    pytester.makeconftest((ROOT / "tests" / "conftest.py").read_text() + "\nshutil.which = lambda name: '/usr/bin/ffmpeg'\n")
     pytester.makepyfile("import pytest\n@pytest.mark.ffmpeg\ndef test_media(): pass\ndef test_plain(): pass\n")
     result = pytester.runpytest_subprocess('-q')
     result.assert_outcomes(passed=2)
 
 
 def test_unmarked_test_runs_without_ffmpeg(pytester):
-    pytester.makeconftest((ROOT / "conftest.py").read_text() + "\nshutil.which = lambda name: None\n")
+    pytester.makeconftest((ROOT / "tests" / "conftest.py").read_text() + "\nshutil.which = lambda name: None\n")
     pytester.makepyfile("def test_plain(): pass\n")
     result = pytester.runpytest_subprocess('-q')
     result.assert_outcomes(passed=1)

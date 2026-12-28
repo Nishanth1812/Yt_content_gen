@@ -56,7 +56,7 @@ ALLOWED_ORDERS = frozenset({"relevance", "date", "rating", "title", "viewCount",
 READONLY_SCOPE = "https://www.googleapis.com/auth/youtube.readonly"
 DEFAULT_TOKEN_PATH = Path.home() / ".sideplot_brand_analytics_token.json"
 DEFAULT_OUTPUT_DIR = Path.home() / "SideplotAnalytics"
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _ISO_DURATION = re.compile(r"^P(?!.*[YWRD])T(?:([0-9]+)H)?(?:([0-9]+)M)?(?:([0-9]+)S)?$")
 _SEARCH_COST_NOTE = "each search.list call costs 100 quota units; videos.list costs 1 unit per batch of <=50 ids"
@@ -572,7 +572,7 @@ def build_service(token_path: Path | str | None = None):
         credentials.refresh(Request())
     if not (credentials and credentials.valid):
         raise RuntimeError(
-            f"No valid read-only token at {token}. Run `python backend/youtube_analytics.py --authorize` first."
+            f"No valid read-only token at {token}. Run `python src/backend/youtube_analytics.py --authorize` first."
         )
     return build("youtube", "v3", credentials=credentials, cache_discovery=False)
 

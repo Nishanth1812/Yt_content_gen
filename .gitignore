@@ -254,15 +254,15 @@ config.json
 *.secrets.json
 
 # Backend state and queue files
-backend/queue_state.json
-backend/queue_state.*.json
-backend/*.db
+src/backend/queue_state.json
+src/backend/queue_state.*.json
+src/backend/*.db
 *.sqlite3
 *.sqlite3-*
 *.sqlite3.bak
-backend/backups/
+src/backend/backups/
 output/daily/
-backend/upload_logs/
+src/backend/upload_logs/
 
 # Debug and temporary files
 debug_*.py
@@ -278,5 +278,5 @@ roblox/videos/out/
 roblox/spike/runs/
 roblox/spike/*.wav
 *.rbxlx.lock
-backend/*.lock
-backend/queue_state.json.bak
+src/backend/*.lock
+src/backend/queue_state.json.bak

@@ -1,7 +1,7 @@
 # Sideplot 2.0 foundation — operator note
 
 `SIDEPLOT_MODE` controls only the additive Phase 1 foundation in
-`intelligence/workflows/foundation.py`. It does **not** change the existing
+`src/intelligence/workflows/foundation.py`. It does **not** change the existing
 Sideplot generation, rendering, scheduling or publishing path.
 
 - `SIDEPLOT_MODE=legacy` (default, also the fallback for any missing or

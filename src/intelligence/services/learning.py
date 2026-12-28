@@ -162,7 +162,7 @@ def propose_learnings(
 
 def _learnings_path(path: str | Path | None) -> Path:
     configured = os.environ.get("LEARNINGS_PATH", "").strip()
-    return Path(path or configured or Path(__file__).resolve().parents[2] / "output" / "state" / "learnings.json")
+    return Path(path or configured or Path(__file__).resolve().parents[3] / "output" / "state" / "learnings.json")
 
 
 def _stored(path: Path) -> list[dict]:

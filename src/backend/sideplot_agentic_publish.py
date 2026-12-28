@@ -171,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expect-channel-id", default=None, help="expected Brand channel id (passed through)")
     parser.add_argument("--category-id", default=DEFAULT_CATEGORY_ID, help="YouTube category id (passed through)")
     parser.add_argument("--state-file", type=Path, default=DEFAULT_STATE_PATH, help="durable state file (owned by the scheduler)")
-    parser.add_argument("--queue-db", type=Path, default=None, help="shared publish queue (default: YT_PUBLISH_DB or backend/queue_state.sqlite3)")
+    parser.add_argument("--queue-db", type=Path, default=None, help="shared publish queue (default: YT_PUBLISH_DB or src/backend/queue_state.sqlite3)")
     parser.add_argument("--token-file", type=Path, default=DEFAULT_TOKEN_PATH, help="schedule token file (used only when executing)")
     parser.add_argument("--videos-root", type=Path, default=None, help="root used to resolve a bare Video_N folder name")
     args = parser.parse_args(argv)

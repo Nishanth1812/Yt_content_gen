@@ -93,7 +93,7 @@ _FFMPEG_FALLBACK = (
     r"\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe"
     r"\ffmpeg-7.1.1-full_build\bin\ffmpeg.exe"
 )
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 _ANCHOR_CANDIDATES = ("voice_anchor.wav", "voice_anchor.mp3", "voice_anchor.m4a")
 _ANCHOR_ENV_VAR = "PLOTFLICKS_VOICE_ANCHOR"
 

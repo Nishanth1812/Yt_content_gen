@@ -81,7 +81,7 @@ def _child_environment() -> dict[str, str]:
 
 def _remotion_root() -> Path:
     """The checked-in Remotion project whose locally installed CLI may run."""
-    return Path(__file__).resolve().parents[2] / "remotion"
+    return Path(__file__).resolve().parents[3] / "remotion"
 
 
 def _local_cli(remotion_root: Path) -> Path:

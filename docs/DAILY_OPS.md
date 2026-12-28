@@ -8,7 +8,7 @@ anyone at the keyboard. It runs once a day from Windows Task Scheduler.
 Under a **global single-flight lock** (`<db dir>/daily_publish.lock`, OS-level, released by the
 kernel if the process dies; a second run exits with code 3):
 
-1. Preflight: ffmpeg/ffprobe (`core/ffmpeg.py`), free disk (`YT_MIN_FREE_GB`, default 10), legacy-state
+1. Preflight: ffmpeg/ffprobe (`src/core/ffmpeg.py`), free disk (`YT_MIN_FREE_GB`, default 10), legacy-state
    import, `VACUUM INTO` backup of the publish DB (`<db dir>/backups/`, newest 14 kept), OAuth preflight
    (token refresh + a 1-unit `channels.list`).
 2. Per channel: count future QUEUED/SCHEDULED jobs. Below `--runway-min` (3) it generates the shortfall up
@@ -56,7 +56,7 @@ It prompts for your Windows password so the task runs **whether or not you are l
 
 | Variable | Purpose |
 |---|---|
-| `YT_PUBLISH_DB` | The one shared SQLite store (default `backend/queue_state.sqlite3`) for every lane and CLI |
+| `YT_PUBLISH_DB` | The one shared SQLite store (default `src/backend/queue_state.sqlite3`) for every lane and CLI |
 | `YT_DAILY_RUN` | `1` = set by `daily_publish.py` for its children |
 | `YT_NON_INTERACTIVE` | `1` = never prompt/open a browser (set by `daily_publish.py`) |
 | `YT_ENABLE_QUEUE` | `1` = `run_pipeline.py` enqueues finished shorts (set by `daily_publish.py`) |
@@ -71,7 +71,7 @@ It prompts for your Windows password so the task runs **whether or not you are l
 | `AI_DAILY_SPEND_CAP_USD`, `AI_SPEND_FILE` | optional spend cap; at the cap only `:free` routes are used |
 | `DISCORD_WEBHOOK_URL`, `TELEGRAM_BOT_TOKEN`+`TELEGRAM_CHAT_ID`, `NTFY_URL` | alert targets (all optional; none set = silent) |
 
-## Alerts (`core/notify.py`)
+## Alerts (`src/core/notify.py`)
 
 Never raises, 5 s timeout. Fired on: QA retries exhausted, UNCERTAIN or FAILED publish job, quota hit,
 OAuth failure, runway < 2 days, low disk, queue admission failure, generator timeout, plus a daily
@@ -80,7 +80,7 @@ success heartbeat.
 ## Publish state and recovery
 
 * One SQLite DB. `publish_cli pause` stops **every** lane (V2 worker, Sideplot, the daily run).
-  Slot occupancy is read from SQLite only. Legacy JSON state (`backend/queue_state.json`,
+  Slot occupancy is read from SQLite only. Legacy JSON state (`src/backend/queue_state.json`,
   `~/.sideplot_youtube_schedule_state.json`) and the old
   `~/.publish_queue.sqlite3` are imported once, read-only, never deleted (`publish_cli migrate`).
 * Quota exhausted: the job is requeued after the next Pacific midnight (+5 min), claims are blocked until
@@ -99,5 +99,5 @@ success heartbeat.
 
 * `python scripts/prune_work_dirs.py --root <work root>` lists work folders of published runs older than
   14 days (dry run). `--apply` deletes. Finished exports (`Final Videos`, `C:/Yt_Videos`) are never matched.
-* `backend/upload_logs` is rotated (60 days / 500 files) after each upload and each daily run.
+* `src/backend/upload_logs` is rotated (60 days / 500 files) after each upload and each daily run.
 * CI runs `pytest -m windows` on `windows-latest` in addition to the Linux suite.
