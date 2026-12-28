@@ -1,38 +1,54 @@
-![Sideplot: story videos, from script to schedule](docs/brand/banner.svg)
+![Sideplot: every story has a side plot](docs/brand/banner.svg)
 
-The production pipeline behind the Sideplot channel. It writes, voices, renders,
-checks, packages and schedules vertical short-form video.
+<p align="center">
+  <a href="https://www.youtube.com/channel/UCVNwqFSbPsk8uv2KEraspIQ"><img src="https://img.shields.io/badge/Watch_on-YouTube-F5C542?style=for-the-badge&logo=youtube&logoColor=white&labelColor=121A2B" alt="Watch on YouTube"></a>
+  <a href="https://www.instagram.com/siedplot/"><img src="https://img.shields.io/badge/Follow_on-Instagram-F5C542?style=for-the-badge&logo=instagram&logoColor=white&labelColor=121A2B" alt="Follow on Instagram"></a>
+  <a href="https://github.com/Nishanth1812/Yt_content_gen/actions/workflows/ci.yml"><img src="https://github.com/Nishanth1812/Yt_content_gen/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status" height="28"></a>
+</p>
 
-| Line | Entry point | Output |
-|---|---|---|
-| **Roblox stories** | `python roblox/videos/make.py <slug> <step>` | Narrated 9:16 story with cover and post text |
-| **Sideplot** | `python -m pipeline.sideplot --script ...` | Reviewable 1080×1920 Reel or Short from a finished script |
-| **PlotFlicks** | `python run_pipeline.py` | Surreal mini-story Shorts |
+**Sideplot turns a story idea into a scheduled short.** It writes, voices,
+renders, checks, packages and schedules vertical video, so the time goes into
+the story and not into the editing.
 
-Every line only generates by default. Nothing is uploaded unless you run a
-publishing command.
+## Watch
 
-## Requirements
+| [<img src="docs/brand/showcase/monday-part-1.jpg" width="200" alt="Roblox story, part 1 of 2">](https://www.youtube.com/shorts/KD3vfuxfY_I) | [<img src="docs/brand/showcase/monday-part-2.jpg" width="200" alt="Roblox story, part 2 of 2">](https://www.youtube.com/shorts/Hhy4TLHpnb4) | [<img src="docs/brand/showcase/wrong-room.jpg" width="200" alt="POV: you entered the wrong room">](https://www.youtube.com/shorts/dQqqx8eCPUc) | [<img src="docs/brand/showcase/other-end.jpg" width="200" alt="The voice on the other end">](https://www.youtube.com/shorts/oUi1NKMypz4) |
+|:---:|:---:|:---:|:---:|
+| **Monday**, part 1 | **Monday**, part 2 | **The wrong room** | **The other end** |
 
-- Python 3.11
-- FFmpeg and ffprobe on `PATH`
-- [uv](https://docs.astral.sh/uv/)
-- API keys in `.env`, copied from [.env.example](.env.example). Which keys you
-  need depends on the line and options you use.
+## How a video gets made
 
-## Setup
+![Script, voice, render, check, schedule](docs/brand/pipeline.svg)
+
+Captions, cuts, sound effects and music ducking are all timed from the measured
+narration, never estimated from word counts.
+
+## Quick start
+
+You need Python 3.11, [uv](https://docs.astral.sh/uv/), FFmpeg and ffprobe on
+`PATH`, and the keys for the line you use in `.env` (see
+[.env.example](.env.example)).
 
 ```powershell
 uv sync --locked --extra test --extra media
 uv run --locked python scripts/fetch_fonts.py
+uv run --locked python -m pipeline.sideplot --script examples/scripts/uvb76.txt --topic "UVB-76 / The Buzzer"
 ```
 
 Leave out `--extra media` for a lighter install without local speech synthesis,
-transcription and voice models.
+transcription and voice models. Nothing is uploaded unless you run a publishing
+command.
 
-## Usage
+## Three ways to tell a story
 
-### Roblox stories
+| Line | Entry point | What comes out |
+|---|---|---|
+| **Roblox stories** | `python roblox/videos/make.py <slug> <step>` | A narrated 9:16 story with cover and post text |
+| **Sideplot** | `python -m pipeline.sideplot --script ...` | A reviewable 1080×1920 Reel or Short from a finished script |
+| **PlotFlicks** | `python run_pipeline.py` | Surreal mini-story Shorts |
+
+<details>
+<summary><b>Roblox stories</b></summary>
 
 Each story is an entry in `roblox/videos/stories.json` with its own scene file.
 Read the [story playbook](docs/story-playbook.md), then run from `roblox/videos/`:
@@ -51,10 +67,12 @@ This line also needs Node.js, `edge-tts` 7.4.x and two local animation kits that
 are not part of this repository (`~/.claude/skills/roblox` and
 `~/claude-animation-skills/kit`).
 
-### Sideplot
+</details>
+
+<details>
+<summary><b>Sideplot</b></summary>
 
 ```powershell
-python -m pipeline.sideplot --script examples/scripts/uvb76.txt --topic "UVB-76 / The Buzzer"
 python -m pipeline.sideplot --script script.txt --dry-run
 python -m pipeline.sideplot --package examples/sideplot_001.json
 ```
@@ -63,7 +81,10 @@ See the [Sideplot workflow](docs/sideplot-workflow.md) for every flag and the
 output layout, and the [channel style guide](docs/SIDEPLOT_STYLE.md) for the
 creative rules.
 
-### PlotFlicks
+</details>
+
+<details>
+<summary><b>PlotFlicks</b></summary>
 
 ```powershell
 python run_pipeline.py
@@ -71,7 +92,12 @@ python run_pipeline.py --candidates 3 --archetype "Unsettling Mystery"
 python run_pipeline.py --resume <run_id>
 ```
 
+</details>
+
 ## Publishing
+
+<details>
+<summary><b>YouTube, Instagram and sign-in</b></summary>
 
 **YouTube.** The scheduler uploads one finished `Video_N` folder as a private
 video with a publish time. Without `--execute` it only runs local checks.
@@ -97,7 +123,10 @@ Tokens are stored in your home folder. The app's
 [privacy policy](https://nishanth1812.github.io/Yt_content_gen/privacy.html) are
 served from the `gh-pages` branch.
 
-## Run state and publish queue
+</details>
+
+<details>
+<summary><b>Run state and publish queue</b></summary>
 
 Run state is managed by `pipeline.run_state` (`schema_version` 2). The publish
 queue is SQLite, and uploads with an unknown outcome are marked `UNCERTAIN` until
@@ -110,7 +139,10 @@ python -m backend.publish_cli status    # also: reconcile, pause, resume
 See [publishing recovery](docs/publishing-recovery.md). The `render_shot_plan`
 route is opt-in; the cut-over to `render_timeline` is not complete.
 
-## Configuration
+</details>
+
+<details>
+<summary><b>Configuration</b></summary>
 
 Settings live in `core/config.py` and can be overridden from `.env`.
 
@@ -119,6 +151,8 @@ Settings live in `core/config.py` and can be overridden from `.env`.
 | `YT_OUTPUT_ROOT` | Where finished videos are exported (`C:/Yt_Videos` on Windows, `~/Yt_Videos` elsewhere) |
 | `CONTENT_ROOT` | Workspace for runs, assets and scripts (`<output root>/Content`) |
 | `SIDEPLOT_ROOT` | Sideplot work, cache and review folders (`<content root>/Sideplot`) |
+
+</details>
 
 ## Project layout
 
@@ -132,12 +166,8 @@ roblox/        Roblox story builder, stories and scenes
 scripts/       Maintenance and verification utilities
 examples/      Sample scripts and packages
 tests/         pytest suite
-docs/          Guides
+docs/          Guides and brand artwork
 ```
-
-Captions, cuts, sound effects and music ducking are all timed from the measured
-narration, not estimated from word counts. [PIPELINE.md](PIPELINE.md) describes
-the execution model and quality gates.
 
 ## Testing
 
@@ -148,13 +178,15 @@ python -m pytest -q -m "not ffmpeg and not windows and not network"   # offline 
 
 CI runs the tests listed in `ci/known_failures.txt` separately.
 
-## Documentation
+## Read more
 
-- [Pipeline notes](PIPELINE.md)
-- [Story playbook](docs/story-playbook.md)
-- [Sideplot workflow](docs/sideplot-workflow.md) and [agentic mode](docs/sideplot-agentic-mode.md)
-- [Brief video workflow](docs/brief-video-workflow.md)
-- [Quality operating model](docs/plotflicks-quality-operating-model.md)
-- [YouTube analytics](docs/youtube-analytics.md)
-- [Daily operations](docs/DAILY_OPS.md)
-- [Changelog](docs/CHANGELOG.md)
+| Making stories | Running it |
+|---|---|
+| [Story playbook](docs/story-playbook.md) | [Pipeline notes](PIPELINE.md) |
+| [Channel style](docs/SIDEPLOT_STYLE.md) | [Daily operations](docs/DAILY_OPS.md) |
+| [Sideplot workflow](docs/sideplot-workflow.md) | [Publishing recovery](docs/publishing-recovery.md) |
+| [Agentic mode](docs/sideplot-agentic-mode.md) | [YouTube analytics](docs/youtube-analytics.md) |
+| [Brief video workflow](docs/brief-video-workflow.md) | [Changelog](docs/CHANGELOG.md) |
+| [Quality operating model](docs/plotflicks-quality-operating-model.md) | [Brand guide](docs/brand/README.md) |
+
+<p align="center"><img src="docs/brand/logo.svg" width="56" alt="Sideplot logo"><br><i>Every story has a side plot.</i></p>
