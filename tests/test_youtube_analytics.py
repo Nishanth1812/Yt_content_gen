@@ -338,7 +338,7 @@ class AnalyticsReportTests(unittest.TestCase):
             self.assertFalse(missing.usable)
             self.assertTrue(missing.reason)
             self.assertEqual(retention_evidence(empty).status, "malformed")
-            self.assertEqual(retention_evidence(no_curves).status, "no_curves")
+            self.assertEqual(retention_evidence(no_curves, today=date(2026, 11, 13)).status, "no_curves")
             self.assertEqual(
                 retention_evidence(no_curves, today=date(2027, 6, 1)).status, "stale_snapshot"
             )
