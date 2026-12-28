@@ -182,7 +182,7 @@ CI runs the tests listed in `ci/known_failures.txt` separately.
 
 | Making stories | Running it |
 |---|---|
-| [Story playbook](docs/story-playbook.md) | [Pipeline notes](PIPELINE.md) |
+| [Story playbook](docs/story-playbook.md) | [Pipeline notes](docs/pipeline.md) |
 | [Channel style](docs/SIDEPLOT_STYLE.md) | [Daily operations](docs/DAILY_OPS.md) |
 | [Sideplot workflow](docs/sideplot-workflow.md) | [Publishing recovery](docs/publishing-recovery.md) |
 | [Agentic mode](docs/sideplot-agentic-mode.md) | [YouTube analytics](docs/youtube-analytics.md) |

@@ -1,6 +1,6 @@
 # Pipeline implementation notes
 
-Publishing and recovery commands are in [publishing recovery](docs/publishing-recovery.md).
+Publishing and recovery commands are in [publishing recovery](publishing-recovery.md).
 
 ## Execution model
 
@@ -70,7 +70,7 @@ usually increase contention rather than throughput.
 For a read-only summary of existing runs, use:
 
 ```powershell
-python benchmark_pipeline.py
+python scripts/benchmark_pipeline.py
 ```
 
 The command reports stage medians, cache hits, valid/invalid manifests, and

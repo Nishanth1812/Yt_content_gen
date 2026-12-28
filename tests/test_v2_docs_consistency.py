@@ -2,7 +2,7 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCS = [ROOT / 'README.md', ROOT / 'PIPELINE.md']
+DOCS = [ROOT / 'README.md', ROOT / 'docs' / 'pipeline.md']
 
 
 def test_operator_docs_describe_current_v2_interfaces():

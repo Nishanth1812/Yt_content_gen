@@ -46,5 +46,5 @@ the measured audio duration.
   QA failures across several runs. Do not disable timing or safety gates to
   improve a score.
 
-The read-only benchmark is `python benchmark_pipeline.py`; it reports existing
+The read-only benchmark is `python scripts/benchmark_pipeline.py`; it reports existing
 run metrics and does not generate content or modify media.
