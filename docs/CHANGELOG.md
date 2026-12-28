@@ -15,7 +15,7 @@
 - Stories need clear stakes, a twist and a looping ending.
 - Tighter quality checks and shorter post text.
 - Google sign-ins no longer expire weekly.
-- New banner and a shorter README.
+- The brand is now the cast: new banner, comic, portraits and channel art, drawn by `roblox/brand`.
 
 ### Known gaps
 

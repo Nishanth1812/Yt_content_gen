@@ -1,22 +1,33 @@
-![Sideplot: every story has a side plot](docs/brand/banner.svg)
-
 <p align="center">
-  <a href="https://www.youtube.com/channel/UCVNwqFSbPsk8uv2KEraspIQ"><img src="https://img.shields.io/badge/Watch_on-YouTube-F5C542?style=for-the-badge&logo=youtube&logoColor=white&labelColor=121A2B" alt="Watch on YouTube"></a>
-  <a href="https://www.instagram.com/siedplot/"><img src="https://img.shields.io/badge/Follow_on-Instagram-F5C542?style=for-the-badge&logo=instagram&logoColor=white&labelColor=121A2B" alt="Follow on Instagram"></a>
-  <a href="https://github.com/Nishanth1812/sideplot/actions/workflows/ci.yml"><img src="https://github.com/Nishanth1812/sideplot/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status" height="28"></a>
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/brand/banner.jpg">
+    <img src="docs/brand/banner.webp" width="100%" alt="The Sideplot cast on top of giant SIDEPLOT letters: Tyler, an angry bear, Noah panicking under a floating sign that says ZARA, Zara cheering, a hamster and a cat">
+  </picture>
 </p>
 
-Sideplot writes, voices, renders, checks, packages and schedules short vertical stories with a twist.
+<h3 align="center">Crushes, lies and one angry bear.</h3>
 
-## Watch
+<p align="center">
+  <a href="https://www.youtube.com/channel/UCVNwqFSbPsk8uv2KEraspIQ"><img src="docs/brand/watch-on-youtube.png" height="50" alt="Watch on YouTube"></a>
+  &nbsp;
+  <a href="https://www.instagram.com/siedplot/"><img src="docs/brand/follow-on-instagram.png" height="50" alt="Follow on Instagram"></a>
+</p>
 
-| [<img src="docs/brand/showcase/monday-part-1.jpg" width="200" alt="Monday, part 1 cover">](https://www.youtube.com/shorts/KD3vfuxfY_I) | [<img src="docs/brand/showcase/monday-part-2.jpg" width="200" alt="Monday, part 2 cover">](https://www.youtube.com/shorts/Hhy4TLHpnb4) | [<img src="docs/brand/showcase/wrong-room.jpg" width="200" alt="The wrong room cover">](https://www.youtube.com/shorts/dQqqx8eCPUc) | [<img src="docs/brand/showcase/other-end.jpg" width="200" alt="The other end cover">](https://www.youtube.com/shorts/oUi1NKMypz4) |
-|:---:|:---:|:---:|:---:|
-| **Monday**, part 1 | **Monday**, part 2 | **The wrong room** | **The other end** |
+Sideplot is a channel of animated school stories, each under a minute. Noah likes Zara and would rather nobody knew. The town he lives in keeps making it worse.
 
-## How a video gets made
+This repository is the studio behind it. It takes an idea and writes, voices, animates, captions, checks and schedules the finished video.
 
-![How a video gets made: Script, Voice, Render, Check (a failure stops it here), and Schedule](docs/brand/pipeline.svg)
+## Meet the cast
+
+| <img src="docs/brand/cast/noah.jpg" width="150" alt="Noah, in a blue hoodie, shrugging"> | <img src="docs/brand/cast/zara.jpg" width="150" alt="Zara, in a green jumper with a heart, waving"> | <img src="docs/brand/cast/tyler.jpg" width="150" alt="Tyler, in a black shirt with a lightning bolt, grinning"> | <img src="docs/brand/cast/bear.jpg" width="150" alt="A large brown bear, frowning"> | <img src="docs/brand/cast/hamster.jpg" width="150" alt="Biscuit, a round orange hamster"> |
+|:---:|:---:|:---:|:---:|:---:|
+| **Noah**<br>Likes Zara. Denies it. | **Zara**<br>Knows more than she says. | **Tyler**<br>Owns the bear. | **The bear**<br>Does not like you. | **Biscuit**<br>Small. Not scared. |
+
+New episodes on Mondays, Wednesdays and Fridays.
+
+## How an episode gets made
+
+![A five-panel comic. 1, write it: Noah wonders what would happen if your crush's name floated over your head. 2, voice it: Zara shouts "He said WHAT?!" 3, film it: Tyler and the bear pose for the camera. 4, check it: the teacher ticks off right character, captions fit, nothing frozen. 5, post it: Biscuit with a calendar showing Monday, Wednesday and Friday.](docs/brand/how-its-made.jpg)
 
 Captions, cuts, sound effects and music ducking are timed from the measured narration rather than estimated from word counts, and a failed quality check stops the video before scheduling.
 
@@ -160,6 +171,7 @@ src/
   intelligence/  Research and planning agents, tools and services
   pipeline/      Generation, audio, rendering and quality checks
 roblox/          Roblox story builder, stories and scenes
+  brand/         Draws the banner, comic and channel art
 remotion/        Optional Remotion preview renderer
 scripts/         Maintenance and verification utilities
 examples/        Sample scripts and packages
@@ -189,6 +201,6 @@ CI runs the tests listed in `tests/known_failures.txt` separately.
 | [Quality operating model](docs/plotflicks-quality-operating-model.md) | [Brand guide](docs/brand/README.md) |
 
 <p align="center">
-  <img src="docs/brand/logo.svg" width="52" alt="Sideplot mark"><br>
-  <em>Every story has a side plot.</em>
+  <img src="docs/brand/channel/watermark.png" width="84" alt="Noah, shocked"><br>
+  <em>That's it. Go before the bear wakes up.</em>
 </p>

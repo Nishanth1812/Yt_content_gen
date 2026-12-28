@@ -1,87 +1,74 @@
 # Sideplot brand guide
 
-**Line:** Every story has a side plot.
+![The Sideplot cast on giant SIDEPLOT letters](banner.jpg)
+
+**Line:** Crushes, lies and one angry bear.
 
 ## The idea
 
-In the Sideplot wordmark, the dot of the `i` has wandered off to the side, leaving a short marigold trail behind it. That dot is the side plot. The rest of the system stays quiet so the eye always finds it.
+The brand is the cast. Every picture is made with the same characters, faces and lights as the episodes, so the channel page, the covers and this repository all look like one show. If a picture could belong to another channel, put Noah in it.
 
-## The mark
+## Logo and icon
 
-The standalone mark is the same letter `i` on its own: a heavy vertical stem with its dot escaped up and to the right on a thinner curved trail.
+- **Logo:** SIDEPLOT in thick 3D letters, SIDE in white and PLOT in yellow, with a dark outline. Someone is usually standing on it.
+- **Icon:** Noah's shocked face on the yellow sunburst. Use it for profile pictures, the video watermark and the browser tab. Keep the face large enough to read at 32 px.
 
-| Background | Use |
-|---|---|
-| Light or mixed surfaces, avatars, watermarks | `logo.svg` (ink tile, white stem, marigold trail and dot) |
-| Dark ink surfaces, no tile | `logo-white.svg` (one colour, `#FFFFFF`) |
-| Light white surfaces, no tile | `logo-ink.svg` (one colour, `#121A2B`) |
-| Browser tabs and 16 to 32 px slots | `favicon.svg` (heavier stem, dot and trail so they survive small sizes) |
-| Dark headers and banners | `wordmark-white.svg` |
-| Light documents and print | `wordmark-ink.svg` |
-
-- **Clear space:** keep at least the width of the `i` stem clear around all four sides of the mark or wordmark.
-- **Minimum size:** 24 px for `logo.svg`, `logo-ink.svg` and `logo-white.svg`; 16 px for `favicon.svg`; 96 px wide for the wordmarks.
-
-**Do not:**
-1. Recolour the mark outside the five-colour palette or add gradients, glows or drop shadows.
-2. Detach the trail from the top of the stem, or make it as thick as the stem.
-3. Stretch, rotate, outline or crowd the wordmark against other text.
+Do not flatten the letters, recolour them or set them on a plain dark background.
 
 ## Colour
 
-Five flat colours only. Contrast ratios below are measured against Ink (`#121A2B`) using WCAG 2.1 relative luminance.
+| Name | Hex | Use |
+|---|---|---|
+| Ink | `#1b1a22` | Every outline, and all text on colour |
+| Caption yellow | `#ffd91f` | PLOT, caption boxes, main button |
+| White | `#ffffff` | SIDE, speech bubbles |
+| Sky | `#3fa4f5` | Noah, main background |
+| Pink | `#ff5fa2` | Zara, crush moments, second button |
+| Orange | `#ffab1f` | Tyler, trouble |
+| Mint | `#2fc98a` | The bear, the teacher |
+| Lilac | `#9a6bff` | Biscuit |
 
-| Name | Hex | Use | Contrast on ink |
-|---|---|---|---|
-| Ink | `#121A2B` | Page, banner and tile backgrounds | 1.00:1 |
-| Card | `#1D2945` | Quiet frames and elevated panels (not for text contrast) | 1.20:1 |
-| Marigold | `#F5C542` | The wandering dot, its trail and primary buttons | 10.72:1 |
-| White | `#FFFFFF` | Wordmark, headings and mark stem | 17.38:1 |
-| Slate | `#A9B4C7` | Body copy, captions and quiet dividing lines | 8.31:1 |
-
-Ink text on Marigold buttons measures **10.72:1**. Ink text on White measures **17.38:1**. Never set Marigold text on White (**1.62:1**); on light pages, use Marigold only for the dot and trail.
+Backgrounds are always a two-tone sunburst of one colour. Text is ink on yellow, pink or white; never white text on yellow.
 
 ## Type
 
-Use **Montserrat** everywhere. Font files live in `assets/fonts/`.
+**Montserrat ExtraBold** for the logo, covers, captions and buttons. Covers tilt the words a few degrees and give them a thick ink outline. Longer text uses Montserrat Regular. The files are in `assets/fonts/`.
 
-- **ExtraBold** (`Montserrat-ExtraBold.ttf`): the Sideplot name.
-- **Bold** (`Montserrat-Bold.ttf`): headings, step titles and button labels.
-- **Regular** (`Montserrat-Regular.ttf`): body copy, taglines and captions.
+## Pictures
 
-Convert all text inside SVG files to path outlines so every viewer renders the same letterforms. Use sentence case; avoid all-caps labels.
-
-## Motion
-
-One rule: **the travelling dot is the only thing that moves.** Animations play once, end on a complete still, and turn off cleanly under `prefers-reduced-motion: reduce`.
+- One clear feeling per picture: shocked, proud, furious. No neutral faces.
+- Ink borders and solid ink shadows, like a comic. No soft glows.
+- Speech bubbles sound like a person at school, not an advert.
 
 ## Voice
 
-Write short, plain sentences in sentence case. Let the story carry the tension; skip hype, filler, emoji and growth bait.
-
 | Write this | Not this |
 |---|---|
-| `He answered his own voicemail.` | `YOU WON'T BELIEVE WHAT HAPPENED!! #viral #foryou` |
-| `Monday, part 1` | `SIDEPLOT ORIGINAL — Part 1 of our insane series!` |
-| `#shortstory #twist #mystery` | `#sideplot #fyp #trending` |
-| One question and one follow or subscribe line in post text | A legal disclaimer block or promised follow-up date |
+| My crush's NAME is over my head 😳 | You won't believe what happened next!! |
+| Never blush in this town | An emotional journey about young love |
+| Whose name would your screen show? | Like, share and subscribe for more content |
 
-Never use the channel name as a tag or hashtag, and never put a disclaimer block in post text.
+Keep titles short. Never use the channel name as a tag or hashtag, and never put a disclaimer block in post text.
 
 ## Files
 
-| File | Spec and use |
+| File | Use |
 |---|---|
-| [logo.svg](logo.svg) | Primary mark on ink tile (`128×128`) |
-| [logo-ink.svg](logo-ink.svg) | One-colour ink mark, no tile (`112×112`) |
-| [logo-white.svg](logo-white.svg) | One-colour white mark, no tile (`112×112`) |
-| [favicon.svg](favicon.svg) | Heavier tile mark for 16 to 32 px |
-| [wordmark-white.svg](wordmark-white.svg) | White wordmark with marigold dot, transparent background |
-| [wordmark-ink.svg](wordmark-ink.svg) | Ink wordmark with marigold dot, transparent background |
-| [banner.svg](banner.svg) | Animated README header (`1280×360`, CSS only) |
-| [pipeline.svg](pipeline.svg) | Five-step pipeline with Check stop branch (`1280×340`) |
-| [social-preview.png](social-preview.png) | GitHub social preview and Open Graph card (`1280×640`) |
-| [channel/avatar.png](channel/avatar.png) | Full-bleed channel avatar, safe for circle crop (`800×800`) |
-| [channel/youtube-banner.png](channel/youtube-banner.png) | YouTube channel art (`2560×1440`, content inside `1546×423`) |
-| [channel/watermark.png](channel/watermark.png) | Transparent YouTube video watermark (`150×150`) |
-| `showcase/` | Published story cover artwork |
+| [banner.webp](banner.webp), [banner.jpg](banner.jpg) | README header, moving and still |
+| [how-its-made.jpg](how-its-made.jpg) | The five steps as a comic |
+| [cast/](cast) | One portrait per character |
+| [social-preview.png](social-preview.png) | Link previews and the GitHub social image (`1280×640`) |
+| [channel/avatar.png](channel/avatar.png) | YouTube and Instagram profile picture (`800×800`) |
+| [channel/youtube-banner.jpg](channel/youtube-banner.jpg) | YouTube channel art (`2560×1440`, cast inside the centre `1546×423`) |
+| [channel/watermark.png](channel/watermark.png) | YouTube video watermark (`150×150`) |
+| [favicon.png](favicon.png) | Browser tab |
+| [watch-on-youtube.png](watch-on-youtube.png), [follow-on-instagram.png](follow-on-instagram.png) | Link buttons |
+
+## Making changes
+
+Poses, colours and cameras are in `roblox/brand/scene.js`; the comic and buttons are in `roblox/brand/art.html`. Then, with the kits listed in the main README installed:
+
+```powershell
+python roblox/brand/build.py          # redraw everything in docs/brand
+python roblox/brand/build.py avatar   # try one picture; it lands in roblox/videos/out/brand/shots
+```

@@ -1,0 +1,60 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+@font-face{font-family:M;src:url(Montserrat-ExtraBold.ttf)}
+*{box-sizing:border-box}
+html,body{margin:0;background:transparent}
+body{font:800 34px/1.12 M;color:#1b1a22}
+body>*{display:none}
+.on{display:block}
+/* comic page */
+#comic.on{display:grid;width:1600px;height:1220px;padding:22px;gap:22px;background:#fff;grid-template:570px 584px/repeat(30,1fr)}
+.p{position:relative;border:8px solid #1b1a22;border-radius:6px;overflow:hidden;background-size:cover;background-position:center}
+.cap{position:absolute;left:-8px;top:-8px;background:#ffd91f;border:8px solid #1b1a22;padding:12px 24px 13px 20px;font-size:46px;letter-spacing:-.01em}
+.say{position:absolute;background:#fff;border:7px solid #1b1a22;border-radius:44px;padding:24px 32px;text-align:center}
+.say svg{position:absolute;overflow:visible}
+.list{position:absolute;left:28px;right:28px;bottom:26px;background:#fff;border:7px solid #1b1a22;padding:16px 22px;font-size:33px;line-height:1.42;transform:rotate(-2deg)}
+.list b{color:#12a566}
+.rec{position:absolute;right:26px;top:24px;color:#fff;font-size:34px}
+.rec i{display:inline-block;width:26px;height:26px;border-radius:50%;background:#ff2f4a;border:5px solid #1b1a22;vertical-align:-3px;margin-right:10px}
+.corner{position:absolute;width:62px;height:62px;border:9px solid #fff;filter:drop-shadow(0 0 0 #1b1a22)}
+.days{position:absolute;left:24px;right:24px;bottom:26px;display:flex;gap:14px}
+.days span{flex:1;text-align:center;background:#fff;border:7px solid #1b1a22;border-top-width:24px;border-top-color:#ff3d7f;outline:0;padding:12px 0 14px;font-size:38px}
+.days span:nth-child(2){transform:rotate(-3deg)}
+/* buttons, face */
+.btn{position:absolute;inset:4px 12px 14px 4px;border:7px solid #1b1a22;border-radius:22px;box-shadow:8px 9px 0 #1b1a22;align-items:center;justify-content:center;gap:20px;font-size:40px}
+.btn.on{display:flex}
+.face{position:absolute;inset:3px;border-radius:50%;border:var(--b) solid #1b1a22;background:url(face.jpg) center/100%}
+</style>
+<div id="comic">
+  <div class="p" style="grid-column:span 17;background-image:url(write.jpg)">
+    <div class="cap">1. Write it</div>
+    <div class="say" style="left:30px;top:160px;width:404px;font-size:42px;padding:28px 26px">What if your crush’s name floated over your head?<svg width="150" height="60" style="right:-120px;top:10px"><circle cx="24" cy="26" r="15" fill="#fff" stroke="#1b1a22" stroke-width="7"/><circle cx="62" cy="14" r="9" fill="#fff" stroke="#1b1a22" stroke-width="6"/></svg></div>
+  </div>
+  <div class="p" style="grid-column:span 13;background-image:url(voice.jpg)">
+    <div class="cap">2. Voice it</div>
+    <div class="say" style="right:36px;top:92px;font-size:58px;transform:rotate(-3deg)">He said WHAT?!<svg width="80" height="70" style="left:120px;bottom:-62px"><path d="M4 0 L26 60 L62 0" fill="#fff" stroke="#1b1a22" stroke-width="7" stroke-linejoin="round"/></svg></div>
+  </div>
+  <div class="p" style="grid-column:span 12;background-image:url(build.jpg)">
+    <div class="cap">3. Film it</div>
+    <div class="rec"><i></i><svg width="82" height="40" style="vertical-align:-9px;overflow:visible"><text y="32" fill="#fff" stroke="#1b1a22" stroke-width="11" stroke-linejoin="round" paint-order="stroke">REC</text></svg></div>
+    <div class="corner" style="left:26px;bottom:26px;border-top:0;border-right:0"></div>
+    <div class="corner" style="right:26px;bottom:26px;border-top:0;border-left:0"></div>
+  </div>
+  <div class="p" style="grid-column:span 9;background-image:url(check.jpg)">
+    <div class="cap">4. Check it</div>
+    <div class="list"><b>✓</b> Right character<br><b>✓</b> Captions fit<br><b>✓</b> Nothing frozen</div>
+  </div>
+  <div class="p" style="grid-column:span 9;background-image:url(post.jpg)">
+    <div class="cap">5. Post it</div>
+    <div class="days"><span>Mon</span><span>Wed</span><span>Fri</span></div>
+  </div>
+</div>
+<div id="youtube" class="btn" style="background:#ffd91f"><svg width="50" height="50" viewBox="0 0 50 50"><path d="M9 5 L45 25 L9 45 Z" fill="#1b1a22" stroke="#1b1a22" stroke-width="6" stroke-linejoin="round"/></svg>Watch on YouTube</div>
+<div id="instagram" class="btn" style="background:#ff5fa2"><svg width="52" height="52" viewBox="0 0 52 52" fill="none" stroke="#1b1a22" stroke-width="7"><rect x="5" y="5" width="42" height="42" rx="12"/><circle cx="26" cy="26" r="9"/></svg>Follow on Instagram</div>
+<div id="face"><div class="face"></div></div>
+<script>
+const q = new URLSearchParams(location.search);
+document.getElementById(q.get('art')).classList.add('on');
+document.body.style.setProperty('--b', innerWidth / 22 + 'px');
+</script>
