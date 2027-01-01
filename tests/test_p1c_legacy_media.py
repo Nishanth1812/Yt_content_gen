@@ -39,6 +39,22 @@ def _write_child(tmp_path, name, source):
     return str(path)
 
 
+def _process_is_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if handle:
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
 def test_progress_run_past_deadline_raises_and_reaps_child(tmp_path, monkeypatch):
     pid_file = tmp_path / "child.pid"
     monkeypatch.setenv("CHILD_PIDFILE", str(pid_file))
@@ -53,8 +69,7 @@ def test_progress_run_past_deadline_raises_and_reaps_child(tmp_path, monkeypatch
     assert excinfo.value.label == "test remux"
     assert elapsed < 20, "deadline must not wait for the child to close stdout"
     child_pid = int(pid_file.read_text())
-    with pytest.raises(ProcessLookupError):
-        os.kill(child_pid, 0)  # killed and reaped: no live process or zombie left
+    assert not _process_is_alive(child_pid), "child must be killed and reaped after deadline"
 
 
 def test_progress_run_reports_percent_and_returns_zero_on_success(tmp_path, capsys):
@@ -189,4 +204,75 @@ def test_attach_without_requested_audio_stays_muted():
     final = _FakeFinal()
     assert ava.attach_requested_audio(final, None) == "muted"
     assert final.calls == [("without_audio",)]
+
+
+class _TrackedClip:
+    duration = 10.0
+    size = (1080, 1920)
+    instances: list["_TrackedClip"] = []
+
+    def __init__(self, *args, **kwargs):
+        self.closed = False
+        self.instances.append(self)
+
+    def subclip(self, *args, **kwargs):
+        return self
+
+    def resize(self, *args, **kwargs):
+        return self
+
+    def crop(self, **kwargs):
+        return self
+
+    def fl_image(self, *args, **kwargs):
+        return self
+
+    def fl(self, *args, **kwargs):
+        return self
+
+    def fx(self, *args, **kwargs):
+        return self
+
+    def close(self):
+        self.closed = True
+
+
+class _StubAudioClip:
+    duration = 10.0
+
+    def close(self):
+        pass
+
+
+def test_visual_assembler_closes_clips_when_encode_fails(tmp_path, monkeypatch):
+    _TrackedClip.instances.clear()
+    visual, audio = _visual_inputs(tmp_path)
+    monkeypatch.setattr(moviepy.editor, "VideoFileClip", _TrackedClip)
+    monkeypatch.setattr(moviepy.editor, "AudioFileClip", lambda *a, **k: _StubAudioClip())
+    monkeypatch.setattr(
+        "pipeline.advanced_visual_assembler.attach_requested_audio",
+        lambda final, clip: final,
+    )
+    monkeypatch.setattr(
+        "pipeline.advanced_visual_assembler.build_kinetic_subtitle_clips",
+        lambda *a, **k: [],
+    )
+
+    class _BrokenFinal:
+        def write_videofile(self, *args, **kwargs):
+            raise RuntimeError("encode failed")
+
+    monkeypatch.setattr(moviepy.editor, "CompositeVideoClip", lambda *a, **k: _BrokenFinal())
+
+    with pytest.raises(RuntimeError, match="encode failed"):
+        _call_assemble_video(tmp_path, visual, audio)
+    assert _TrackedClip.instances and all(c.closed for c in _TrackedClip.instances)
+
+
+def test_close_moviepy_clips_swallows_close_errors():
+    class Broken:
+        def close(self):
+            raise OSError("already closed")
+
+    ava.close_moviepy_clips(Broken(), None)
 

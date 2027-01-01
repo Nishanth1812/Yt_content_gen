@@ -130,11 +130,23 @@ class TestModelConfig(unittest.TestCase):
     def test_openrouter_failure_falls_back_to_google_gemini(
         self, _gemini_keys, _openrouter_keys, google_request, _openrouter_request
     ):
-        result = generate_gemini_text(None, "hello", model="z-ai/glm-5.2:free")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AI_DAILY_SPEND_CAP_USD", None)
+            result = generate_gemini_text(None, "hello", model="z-ai/glm-5.2:free")
 
         self.assertEqual(result, "direct Gemini result")
         google_request.assert_called_once()
         self.assertEqual(google_request.call_args.args[0], "gemini-key")
+
+    def test_openrouter_request_asks_for_usage_when_spend_cap_is_set(self):
+        with patch.dict(os.environ, {"AI_DAILY_SPEND_CAP_USD": "1.5"}):
+            _headers, request = _build_openrouter_request(
+                api_key="sk-test",
+                model="google/gemini-2.5-flash",
+                prompt="hello",
+                max_output_tokens=64,
+            )
+        self.assertEqual(request["usage"], {"include": True})
 
     def test_moviepy_dependency_is_pinned_to_renderer_api(self):
         with open("pyproject.toml", "rb") as handle:

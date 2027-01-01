@@ -3,11 +3,25 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
+from contextvars import ContextVar
 from typing import Any, Callable
 
 import requests
 
+from core.ai_spend import (
+    SpendLedgerError,
+    cap_enabled,
+    cap_reached,
+    mark_ledger_unsafe,
+    paid_routes_allowed,
+    reconcile_hold,
+    record_usage,
+    reserve_estimate,
+    spend_file,
+    spent_today,
+)
 from core.api_keys import gemini_keys, openrouter_keys
 from core.model_config import (
     GEMINI_FALLBACK_MODEL,
@@ -26,6 +40,8 @@ GOOGLE_GEMINI_URL = (
 TRANSIENT_STATUS_CODES = frozenset({429, 502, 503, 504})
 DEFAULT_RETRY_ATTEMPTS = 3
 MAX_RETRY_DELAY_SECONDS = 6.0
+DEFAULT_TOTAL_ATTEMPTS = 12
+_KEY_ROTATE_STATUS_CODES = frozenset({401, 403, 429})
 
 
 class ProviderResponseError(RuntimeError):
@@ -52,11 +68,22 @@ class ProviderResponseError(RuntimeError):
         return self.status_code != 401
 
 
+class AttemptBudgetExhausted(RuntimeError):
+    """The shared attempt budget for one generate_gemini_text call is spent."""
+
+
 def _retry_attempts() -> int:
     try:
         return max(1, min(5, int(os.getenv("AI_RETRY_ATTEMPTS", "3"))))
     except ValueError:
         return DEFAULT_RETRY_ATTEMPTS
+
+
+def _total_attempts() -> int:
+    try:
+        return max(1, min(32, int(os.getenv("AI_TOTAL_ATTEMPTS", str(DEFAULT_TOTAL_ATTEMPTS)))))
+    except ValueError:
+        return DEFAULT_TOTAL_ATTEMPTS
 
 
 MAX_RETRY_AFTER_SECONDS = 60.0  # a provider's explicit Retry-After is honoured up to this
@@ -72,6 +99,8 @@ def _retry_delay(error: ProviderResponseError, attempt: int) -> float:
 # After AI_BREAKER_THRESHOLD consecutive failed calls a model is skipped for
 # AI_BREAKER_COOLDOWN_SECONDS, so a dead route stops burning the retry budget of every story.
 _breaker: dict[str, list[float]] = {}  # model -> [consecutive_failures, open_until_monotonic]
+_breaker_lock = threading.Lock()
+_attempt_budget: ContextVar[list[int] | None] = ContextVar("ai_attempt_budget", default=None)
 
 
 def _env_number(name: str, default: float) -> float:
@@ -82,52 +111,82 @@ def _env_number(name: str, default: float) -> float:
 
 
 def _breaker_open(model: str) -> bool:
-    state = _breaker.get(model)
-    return bool(state and state[1] > time.monotonic())
+    with _breaker_lock:
+        state = _breaker.get(model)
+        return bool(state and state[1] > time.monotonic())
 
 
 def _breaker_record(model: str, ok: bool) -> None:
-    state = _breaker.setdefault(model, [0, 0.0])
-    if ok:
-        state[0], state[1] = 0, 0.0
-        return
-    state[0] += 1
-    if state[0] >= _env_number("AI_BREAKER_THRESHOLD", 3):
-        state[1] = time.monotonic() + _env_number("AI_BREAKER_COOLDOWN_SECONDS", 300)
+    with _breaker_lock:
+        state = _breaker.setdefault(model, [0, 0.0])
+        if ok:
+            state[0], state[1] = 0, 0.0
+            return
+        state[0] += 1
+        if state[0] >= _env_number("AI_BREAKER_THRESHOLD", 3):
+            state[1] = time.monotonic() + _env_number("AI_BREAKER_COOLDOWN_SECONDS", 300)
+
+
+def _begin_attempt_budget() -> None:
+    _attempt_budget.set([_total_attempts()])
+
+
+def _consume_attempt() -> None:
+    budget = _attempt_budget.get()
+    if budget is None:
+        _begin_attempt_budget()
+        budget = _attempt_budget.get()
+    assert budget is not None
+    if budget[0] <= 0:
+        raise AttemptBudgetExhausted("AI attempt budget exhausted")
+    budget[0] -= 1
+
+
+def _budget_remaining() -> int:
+    budget = _attempt_budget.get()
+    if budget is None:
+        return _total_attempts()
+    return budget[0]
 
 
 # --- optional daily spend cap ----------------------------------------------------
 # AI_DAILY_SPEND_CAP_USD (unset = no cap). OpenRouter reports per-call cost when
 # asked; once the day's total reaches the cap only ':free' routes are used.
 def _spend_file():
-    from pathlib import Path
-    return Path(os.getenv("AI_SPEND_FILE") or Path.home() / ".yt_ai_spend.json")
+    return spend_file()
 
 
 def _spent_today() -> float:
-    import json
-    from datetime import date
     try:
-        data = json.loads(_spend_file().read_text(encoding="utf-8"))
-        return float(data.get("usd", 0.0)) if data.get("day") == date.today().isoformat() else 0.0
-    except (OSError, ValueError, AttributeError):
-        return 0.0
+        return spent_today()
+    except SpendLedgerError:
+        return float("inf")
 
 
 def _record_spend(data: dict[str, Any]) -> None:
-    import json
-    from datetime import date
     try:
-        cost = float((data.get("usage") or {}).get("cost") or 0.0)
-        if cost > 0:
-            _spend_file().write_text(json.dumps({"day": date.today().isoformat(), "usd": _spent_today() + cost}), encoding="utf-8")
-    except (OSError, ValueError, TypeError):
-        pass
+        record_usage(data)
+    except (OSError, ValueError, TypeError, SpendLedgerError):
+        # Keep the historical best-effort recorder, but fail closed afterwards
+        # so a lost write cannot reopen paid routes under a configured cap.
+        if cap_enabled():
+            mark_ledger_unsafe()
 
 
 def _spend_cap_reached() -> bool:
-    cap = _env_number("AI_DAILY_SPEND_CAP_USD", 0.0)
-    return cap > 0 and _spent_today() >= cap
+    return cap_reached()
+
+
+def _is_free_model(model: str) -> bool:
+    return model.endswith(":free")
+
+
+def _paid_request_guard(model: str) -> str | None:
+    if _is_free_model(model) or not cap_enabled():
+        return None
+    if not paid_routes_allowed():
+        raise SpendLedgerError("Daily AI spend cap reached; paid routes refused")
+    return reserve_estimate()
 
 
 def _elapsed(start_time: float) -> str:
@@ -179,7 +238,7 @@ def _build_openrouter_request(
         # being consumed before any answer content is emitted.
         "reasoning": {"enabled": False},
     }
-    if _env_number("AI_DAILY_SPEND_CAP_USD", 0.0) > 0:
+    if cap_enabled():
         payload["usage"] = {"include": True}  # makes OpenRouter report the call's cost
     return headers, payload
 
@@ -258,6 +317,20 @@ def _openrouter_embedded_error(
     return None
 
 
+def _settle_hold(
+    hold_id: str | None,
+    data: dict[str, Any] | None,
+    *,
+    missing_usage: str,
+) -> None:
+    try:
+        reconcile_hold(hold_id, data, missing_usage=missing_usage)
+    except SpendLedgerError:
+        raise
+    except (OSError, ValueError, TypeError) as error:
+        raise SpendLedgerError(f"AI spend reconcile failed: {error}") from error
+
+
 def _request_openrouter(
     api_key: str,
     prompt: str,
@@ -265,17 +338,30 @@ def _request_openrouter(
     model: str,
     max_output_tokens: int,
 ) -> str:
+    hold_id = _paid_request_guard(model)
     headers, payload = _build_openrouter_request(
         api_key=api_key,
         model=model,
         prompt=prompt,
         max_output_tokens=max_output_tokens,
     )
-    response = requests.post(
-        OPENROUTER_URL, headers=headers, json=payload, timeout=90
-    )
+    _consume_attempt()
+    try:
+        response = requests.post(
+            OPENROUTER_URL, headers=headers, json=payload, timeout=90
+        )
+    except Exception:
+        _settle_hold(hold_id, None, missing_usage="keep")
+        raise
+
     data = _json_body(response)
     if not response.ok:
+        billed = isinstance(data.get("usage"), dict) and data["usage"].get("cost") is not None
+        _settle_hold(
+            hold_id,
+            data if billed else None,
+            missing_usage="estimate" if billed else "release",
+        )
         detail = _compact_error(data.get("error") or data)
         retry_after = _parse_retry_after(
             getattr(response, "headers", {}).get("Retry-After")
@@ -289,6 +375,12 @@ def _request_openrouter(
 
     embedded_error = _openrouter_embedded_error(data)
     if embedded_error:
+        billed = isinstance(data.get("usage"), dict) and data["usage"].get("cost") is not None
+        _settle_hold(
+            hold_id,
+            data if billed else None,
+            missing_usage="estimate" if billed else "release",
+        )
         detail, status_code = embedded_error
         raise ProviderResponseError(
             "OpenRouter",
@@ -296,7 +388,10 @@ def _request_openrouter(
             status_code=status_code,
         )
 
-    _record_spend(data)
+    if cap_enabled():
+        _settle_hold(hold_id, data, missing_usage="estimate")
+    else:
+        _record_spend(data)
     text = _extract_openrouter_text(data)
     if text:
         return text
@@ -314,6 +409,18 @@ def _request_openrouter(
     )
 
 
+def _usable_openrouter_models(models: list[str]) -> list[str]:
+    cap_hit = _spend_cap_reached()
+    usable = []
+    for model_name in models:
+        if _breaker_open(model_name):
+            continue
+        if cap_hit and not _is_free_model(model_name):
+            continue
+        usable.append(model_name)
+    return usable
+
+
 def _request_openrouter_with_fallback_model(
     api_key: str,
     prompt: str,
@@ -326,16 +433,25 @@ def _request_openrouter_with_fallback_model(
             (model, OPENROUTER_FALLBACK_MODEL, OPENROUTER_FALLBACK_MODEL_2, OPENROUTER_FALLBACK_MODEL_3)
         )
     )
-    # Skip routes whose breaker is open and (once the daily cap is hit) paid routes; if that
-    # leaves nothing, fall back to the full list rather than failing without trying.
-    usable = [m for m in models if not _breaker_open(m) and not (_spend_cap_reached() and not m.endswith(":free"))]
-    models = usable or models
+    # Skip routes whose breaker is open and (once the daily cap is hit) paid routes.
+    # Never restore a blocked or paid route just because the filtered list is empty.
+    usable = _usable_openrouter_models(models)
+    if not usable:
+        raise RuntimeError(
+            "No usable OpenRouter routes remain (circuit breaker or daily spend cap)"
+        )
     errors: list[str] = []
     attempts = _retry_attempts()
     started = time.perf_counter()
 
-    for model_index, model_name in enumerate(models):
+    for model_name in usable:
+        if _budget_remaining() <= 0:
+            errors.append("attempt budget exhausted")
+            break
         for attempt in range(attempts):
+            if _budget_remaining() <= 0:
+                errors.append("attempt budget exhausted")
+                break
             print(
                 f"      [AI {_elapsed(started)}] OpenRouter {model_name} "
                 f"attempt {attempt + 1}/{attempts}"
@@ -352,9 +468,21 @@ def _request_openrouter_with_fallback_model(
                 )
                 _breaker_record(model_name, True)
                 return result
+            except AttemptBudgetExhausted:
+                errors.append("attempt budget exhausted")
+                raise
+            except SpendLedgerError as error:
+                errors.append(f"{model_name}: {error}")
+                if _is_free_model(model_name):
+                    break
+                print(
+                    f"      [AI {_elapsed(started)}] paid route refused; "
+                    "trying remaining free OpenRouter models"
+                )
+                break
             except ProviderResponseError as error:
                 transient = error.status_code in TRANSIENT_STATUS_CODES
-                if transient and attempt < attempts - 1:
+                if transient and attempt < attempts - 1 and _budget_remaining() > 0:
                     delay = _retry_delay(error, attempt)
                     print(
                         f"      [AI {_elapsed(started)}] {model_name} returned "
@@ -365,14 +493,14 @@ def _request_openrouter_with_fallback_model(
                 errors.append(f"{model_name}: {error}")
                 _breaker_record(model_name, False)
                 if not error.can_try_alternate_model:
-                    break
+                    raise
                 print(
                     f"      [AI {_elapsed(started)}] {model_name} unavailable; "
                     "switching to the next OpenRouter model"
                 )
                 break
             except Exception as error:
-                if attempt < attempts - 1:
+                if attempt < attempts - 1 and _budget_remaining() > 0:
                     delay = _retry_delay(
                         ProviderResponseError("OpenRouter", str(error)), attempt
                     )
@@ -390,8 +518,6 @@ def _request_openrouter_with_fallback_model(
                 )
                 break
         else:
-            continue
-        if model_index < len(models) - 1:
             continue
     raise RuntimeError("OpenRouter fallback chain exhausted: " + " | ".join(errors))
 
@@ -412,12 +538,17 @@ def _request_google_gemini(
     model: str,
     max_output_tokens: int,
 ) -> str:
+    if cap_enabled():
+        raise SpendLedgerError(
+            "Direct Gemini is unmetered and is refused while a daily AI spend cap is set"
+        )
     url, headers, payload = _build_google_gemini_request(
         api_key=api_key,
         model=model,
         prompt=prompt,
         max_output_tokens=max_output_tokens,
     )
+    _consume_attempt()
     response = requests.post(url, headers=headers, json=payload, timeout=90)
     data = _json_body(response)
     if not response.ok:
@@ -463,6 +594,8 @@ def _request_google_gemini_with_retry(
     attempts = _retry_attempts()
     started = time.perf_counter()
     for attempt in range(attempts):
+        if _budget_remaining() <= 0:
+            raise AttemptBudgetExhausted("AI attempt budget exhausted")
         print(
             f"      [AI {_elapsed(started)}] Google Gemini {model} "
             f"attempt {attempt + 1}/{attempts}"
@@ -477,7 +610,13 @@ def _request_google_gemini_with_retry(
             print(f"      [AI {_elapsed(started)}] Google Gemini succeeded")
             return result
         except ProviderResponseError as error:
-            if error.status_code in TRANSIENT_STATUS_CODES and attempt < attempts - 1:
+            if error.status_code == 401:
+                raise
+            if (
+                error.status_code in TRANSIENT_STATUS_CODES
+                and attempt < attempts - 1
+                and _budget_remaining() > 0
+            ):
                 delay = _retry_delay(error, attempt)
                 print(
                     f"      [AI {_elapsed(started)}] Google Gemini returned "
@@ -486,6 +625,16 @@ def _request_google_gemini_with_retry(
                 time.sleep(delay)
                 continue
             raise
+
+
+def _should_rotate_key(error: Exception) -> bool:
+    if isinstance(error, AttemptBudgetExhausted):
+        return False
+    if isinstance(error, SpendLedgerError):
+        return False
+    if isinstance(error, ProviderResponseError):
+        return error.status_code in _KEY_ROTATE_STATUS_CODES or error.status_code is None
+    return True
 
 
 def _try_provider_keys(
@@ -500,6 +649,9 @@ def _try_provider_keys(
 
     last_error: Exception | None = None
     for _ in range(ring.count):
+        if _budget_remaining() <= 0:
+            last_error = AttemptBudgetExhausted("AI attempt budget exhausted")
+            break
         key = ring.current()
         if not key:
             break
@@ -507,6 +659,8 @@ def _try_provider_keys(
             return request(key), None
         except Exception as error:
             last_error = error
+            if not _should_rotate_key(error):
+                break
         if ring.count > 1:
             ring.rotate()
     return None, last_error
@@ -520,49 +674,59 @@ def generate_gemini_text(
     max_output_tokens: int = 768,
 ) -> str:
     """Generate through OpenRouter models, then direct Google Gemini."""
-    errors: list[str] = []
-    openrouter_ring = openrouter_keys()
-    openrouter_request = lambda key: _request_openrouter_with_fallback_model(
-        key,
-        prompt,
-        model=model,
-        max_output_tokens=max_output_tokens,
-    )
-
-    if api_key:
-        try:
-            return openrouter_request(api_key)
-        except Exception as error:
-            errors.append(str(error))
-    else:
-        result, error = _try_provider_keys(
-            openrouter_ring,
-            openrouter_request,
-            provider_name="OpenRouter",
-        )
-        if result:
-            return result
-        if error:
-            errors.append(str(error))
-
-    result, error = _try_provider_keys(
-        gemini_keys(),
-        lambda key: _request_google_gemini_with_retry(
+    _begin_attempt_budget()
+    try:
+        errors: list[str] = []
+        openrouter_ring = openrouter_keys()
+        openrouter_request = lambda key: _request_openrouter_with_fallback_model(
             key,
             prompt,
-            model=GEMINI_FALLBACK_MODEL,
+            model=model,
             max_output_tokens=max_output_tokens,
-        ),
-        provider_name="Google Gemini",
-    )
-    if result:
-        return result
-    if error:
-        errors.append(str(error))
+        )
 
-    if errors:
-        raise RuntimeError("; ".join(errors))
-    raise RuntimeError(
-        "No AI text provider is configured. Add OPENROUTER_API_KEY or "
-        "GEMINI_API_KEY/GOOGLE_API_KEY to .env."
-    )
+        if api_key:
+            try:
+                return openrouter_request(api_key)
+            except Exception as error:
+                errors.append(str(error))
+        else:
+            result, error = _try_provider_keys(
+                openrouter_ring,
+                openrouter_request,
+                provider_name="OpenRouter",
+            )
+            if result:
+                return result
+            if error:
+                errors.append(str(error))
+
+        if cap_enabled():
+            errors.append(
+                "Direct Gemini fallback refused while AI_DAILY_SPEND_CAP_USD is set "
+                "because Gemini usage cannot be metered safely"
+            )
+        else:
+            result, error = _try_provider_keys(
+                gemini_keys(),
+                lambda key: _request_google_gemini_with_retry(
+                    key,
+                    prompt,
+                    model=GEMINI_FALLBACK_MODEL,
+                    max_output_tokens=max_output_tokens,
+                ),
+                provider_name="Google Gemini",
+            )
+            if result:
+                return result
+            if error:
+                errors.append(str(error))
+
+        if errors:
+            raise RuntimeError("; ".join(errors))
+        raise RuntimeError(
+            "No AI text provider is configured. Add OPENROUTER_API_KEY or "
+            "GEMINI_API_KEY/GOOGLE_API_KEY to .env."
+        )
+    finally:
+        _attempt_budget.set(None)

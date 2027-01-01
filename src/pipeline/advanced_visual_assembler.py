@@ -5,6 +5,8 @@ Optimized for YouTube Shorts algorithm with first-3-second hook effects.
 """
 import os
 import random
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -143,6 +145,20 @@ def run_ffmpeg_with_progress(ffmpeg_cmd: list[str], duration: float, label: str,
         except OSError:
             pass
 
+
+
+def close_moviepy_clips(*clips) -> None:
+    """Release MoviePy clips; safe on None and nested sequences."""
+    for clip in clips:
+        if clip is None:
+            continue
+        if isinstance(clip, (list, tuple)):
+            close_moviepy_clips(*clip)
+            continue
+        try:
+            clip.close()
+        except Exception:
+            pass
 
 
 def load_requested_audio(audio_path: str):
@@ -1913,391 +1929,383 @@ def assemble_advanced_video(
     
     start_time = time.time()
     total_steps = 6
-    
+    processed_clips: list = []
+    base_clip = None
+    audio_clip = None
+    subtitle_clips: list = []
+    final = None
+
     def print_progress(step: str, current: int):
         elapsed = time.time() - start_time
         print(f"      [{current}/{total_steps}] {step} | Elapsed: {elapsed:.1f}s", flush=True)
     
-    print_progress("Loading audio", 1)
+    try:
+        print_progress("Loading audio", 1)
+
+        # Get target duration from audio; requested narration audio must load or the render fails.
+        duration = story_output.duration_seconds
+        if audio_path:
+            audio_clip = load_requested_audio(audio_path)
+            duration = audio_clip.duration
     
-    # Get target duration from audio; requested narration audio must load or the render fails.
-    duration = story_output.duration_seconds
-    audio_clip = None
-    if audio_path:
-        audio_clip = load_requested_audio(audio_path)
-        duration = audio_clip.duration
+        print_progress("Processing clips with VIRAL pacing", 2)
     
-    print_progress("Processing clips with VIRAL pacing", 2)
-    
-    # Target dimensions
-    video_preset = PipelineConfig.get_video_preset()
-    encoder = choose_encoder(
-        detect_encoder_names(),
-        video_preset.codec,
-        getattr(PipelineConfig, "use_hardware_encoder", False),
-        verify_hardware=True,
-    )
-    encoder_preset = "p5" if encoder == "h264_nvenc" else video_preset.preset
-    if encoder == video_preset.codec:
-        print(f"      Software encoder selected: {encoder}")
-    elif encoder != video_preset.codec:
-        print(f"      Hardware encoder selected: {encoder}")
-    target_width, target_height = PipelineConfig.target_resolution
-    target_fps = getattr(PipelineConfig, "target_fps", video_preset.fps)
-    grain_key = (target_width, target_height, 10)
-    if grain_key not in _GRAIN_CACHE:
-        _cache_store(_GRAIN_CACHE, grain_key, create_film_grain(
-            (target_width, target_height), intensity=grain_key[2]
-        ), max_size=2)
-    film_grain = _GRAIN_CACHE[grain_key]
-    
-    # Calculate viral pacing - faster cuts in first half.
-    # Category-aware preset overrides the generic VIRAL_CONFIG pacing.
-    from pipeline.pacing_config import get_pacing_preset
-    category = getattr(story_output, "content_category", "mystery")
-    pacing_preset = get_pacing_preset(category)
-    timeline_beats = tuple(getattr(edit_timeline, "beats", ()) or ())
-    if clips and len(timeline_beats) > len(clips):
-        # Retention sub-beats outnumber clips: merge consecutive beats into one
-        # per clip (first beat's effect/transition) so the clips still cover the audio.
-        from dataclasses import replace
-        cuts = [round(k * len(timeline_beats) / len(clips)) for k in range(len(clips) + 1)]
-        timeline_beats = tuple(
-            replace(timeline_beats[a], end=timeline_beats[b - 1].end)
-            for a, b in zip(cuts, cuts[1:])
-            if b > a
+        # Target dimensions
+        video_preset = PipelineConfig.get_video_preset()
+        encoder = choose_encoder(
+            detect_encoder_names(),
+            video_preset.codec,
+            getattr(PipelineConfig, "use_hardware_encoder", False),
+            verify_hardware=True,
         )
-    reveal_beat = next(
-        (
-            beat
-            for beat in timeline_beats
-            if str(getattr(beat, "effect", "")).strip().lower() == "reveal"
-        ),
-        None,
-    )
-    if timeline_beats:
-        segment_durations = [
-            max(0.05, float(beat.end) - float(beat.start))
-            for beat in timeline_beats[: len(clips)]
-        ]
-        if len(segment_durations) < len(clips):
-            segment_durations.extend(
-                calculate_viral_pacing(
-                    max(0.05, duration - sum(segment_durations)),
-                    len(clips) - len(segment_durations),
-                    pacing_preset,
-                )
+        encoder_preset = "p5" if encoder == "h264_nvenc" else video_preset.preset
+        if encoder == video_preset.codec:
+            print(f"      Software encoder selected: {encoder}")
+        elif encoder != video_preset.codec:
+            print(f"      Hardware encoder selected: {encoder}")
+        target_width, target_height = PipelineConfig.target_resolution
+        target_fps = getattr(PipelineConfig, "target_fps", video_preset.fps)
+        grain_key = (target_width, target_height, 10)
+        if grain_key not in _GRAIN_CACHE:
+            _cache_store(_GRAIN_CACHE, grain_key, create_film_grain(
+                (target_width, target_height), intensity=grain_key[2]
+            ), max_size=2)
+        film_grain = _GRAIN_CACHE[grain_key]
+    
+        # Calculate viral pacing - faster cuts in first half.
+        # Category-aware preset overrides the generic VIRAL_CONFIG pacing.
+        from pipeline.pacing_config import get_pacing_preset
+        category = getattr(story_output, "content_category", "mystery")
+        pacing_preset = get_pacing_preset(category)
+        timeline_beats = tuple(getattr(edit_timeline, "beats", ()) or ())
+        if clips and len(timeline_beats) > len(clips):
+            # Retention sub-beats outnumber clips: merge consecutive beats into one
+            # per clip (first beat's effect/transition) so the clips still cover the audio.
+            from dataclasses import replace
+            cuts = [round(k * len(timeline_beats) / len(clips)) for k in range(len(clips) + 1)]
+            timeline_beats = tuple(
+                replace(timeline_beats[a], end=timeline_beats[b - 1].end)
+                for a, b in zip(cuts, cuts[1:])
+                if b > a
             )
-        print(f"      Beat-driven pacing: {[f'{d:.1f}s' for d in segment_durations]}")
-    else:
-        segment_durations = calculate_viral_pacing(duration, len(clips), pacing_preset)
-    print(f"      Viral pacing ({category}): {[f'{d:.1f}s' for d in segment_durations]}")
-    
-    processed_clips = []
-    transition_points = []
-    transition_padding = -0.10
-    
-    for i, clip_segment in enumerate(clips):
-        if not os.path.exists(clip_segment.path):
-            print(f"      Warning: Clip not found: {clip_segment.path}")
-            continue
-        
-        try:
-            clip = VideoFileClip(clip_segment.path)
-            
-            # Get segment duration from viral pacing
-            seg_dur = segment_durations[i] if i < len(segment_durations) else 2.5
-            seg_dur = min(seg_dur, clip.duration - clip_segment.start_time)
-            
-            # Subclip from start_time
-            if clip_segment.start_time > 0 and clip_segment.start_time < clip.duration:
-                clip = clip.subclip(clip_segment.start_time, clip_segment.start_time + seg_dur)
-            else:
-                clip = clip.subclip(0, min(seg_dur, clip.duration))
-            
-            # Resize to 9:16
-            src_w, src_h = clip.size
-            src_aspect = src_w / src_h
-            target_aspect = target_width / target_height
-            
-            if src_aspect > target_aspect:
-                new_height = target_height
-                new_width = int(new_height * src_aspect)
-                clip = clip.resize(height=new_height)
-                x_center = new_width // 2
-                clip = clip.crop(x1=x_center - target_width//2, x2=x_center + target_width//2)
-            else:
-                new_width = target_width
-                clip = clip.resize(width=new_width)
-                new_height = int(new_width / src_aspect)
-                if new_height >= target_height:
-                    y_center = new_height // 2
-                    clip = clip.crop(y1=y_center - target_height//2, y2=y_center + target_height//2)
-            
-            if i > 0:
-                clip = clip.crossfadein(abs(transition_padding))
-            if i < len(clips) - 1:
-                clip = clip.crossfadeout(abs(transition_padding))
-            processed_clips.append(clip)
-            
-            # Store transition point
-            if i < len(clips) - 1:
-                if i < len(timeline_beats):
-                    effect = str(getattr(timeline_beats[i], "effect", "none"))
-                    transition = {
-                        "reveal": TransitionEffect(type="dip_black", duration=0.25),
-                        "hook_zoom": TransitionEffect(type="zoom", duration=0.2),
-                        "push_in": TransitionEffect(type="zoom", duration=0.25),
-                        "pattern_interrupt": TransitionEffect(type="crossfade", duration=0.2),
-                    }.get(
-                        effect,
-                        TransitionEffect(type="crossfade", duration=0.2),
+        reveal_beat = next(
+            (
+                beat
+                for beat in timeline_beats
+                if str(getattr(beat, "effect", "")).strip().lower() == "reveal"
+            ),
+            None,
+        )
+        if timeline_beats:
+            segment_durations = [
+                max(0.05, float(beat.end) - float(beat.start))
+                for beat in timeline_beats[: len(clips)]
+            ]
+            if len(segment_durations) < len(clips):
+                segment_durations.extend(
+                    calculate_viral_pacing(
+                        max(0.05, duration - sum(segment_durations)),
+                        len(clips) - len(segment_durations),
+                        pacing_preset,
                     )
+                )
+            print(f"      Beat-driven pacing: {[f'{d:.1f}s' for d in segment_durations]}")
+        else:
+            segment_durations = calculate_viral_pacing(duration, len(clips), pacing_preset)
+        print(f"      Viral pacing ({category}): {[f'{d:.1f}s' for d in segment_durations]}")
+    
+        transition_points = []
+        transition_padding = -0.10
+    
+        for i, clip_segment in enumerate(clips):
+            if not os.path.exists(clip_segment.path):
+                print(f"      Warning: Clip not found: {clip_segment.path}")
+                continue
+        
+            try:
+                clip = VideoFileClip(clip_segment.path)
+            
+                # Get segment duration from viral pacing
+                seg_dur = segment_durations[i] if i < len(segment_durations) else 2.5
+                seg_dur = min(seg_dur, clip.duration - clip_segment.start_time)
+            
+                # Subclip from start_time
+                if clip_segment.start_time > 0 and clip_segment.start_time < clip.duration:
+                    clip = clip.subclip(clip_segment.start_time, clip_segment.start_time + seg_dur)
                 else:
-                    transition = select_transition_for_mood(clip_segment.intensity, archetype_name)
-                transition_points.append(transition)
+                    clip = clip.subclip(0, min(seg_dur, clip.duration))
+            
+                # Resize to 9:16
+                src_w, src_h = clip.size
+                src_aspect = src_w / src_h
+                target_aspect = target_width / target_height
+            
+                if src_aspect > target_aspect:
+                    new_height = target_height
+                    new_width = int(new_height * src_aspect)
+                    clip = clip.resize(height=new_height)
+                    x_center = new_width // 2
+                    clip = clip.crop(x1=x_center - target_width//2, x2=x_center + target_width//2)
+                else:
+                    new_width = target_width
+                    clip = clip.resize(width=new_width)
+                    new_height = int(new_width / src_aspect)
+                    if new_height >= target_height:
+                        y_center = new_height // 2
+                        clip = clip.crop(y1=y_center - target_height//2, y2=y_center + target_height//2)
+            
+                if i > 0:
+                    clip = clip.crossfadein(abs(transition_padding))
+                if i < len(clips) - 1:
+                    clip = clip.crossfadeout(abs(transition_padding))
+                processed_clips.append(clip)
+            
+                # Store transition point
+                if i < len(clips) - 1:
+                    if i < len(timeline_beats):
+                        effect = str(getattr(timeline_beats[i], "effect", "none"))
+                        transition = {
+                            "reveal": TransitionEffect(type="dip_black", duration=0.25),
+                            "hook_zoom": TransitionEffect(type="zoom", duration=0.2),
+                            "push_in": TransitionEffect(type="zoom", duration=0.25),
+                            "pattern_interrupt": TransitionEffect(type="crossfade", duration=0.2),
+                        }.get(
+                            effect,
+                            TransitionEffect(type="crossfade", duration=0.2),
+                        )
+                    else:
+                        transition = select_transition_for_mood(clip_segment.intensity, archetype_name)
+                    transition_points.append(transition)
                 
-        except Exception as e:
-            print(f"      Warning: Error processing clip: {e}")
+            except Exception as e:
+                print(f"      Warning: Error processing clip: {e}")
     
-    if not processed_clips:
-        raise FileNotFoundError("No clips could be processed")
+        if not processed_clips:
+            raise FileNotFoundError("No clips could be processed")
     
-    print_progress("Applying transitions", 3)
+        print_progress("Applying transitions", 3)
     
-    # Concatenate clips with simple method (transitions applied in effects)
-    if len(processed_clips) == 1:
-        # Single clip - loop if needed
-        base_clip = processed_clips[0]
-        if base_clip.duration < duration:
-            n_loops = int(duration / base_clip.duration) + 1
-            base_clip = concatenate_videoclips([base_clip] * n_loops, method="compose")
-            base_clip = base_clip.subclip(0, duration)
-    else:
-        # Multiple clips - concatenate with crossfade
-        base_clip = concatenate_videoclips(processed_clips, method="compose", padding=transition_padding)
-        if base_clip.duration > duration:
-            base_clip = base_clip.subclip(0, duration)
-        elif base_clip.duration < duration:
-            base_clip = base_clip.fx(
-                vfx.freeze,
-                t=max(0.0, base_clip.duration - 1.0 / target_fps),
-                freeze_duration=duration - base_clip.duration,
+        # Concatenate clips with simple method (transitions applied in effects)
+        if len(processed_clips) == 1:
+            # Single clip - loop if needed
+            base_clip = processed_clips[0]
+            if base_clip.duration < duration:
+                n_loops = int(duration / base_clip.duration) + 1
+                base_clip = concatenate_videoclips([base_clip] * n_loops, method="compose")
+                base_clip = base_clip.subclip(0, duration)
+        else:
+            # Multiple clips - concatenate with crossfade
+            base_clip = concatenate_videoclips(processed_clips, method="compose", padding=transition_padding)
+            if base_clip.duration > duration:
+                base_clip = base_clip.subclip(0, duration)
+            elif base_clip.duration < duration:
+                base_clip = base_clip.fx(
+                    vfx.freeze,
+                    t=max(0.0, base_clip.duration - 1.0 / target_fps),
+                    freeze_duration=duration - base_clip.duration,
+                )
+    
+        print_progress("Applying VIRAL effects (hook zoom + drift)", 4)
+    
+        # Determine zoom drift direction for variety
+        zoom_in_direction = random.choice([True, False])
+        clip_duration = duration
+        hook_overlay = (
+            None
+            if getattr(story_output, "precise_caption_timing", False)
+            else create_hook_text_overlay(story_output, archetype_name, (target_width, target_height))
+        )
+        interrupt_times = []
+        interrupt_base_times = pacing_preset.get("pattern_interrupt_base_times",
+                                                  VIRAL_CONFIG["pattern_interrupt_base_times"])
+        if VIRAL_CONFIG.get("pattern_interrupt_enabled"):
+            for base_time in interrupt_base_times:
+                if VIRAL_CONFIG.get("pattern_interrupt_randomize", False):
+                    randomized = max(0.6, base_time + random.uniform(-VIRAL_CONFIG.get("pattern_interrupt_randomize_range", 0.5), VIRAL_CONFIG.get("pattern_interrupt_randomize_range", 0.5)))
+                    interrupt_times.append(randomized)
+                else:
+                    interrupt_times.append(base_time)
+    
+        # How long the thumbnail card stays on screen (no hook effects)
+        THUMBNAIL_DURATION = VIRAL_CONFIG.get("hook_text_duration", 2.5)
+
+        # Archetype-specific hook configuration (punch-in, flash, shake timing)
+        hook_config = get_hook_config(archetype_name)
+
+        # Apply time-aware cinematic effects with FULL RETENTION OPTIMIZATION
+        def add_viral_effects(get_frame, t):
+            """
+            Time-aware effects for MAXIMUM RETENTION:
+            - Thumbnail card (first THUMBNAIL_DURATION): clean frame + viral text overlay
+            - After card: hook zoom + pattern interrupts + reveal flash + continuous effects
+            """
+            frame = get_frame(t)
+
+            # ═══════════════════════════════════════════════════════════════════════
+            # THUMBNAIL CARD PERIOD — clean frame, no hook effects
+            # ═══════════════════════════════════════════════════════════════════════
+            if t < THUMBNAIL_DURATION:
+                # Continuous effects only (no hook zoom/shake/flash)
+                result = apply_cinematic_grade(frame)
+                result = apply_final_polish(result)
+
+                result = np.clip(result.astype(np.int16) + film_grain, 0, 255).astype(np.uint8)
+                result = apply_vignette(result, strength=0.35)
+
+                if VIRAL_CONFIG['hidden_shadow_enabled']:
+                    result = apply_hidden_shadow(result, t, clip_duration)
+                if VIRAL_CONFIG['hidden_text_enabled']:
+                    result = apply_hidden_text(result, t, clip_duration)
+
+                if not branding:
+                    result = apply_engagement_overlay(result, t, clip_duration,
+                                                      (target_width, target_height))
+
+                # Thumbnail card overlay with fade-in
+                if hook_overlay is not None:
+                    if t < 0.3:
+                        fade_alpha = t / 0.3
+                        dimmed = hook_overlay.copy()
+                        dimmed[:, :, 3] = (dimmed[:, :, 3] * fade_alpha).astype(np.uint8)
+                        result = blend_rgba_overlay(result, dimmed)
+                    else:
+                        result = blend_rgba_overlay(result, hook_overlay)
+
+                return result
+
+            # ═══════════════════════════════════════════════════════════════════════
+            # POST-CARD — hook zoom + full retention effects
+            # ═══════════════════════════════════════════════════════════════════════
+            frame = apply_hook_zoom(frame, t, clip_duration, is_first_clip=True, hook_config=hook_config)
+            frame = apply_pattern_interrupt(frame, t, clip_duration, interrupt_times_cache=interrupt_times)
+            frame = apply_reveal_flash(
+                frame,
+                t,
+                clip_duration,
+                enabled=(not timeline_beats or reveal_beat is not None),
+                reveal_time=(float(reveal_beat.start) if reveal_beat is not None else None),
             )
-    
-    print_progress("Applying VIRAL effects (hook zoom + drift)", 4)
-    
-    # Determine zoom drift direction for variety
-    zoom_in_direction = random.choice([True, False])
-    clip_duration = duration
-    hook_overlay = (
-        None
-        if getattr(story_output, "precise_caption_timing", False)
-        else create_hook_text_overlay(story_output, archetype_name, (target_width, target_height))
-    )
-    interrupt_times = []
-    interrupt_base_times = pacing_preset.get("pattern_interrupt_base_times",
-                                              VIRAL_CONFIG["pattern_interrupt_base_times"])
-    if VIRAL_CONFIG.get("pattern_interrupt_enabled"):
-        for base_time in interrupt_base_times:
-            if VIRAL_CONFIG.get("pattern_interrupt_randomize", False):
-                randomized = max(0.6, base_time + random.uniform(-VIRAL_CONFIG.get("pattern_interrupt_randomize_range", 0.5), VIRAL_CONFIG.get("pattern_interrupt_randomize_range", 0.5)))
-                interrupt_times.append(randomized)
-            else:
-                interrupt_times.append(base_time)
-    
-    # How long the thumbnail card stays on screen (no hook effects)
-    THUMBNAIL_DURATION = VIRAL_CONFIG.get("hook_text_duration", 2.5)
+            frame = apply_zoom_drift(frame, t, clip_duration, zoom_in=zoom_in_direction)
 
-    # Archetype-specific hook configuration (punch-in, flash, shake timing)
-    hook_config = get_hook_config(archetype_name)
-
-    # Apply time-aware cinematic effects with FULL RETENTION OPTIMIZATION
-    def add_viral_effects(get_frame, t):
-        """
-        Time-aware effects for MAXIMUM RETENTION:
-        - Thumbnail card (first THUMBNAIL_DURATION): clean frame + viral text overlay
-        - After card: hook zoom + pattern interrupts + reveal flash + continuous effects
-        """
-        frame = get_frame(t)
-
-        # ═══════════════════════════════════════════════════════════════════════
-        # THUMBNAIL CARD PERIOD — clean frame, no hook effects
-        # ═══════════════════════════════════════════════════════════════════════
-        if t < THUMBNAIL_DURATION:
-            # Continuous effects only (no hook zoom/shake/flash)
             result = apply_cinematic_grade(frame)
             result = apply_final_polish(result)
 
             result = np.clip(result.astype(np.int16) + film_grain, 0, 255).astype(np.uint8)
-            result = apply_vignette(result, strength=0.35)
+            result = apply_vignette(result, strength=0.3)
 
             if VIRAL_CONFIG['hidden_shadow_enabled']:
                 result = apply_hidden_shadow(result, t, clip_duration)
+            if VIRAL_CONFIG['subliminal_flash_enabled']:
+                result = apply_subliminal_flash(result, t, clip_duration)
             if VIRAL_CONFIG['hidden_text_enabled']:
                 result = apply_hidden_text(result, t, clip_duration)
 
-            if not branding:
+            if branding:
+                cta = str(branding.get("cta", "")).strip()
+                if cta and t >= duration - 2.5:
+                    result = blend_rgba_overlay(
+                        result,
+                        create_brand_cta_overlay(
+                            (target_width, target_height),
+                            cta,
+                            str(branding.get("accent_color", "#FFFFFF")),
+                        ),
+                    )
+            else:
                 result = apply_engagement_overlay(result, t, clip_duration,
                                                   (target_width, target_height))
-
-            # Thumbnail card overlay with fade-in
-            if hook_overlay is not None:
-                if t < 0.3:
-                    fade_alpha = t / 0.3
-                    dimmed = hook_overlay.copy()
-                    dimmed[:, :, 3] = (dimmed[:, :, 3] * fade_alpha).astype(np.uint8)
-                    result = blend_rgba_overlay(result, dimmed)
-                else:
-                    result = blend_rgba_overlay(result, hook_overlay)
-
-            return result
-
-        # ═══════════════════════════════════════════════════════════════════════
-        # POST-CARD — hook zoom + full retention effects
-        # ═══════════════════════════════════════════════════════════════════════
-        frame = apply_hook_zoom(frame, t, clip_duration, is_first_clip=True, hook_config=hook_config)
-        frame = apply_pattern_interrupt(frame, t, clip_duration, interrupt_times_cache=interrupt_times)
-        frame = apply_reveal_flash(
-            frame,
-            t,
-            clip_duration,
-            enabled=(not timeline_beats or reveal_beat is not None),
-            reveal_time=(float(reveal_beat.start) if reveal_beat is not None else None),
-        )
-        frame = apply_zoom_drift(frame, t, clip_duration, zoom_in=zoom_in_direction)
-
-        result = apply_cinematic_grade(frame)
-        result = apply_final_polish(result)
-
-        result = np.clip(result.astype(np.int16) + film_grain, 0, 255).astype(np.uint8)
-        result = apply_vignette(result, strength=0.3)
-
-        if VIRAL_CONFIG['hidden_shadow_enabled']:
-            result = apply_hidden_shadow(result, t, clip_duration)
-        if VIRAL_CONFIG['subliminal_flash_enabled']:
-            result = apply_subliminal_flash(result, t, clip_duration)
-        if VIRAL_CONFIG['hidden_text_enabled']:
-            result = apply_hidden_text(result, t, clip_duration)
-
-        if branding:
-            cta = str(branding.get("cta", "")).strip()
-            if cta and t >= duration - 2.5:
-                result = blend_rgba_overlay(
-                    result,
-                    create_brand_cta_overlay(
-                        (target_width, target_height),
-                        cta,
-                        str(branding.get("accent_color", "#FFFFFF")),
-                    ),
+            
+            # CHANNEL WATERMARK (appears after first 3 seconds)
+            if t > 3.0:
+                watermark = (
+                    create_brand_overlay((target_width, target_height), branding)
+                    if branding
+                    else create_watermark_overlay((target_width, target_height))
                 )
-        else:
-            result = apply_engagement_overlay(result, t, clip_duration,
-                                              (target_width, target_height))
+                result = blend_rgba_overlay(result, watermark)
             
-        # CHANNEL WATERMARK (appears after first 3 seconds)
-        if t > 3.0:
-            watermark = (
-                create_brand_overlay((target_width, target_height), branding)
-                if branding
-                else create_watermark_overlay((target_width, target_height))
+            return result
+    
+        base_clip = base_clip.fl(add_viral_effects)
+        final_hold = 1.0
+        base_clip = base_clip.fx(
+            vfx.freeze,
+            t=max(0.0, duration - 1.0 / target_fps),
+            freeze_duration=final_hold,
+        )
+    
+        # Ensure clip properties
+        base_clip.duration = float(duration)
+        base_clip.fps = float(target_fps)
+    
+        print_progress("Adding subtitles", 5)
+    
+        subtitle_clips = build_kinetic_subtitle_clips(
+            story_output, target_width, target_height, branding=branding
+        )
+    
+        # Composite with explicit size
+        final = CompositeVideoClip([base_clip] + subtitle_clips, size=(target_width, target_height))
+        final.duration = float(duration + final_hold)
+        final.fps = float(target_fps)
+    
+        # Add audio (explicit mute only when no narration was requested)
+        final = attach_requested_audio(final, audio_clip)
+    
+        print_progress("Encoding video", 6)
+        print("      Encode: MoviePy render starting (single pass, final quality)...")
+    
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+    
+        # Encode once with the configured quality profile. The temp file preserves
+        # atomic output semantics without the old second full-media remux pass.
+        temp_output = str(Path(output_path).with_suffix('.temp.mp4'))
+
+        def _write_video(selected_encoder: str, selected_preset: str) -> None:
+            final.write_videofile(
+                temp_output,
+                fps=target_fps,
+                codec=selected_encoder,
+                preset=selected_preset,
+                audio_codec=video_preset.audio_codec,
+                audio_bitrate=video_preset.audio_bitrate,
+                ffmpeg_params=video_preset.get_ffmpeg_params(selected_encoder),
+                logger=TerminalEncodingLogger("MoviePy render").impl,
             )
-            result = blend_rgba_overlay(result, watermark)
-            
-        return result
-    
-    base_clip = base_clip.fl(add_viral_effects)
-    final_hold = 1.0
-    base_clip = base_clip.fx(
-        vfx.freeze,
-        t=max(0.0, duration - 1.0 / target_fps),
-        freeze_duration=final_hold,
-    )
-    
-    # Ensure clip properties
-    base_clip.duration = float(duration)
-    base_clip.fps = float(target_fps)
-    
-    print_progress("Adding subtitles", 5)
-    
-    subtitle_clips = build_kinetic_subtitle_clips(
-        story_output, target_width, target_height, branding=branding
-    )
-    
-    # Composite with explicit size
-    final = CompositeVideoClip([base_clip] + subtitle_clips, size=(target_width, target_height))
-    final.duration = float(duration + final_hold)
-    final.fps = float(target_fps)
-    
-    # Add audio (explicit mute only when no narration was requested)
-    final = attach_requested_audio(final, audio_clip)
-    
-    print_progress("Encoding video", 6)
-    print("      Encode: MoviePy render starting (single pass, final quality)...")
-    
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    
-    # Encode once with the configured quality profile. The temp file preserves
-    # atomic output semantics without the old second full-media remux pass.
-    temp_output = str(Path(output_path).with_suffix('.temp.mp4'))
 
-    def _write_video(selected_encoder: str, selected_preset: str) -> None:
-        final.write_videofile(
-            temp_output,
-            fps=target_fps,
-            codec=selected_encoder,
-            preset=selected_preset,
-            audio_codec=video_preset.audio_codec,
-            audio_bitrate=video_preset.audio_bitrate,
-            ffmpeg_params=video_preset.get_ffmpeg_params(selected_encoder),
-            logger=TerminalEncodingLogger("MoviePy render").impl,
-        )
-
-    try:
-        _write_video(encoder, encoder_preset)
-    except Exception as encode_error:
-        error_text = str(encode_error).lower()
-        nvenc_failed = encoder == "h264_nvenc" and any(
-            marker in error_text
-            for marker in ("nvcuda.dll", "nvenc", "cuda", "cannot load")
-        )
-        if not nvenc_failed:
-            raise
-
-        # FFmpeg can pass the encoder-list check while the NVIDIA runtime is
-        # unavailable. Remove the partial file and finish on CPU instead.
         try:
-            if os.path.exists(temp_output):
-                os.remove(temp_output)
-        except OSError:
-            pass
-        encoder = "libx264"
-        encoder_preset = video_preset.preset
-        print(
-            "      NVENC unavailable (nvcuda.dll could not load); "
-            "retrying encode with CPU libx264"
-        )
-        _write_video(encoder, encoder_preset)
-    print("      Encode complete")
-    os.replace(temp_output, output_path)
-    
-    # Cleanup
-    for clip in processed_clips:
-        clip.close()
-    base_clip.close()
-    if audio_clip is not None:
-        audio_clip.close()
-    
-    elapsed_total = time.time() - start_time
-    print(f"      Completed in {elapsed_total:.1f}s")
-    
-    return output_path
+            _write_video(encoder, encoder_preset)
+        except Exception as encode_error:
+            error_text = str(encode_error).lower()
+            nvenc_failed = encoder == "h264_nvenc" and any(
+                marker in error_text
+                for marker in ("nvcuda.dll", "nvenc", "cuda", "cannot load")
+            )
+            if not nvenc_failed:
+                raise
 
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# OUTLIER EFFECT FUNCTIONS
-# ═══════════════════════════════════════════════════════════════════════════════
+            # FFmpeg can pass the encoder-list check while the NVIDIA runtime is
+            # unavailable. Remove the partial file and finish on CPU instead.
+            try:
+                if os.path.exists(temp_output):
+                    os.remove(temp_output)
+            except OSError:
+                pass
+            encoder = "libx264"
+            encoder_preset = video_preset.preset
+            print(
+                "      NVENC unavailable (nvcuda.dll could not load); "
+                "retrying encode with CPU libx264"
+            )
+            _write_video(encoder, encoder_preset)
+        print("      Encode complete")
+        os.replace(temp_output, output_path)
+    
+        elapsed_total = time.time() - start_time
+        print(f"      Completed in {elapsed_total:.1f}s")
+        return output_path
+    finally:
+        close_moviepy_clips(*processed_clips, base_clip, audio_clip, final, *subtitle_clips)
 
 def apply_hidden_shadow(frame: np.ndarray, t: float, clip_duration: float) -> np.ndarray:
     """

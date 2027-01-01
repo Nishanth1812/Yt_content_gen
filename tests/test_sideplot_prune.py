@@ -1,10 +1,12 @@
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from pipeline.sideplot_runner import KEPT_OUTPUTS, _prune_outputs
+from scripts.prune_work_dirs import find_prunable
 
 
 class PruneOutputsTest(unittest.TestCase):
@@ -35,6 +37,27 @@ class PruneOutputsTest(unittest.TestCase):
             before = {p.name for p in work.iterdir()}
             _prune_outputs(work)
             self.assertEqual({p.name for p in work.iterdir()}, before)
+
+
+class ProvenWorkDirPruneTest(unittest.TestCase):
+    def test_symlink_and_excluded_names_are_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            run = work / "scheduled_run"
+            run.mkdir(parents=True)
+            link = work / "linked_run"
+            link.symlink_to(run, target_is_directory=True)
+            old = time.time() - 40 * 86400
+            os.utime(run, (old, old))
+            eligible = {run.resolve()}
+            targets = find_prunable(
+                [work],
+                eligible,
+                14,
+                exclude_names={"scheduled_run"},
+            )
+            self.assertEqual(targets, [])
 
 
 if __name__ == "__main__":

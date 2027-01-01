@@ -973,8 +973,10 @@ def render_short(
     if settings.workdir:
         workdir = Path(settings.workdir).resolve()
         workdir.mkdir(parents=True, exist_ok=True)
+        owned_workdir: Path | None = None
     else:
-        workdir = Path(tempfile.mkdtemp(prefix="ffshort_render_"))
+        owned_workdir = Path(tempfile.mkdtemp(prefix="ffshort_render_"))
+        workdir = owned_workdir
 
     try:
         segments = _render_segments(
@@ -1057,8 +1059,12 @@ def render_short(
             raise RenderError("final encode produced no output file")
         os.replace(temp_output, output)
     finally:
-        if not settings.keep_intermediates:
-            shutil.rmtree(workdir, ignore_errors=True)
+        if (
+            owned_workdir is not None
+            and not settings.keep_intermediates
+            and owned_workdir.is_dir()
+        ):
+            shutil.rmtree(owned_workdir, ignore_errors=True)
 
     measured = probe_video(output)
     notify("done")
