@@ -19,7 +19,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from backend.publish_queue import PublishJobSpec, PublishQueue, _utc, approval_digest
+from backend.publish_queue import ACTIVE_STATES, PublishJobSpec, PublishQueue, _utc, approval_digest
 
 DEFAULT_DB = Path(__file__).with_name('queue_state.sqlite3')
 LEGACY_QUEUE_DB = Path.home() / '.publish_queue.sqlite3'
@@ -28,7 +28,6 @@ LEGACY_LANE_STATE = {
 }
 # QA reports for the Shorts lane carry lane "shorts"; its slot policy is PlotFlicks'.
 POLICY_CHANNEL = {'shorts': 'PlotFlicks'}
-ACTIVE_STATES = ('QUEUED', 'CLAIMED', 'UPLOADING', 'UNCERTAIN', 'SCHEDULED')
 
 
 def default_publish_db() -> Path:
@@ -266,14 +265,18 @@ def enqueue_short(*, short_id, video_path, run_dir, title, description='', tags=
     manager = QueueManager(queue_db=queue_db)
     migrate_legacy_state(manager.queue)
     report = require_admission(Path(run_dir), video)
+    sha = _stream_sha256(video)
     taken = occupied_slots(manager.queue.db_path, channel)
     slot = next_slot(policy_channel(channel), now + timedelta(hours=1), taken)
-    sha = _stream_sha256(video)
     spec = PublishJobSpec(channel, video, sha, title, description, tuple(tags), slot, '')
+    digest = approval_digest(spec, report)
+    prior = active_job_for_sha(manager.queue.db_path, channel, sha)
+    if prior:
+        return prior[0]
     record = {
         **(extra or {}), 'id': short_id, 'channel': channel, 'video_path': str(video), 'video_sha256': sha,
         'title': title, 'description': description, 'tags': list(tags), 'publish_at_utc': slot.isoformat(),
-        'approval_hash': approval_digest(spec, report), 'run_dir': str(run_dir),
+        'approval_hash': digest, 'run_dir': str(run_dir),
         'thumbnail_path': str(thumbnail_path) if thumbnail_path else None,
     }
     if not record['thumbnail_path']:

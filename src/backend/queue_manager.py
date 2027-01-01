@@ -3,7 +3,7 @@ from pathlib import Path
 from datetime import datetime
 from typing import Optional, List
 
-from backend.publish_queue import PublishQueue, PublishJobSpec, import_legacy_json_queue
+from backend.publish_queue import PublishQueue, PublishJobSpec, REENQUEUE_FORBIDDEN, REENQUEUE_IDEMPOTENT, import_legacy_json_queue
 from backend.publish_state import default_publish_db
 
 
@@ -28,13 +28,43 @@ class QueueManager:
     def _reload(self):
         return self._load_state()
 
+    @staticmethod
+    def _adapter_fields_match(short_data: dict, stored: dict) -> bool:
+        keys = ('channel', 'video_path', 'video_sha256', 'title', 'description', 'publish_at_utc', 'approval_hash')
+        for key in keys:
+            if short_data.get(key) != stored.get(key):
+                return False
+        if list(short_data.get('tags', ())) != list(stored.get('tags', ())):
+            return False
+        return True
+
     def add_short(self, short_data: dict) -> str:
         required = ('id', 'channel', 'video_path', 'video_sha256', 'title', 'publish_at_utc', 'approval_hash', 'run_dir')
         if any(not short_data.get(key) for key in required):
             raise ValueError('publishing requires media, schedule, QA and approval evidence')
+        short_id = short_data['id']
+        with self.queue._connect() as db:
+            row = db.execute('SELECT data FROM legacy_records WHERE id=?', (short_id,)).fetchone()
+        if row:
+            stored = json.loads(row[0])
+            if not self._adapter_fields_match(short_data, stored):
+                raise ValueError('short id conflicts with existing adapter record')
+            job_id = stored.get('job_id', f'legacy:{short_id}')
+            try:
+                job = self.queue.get(job_id)
+            except KeyError:
+                pass
+            else:
+                if job.state.value in REENQUEUE_FORBIDDEN:
+                    raise ValueError(f'cannot re-enqueue short in terminal state {job.state.value}')
+                if job.state.value in REENQUEUE_IDEMPOTENT:
+                    return short_id
         spec = PublishJobSpec(short_data['channel'], Path(short_data['video_path']), short_data['video_sha256'], short_data['title'], short_data.get('description', ''), tuple(short_data.get('tags', ())), datetime.fromisoformat(short_data['publish_at_utc']), short_data['approval_hash'], Path(short_data['thumbnail_path']) if short_data.get('thumbnail_path') else None)
         record = dict(short_data, status='approved', created_at=datetime.now().isoformat())
-        self.queue.enqueue(spec, Path(short_data['run_dir']), adapter_record=(record['id'], json.dumps(record)))
+        self.queue.enqueue(
+            spec, Path(short_data['run_dir']), adapter_record=(record['id'], json.dumps(record)),
+            enforce_active_media=short_data.get('channel') == 'shorts',
+        )
         return record['id']
 
     def get_short(self, short_id: str) -> Optional[dict]:

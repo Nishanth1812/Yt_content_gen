@@ -105,6 +105,11 @@ def approval_digest(spec, report):
 
 SCHEMA_VERSION = 2
 LEASE_MINUTES = 10
+ACTIVE_STATES = ('QUEUED', 'CLAIMED', 'UPLOADING', 'UNCERTAIN', 'SCHEDULED')
+REENQUEUE_IDEMPOTENT = frozenset({'QUEUED', 'CLAIMED', 'UPLOADING', 'SCHEDULED'})
+REENQUEUE_FORBIDDEN = frozenset({'FAILED', 'CANCELLED', 'UNCERTAIN'})
+THUMBNAIL_MAX_ATTEMPTS = 5
+THUMBNAIL_BACKOFF_SECONDS = (60, 120, 300, 600, 900)
 
 
 class PublishQueue:
@@ -127,7 +132,7 @@ class PublishQueue:
             have = {row[1] for row in db.execute('PRAGMA table_info(jobs)')}
             for column, ddl in (('thumbnail_path', 'TEXT'), ('thumbnail_sha256', 'TEXT'),
                                 ('thumbnail_state', 'TEXT'), ('thumbnail_attempts', 'INTEGER NOT NULL DEFAULT 0'),
-                                ('last_error', 'TEXT')):
+                                ('thumbnail_next_attempt', 'TEXT'), ('last_error', 'TEXT')):
                 if column not in have:
                     db.execute(f'ALTER TABLE jobs ADD COLUMN {column} {ddl}')
             db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
@@ -140,7 +145,38 @@ class PublishQueue:
     def _audit(self, db, job_id, event):
         db.execute('INSERT INTO audit_events(job_id,event,created_at) VALUES(?,?,?)', (job_id, event, _utc(datetime.now(timezone.utc))))
 
-    def enqueue(self, job_spec, run_dir, *, adapter_record=None):
+    @staticmethod
+    def _active_conflict(db, channel, *, video_sha256=None, publish_at_utc=None, exclude_job_id=None):
+        """Another non-terminal job on the same channel sharing media or slot, else None."""
+        marks = ','.join('?' * len(ACTIVE_STATES))
+        base = f'channel=? AND state IN ({marks})'
+        params = [channel, *ACTIVE_STATES]
+        if exclude_job_id:
+            base += ' AND job_id!=?'
+            params.append(exclude_job_id)
+        if video_sha256:
+            row = db.execute(f'SELECT job_id FROM jobs WHERE {base} AND video_sha256=? LIMIT 1', (*params, video_sha256)).fetchone()
+            if row:
+                return row['job_id']
+        if publish_at_utc:
+            row = db.execute(f'SELECT job_id FROM jobs WHERE {base} AND publish_at_utc=? LIMIT 1', (*params, publish_at_utc)).fetchone()
+            if row:
+                return row['job_id']
+        return None
+
+    def _write_adapter_record(self, db, adapter_record, job_id):
+        if adapter_record is None:
+            return
+        record_id, payload = adapter_record
+        record = json.loads(payload)
+        record['job_id'] = job_id
+        serialized = json.dumps(record)
+        if not db.execute('INSERT OR IGNORE INTO legacy_records(id,data) VALUES(?,?)', (record_id, serialized)).rowcount:
+            existing = db.execute('SELECT data FROM legacy_records WHERE id=?', (record_id,)).fetchone()
+            if existing and json.loads(existing[0]).get('job_id') not in (None, job_id):
+                raise ValueError('adapter record id conflicts with a different publishing job')
+
+    def enqueue(self, job_spec, run_dir, *, adapter_record=None, enforce_active_media=True):
         digest = _stream_sha256(job_spec.video_path)
         if digest != job_spec.video_sha256 or not job_spec.approval_hash:
             raise ValueError('media or approval binding digest mismatch; human approval authority is deferred')
@@ -149,18 +185,28 @@ class PublishQueue:
         key = hashlib.sha256((job_spec.channel + digest + instant).encode('utf-8')).hexdigest()
         with self._connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            existing = db.execute('SELECT channel,video_sha256,approval_hash FROM jobs WHERE job_id=?', (key,)).fetchone()
+            existing = db.execute('SELECT channel,video_sha256,approval_hash,state FROM jobs WHERE job_id=?', (key,)).fetchone()
             if existing:
                 if existing['channel'] != job_spec.channel or existing['video_sha256'] != digest:
                     raise ValueError('existing identity differs from channel or media')
                 if existing['approval_hash'] != job_spec.approval_hash:
                     raise ValueError('approval binding digest changed; human approval authority is deferred')
-                if adapter_record is not None:
-                    record_id, payload = adapter_record
-                    record = json.loads(payload)
-                    record['job_id'] = key
-                    db.execute('INSERT INTO legacy_records(id,data) VALUES(?,?)', (record_id, json.dumps(record)))
-                db.commit(); return key
+                state = existing['state']
+                if state in REENQUEUE_FORBIDDEN:
+                    raise ValueError(f'job is in terminal state {state}; reconcile or cancel before re-enqueue')
+                if state not in REENQUEUE_IDEMPOTENT:
+                    raise ValueError(f'job state {state} cannot be re-enqueued')
+                self._write_adapter_record(db, adapter_record, key)
+                self._audit(db, key, 'enqueue_idempotent')
+                db.commit()
+                return key
+            conflict = self._active_conflict(
+                db, job_spec.channel,
+                video_sha256=digest if enforce_active_media else None,
+                publish_at_utc=instant,
+            )
+            if conflict:
+                raise ValueError('active job already occupies this channel media or publish slot')
             report = require_publishable(run_dir)
             admitted = require_admission(run_dir, job_spec.video_path)
             if report != admitted or report.lane.casefold() != job_spec.channel.casefold():
@@ -169,12 +215,15 @@ class PublishQueue:
                 raise ValueError('approval digest mismatch: binding only, not human authentication; human approval authority is deferred')
             thumb = job_spec.thumbnail_path
             thumb_sha = (job_spec.thumbnail_sha256 or _stream_sha256(Path(thumb))) if thumb else None
+            conflict = self._active_conflict(
+                db, job_spec.channel,
+                video_sha256=digest if enforce_active_media else None,
+                publish_at_utc=instant,
+            )
+            if conflict:
+                raise ValueError('active job already occupies this channel media or publish slot')
             db.execute('INSERT INTO jobs(job_id,channel,video_path,video_sha256,title,description,tags,publish_at_utc,approval_hash,state,thumbnail_path,thumbnail_sha256,thumbnail_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', (key, job_spec.channel, str(job_spec.video_path), digest, job_spec.title, job_spec.description, json.dumps(job_spec.tags), instant, job_spec.approval_hash, UploadState.QUEUED.value, str(thumb) if thumb else None, thumb_sha, 'pending' if thumb else None))
-            if adapter_record is not None:
-                record_id, payload = adapter_record
-                record = json.loads(payload)
-                record['job_id'] = key
-                db.execute('INSERT INTO legacy_records(id,data) VALUES(?,?)', (record_id, json.dumps(record)))
+            self._write_adapter_record(db, adapter_record, key)
             self._audit(db, key, 'enqueued'); db.commit()
         return key
 
@@ -237,12 +286,17 @@ class PublishQueue:
     def mark_pre_request_failure(self, job_id, error, claim_token):
         """Retry only when the caller proves no upload request was started."""
         from backend.retry_policy import next_backoff
+
+        def check(db, row):
+            if row['youtube_video_id']:
+                raise ValueError('a receipt exists; the upload outcome is not deferrable')
+
         job = self.get(job_id)
         delay = next_backoff(job.attempts)
         retry = delay is not None
         retry_at = _utc(datetime.now(timezone.utc) + timedelta(seconds=delay)) if retry else None
         self._transition(job_id, claim_token, ('UPLOADING',), 'QUEUED' if retry else 'FAILED',
-                         'pre_request_retry' if retry else 'pre_request_failed', retry_at=retry_at)
+                         'pre_request_retry' if retry else 'pre_request_failed', retry_at=retry_at, check=check)
 
     def mark_upload_rejected(self, job_id, claim_token):
         """Record a definitive API rejection with no created upload."""
@@ -321,20 +375,40 @@ class PublishQueue:
         def check(db, row):
             if row['youtube_video_id']:
                 raise ValueError('a receipt exists; the job cannot be re-slotted')
+            conflict = self._active_conflict(db, row['channel'], publish_at_utc=instant, exclude_job_id=job_id)
+            if conflict:
+                raise ValueError('active job already occupies this channel publish slot')
             db.execute('UPDATE jobs SET publish_at_utc=?,approval_hash=?,attempts=MAX(attempts-1,0) WHERE job_id=?', (instant, approval_hash, job_id))
         self._transition(job_id, claim_token, ('CLAIMED', 'UPLOADING'), 'QUEUED', 'reslotted', check=check)
 
-    def pending_thumbnails(self):
+    def pending_thumbnails(self, channel=None, now_utc=None):
+        now = _utc(now_utc or datetime.now(timezone.utc))
         with self._connect() as db:
-            rows = db.execute("SELECT job_id FROM jobs WHERE state='SCHEDULED' AND youtube_video_id IS NOT NULL AND thumbnail_state IN ('pending','failed') AND thumbnail_attempts<5 ORDER BY rowid").fetchall()
+            rows = db.execute(
+                "SELECT job_id FROM jobs WHERE state='SCHEDULED' AND youtube_video_id IS NOT NULL "
+                "AND thumbnail_state IN ('pending','failed') AND thumbnail_attempts<? "
+                "AND (thumbnail_next_attempt IS NULL OR thumbnail_next_attempt<=?) "
+                "AND (? IS NULL OR channel=?) ORDER BY rowid",
+                (THUMBNAIL_MAX_ATTEMPTS, now, channel, channel),
+            ).fetchall()
         return [row[0] for row in rows]
 
-    def record_thumbnail(self, job_id, ok, error=None):
+    def record_thumbnail(self, job_id, ok, error=None, now_utc=None):
         """Record the outcome of the separate thumbnails.set step (never touches the video state)."""
+        now_utc = now_utc or datetime.now(timezone.utc)
         with self._connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            db.execute('UPDATE jobs SET thumbnail_state=?,thumbnail_attempts=thumbnail_attempts+1,last_error=? WHERE job_id=?',
-                       ('done' if ok else 'failed', None if ok else (error or '')[:300], job_id))
+            row = db.execute('SELECT thumbnail_attempts FROM jobs WHERE job_id=?', (job_id,)).fetchone()
+            attempts = (row['thumbnail_attempts'] + 1) if row else 1
+            next_at = None
+            if not ok and attempts < THUMBNAIL_MAX_ATTEMPTS and attempts > 1:
+                idx = min(attempts - 2, len(THUMBNAIL_BACKOFF_SECONDS) - 1)
+                next_at = _utc(now_utc + timedelta(seconds=THUMBNAIL_BACKOFF_SECONDS[idx]))
+            db.execute(
+                'UPDATE jobs SET thumbnail_state=?,thumbnail_attempts=thumbnail_attempts+1,'
+                'thumbnail_next_attempt=?,last_error=? WHERE job_id=?',
+                ('done' if ok else 'failed', next_at, None if ok else (error or '')[:300], job_id),
+            )
             self._audit(db, job_id, 'thumbnail_done' if ok else 'thumbnail_failed'); db.commit()
 
     def reconcile(self, job_id, outcome, youtube_video_id, note):

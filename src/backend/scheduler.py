@@ -191,7 +191,7 @@ class Scheduler:
         now_utc = now_utc or datetime.now(timezone.utc)
         job = queue.claim_next(now_utc, worker_id, channel=channel)
         if job is None:
-            self.retry_pending_thumbnails(queue, thumbnailer)
+            self.retry_pending_thumbnails(queue, thumbnailer, channel=channel, now_utc=now_utc)
             return 'blocked' if queue.blocked_until() else 'idle'
         with self._pause_lock:
             self._in_flight = job.job_id
@@ -209,27 +209,31 @@ class Scheduler:
         except Exception:
             pass
 
-    def retry_pending_thumbnails(self, queue, thumbnailer=None):
+    def retry_pending_thumbnails(self, queue, thumbnailer=None, *, channel=None, now_utc=None, max_per_pass=2):
         """Retry the cover step of already-scheduled jobs; never re-uploads a video."""
+        if queue.is_paused() or queue.blocked_until():
+            return 0
         done = 0
-        for job_id in queue.pending_thumbnails():
-            done += self._apply_thumbnail(queue, job_id, thumbnailer)
+        for job_id in queue.pending_thumbnails(channel=channel, now_utc=now_utc)[:max_per_pass]:
+            done += self._apply_thumbnail(queue, job_id, thumbnailer, now_utc=now_utc)
         return done
 
-    def _apply_thumbnail(self, queue, job_id, thumbnailer=None):
+    def _apply_thumbnail(self, queue, job_id, thumbnailer=None, now_utc=None):
         """thumbnails.set as its own step (50 quota units); a failure only marks the cover pending."""
         try:
+            if queue.is_paused() or queue.blocked_until():
+                return 0
             job = queue.get(job_id)
             if not job.thumbnail_path or job.thumbnail_state == 'done' or not job.youtube_video_id:
                 return 0
             if thumbnailer is None:
                 from backend.youtube_uploader import set_thumbnail as thumbnailer
             thumbnailer(job.youtube_video_id, job.thumbnail_path, expected_sha256=job.thumbnail_sha256)
-            queue.record_thumbnail(job_id, True)
+            queue.record_thumbnail(job_id, True, now_utc=now_utc)
             return 1
         except Exception as exc:
             try:
-                queue.record_thumbnail(job_id, False, f'{type(exc).__name__}: {exc}')
+                queue.record_thumbnail(job_id, False, f'{type(exc).__name__}: {exc}', now_utc=now_utc)
             except Exception:
                 pass
             return 0
@@ -283,7 +287,7 @@ class Scheduler:
                 return uncertain('upload completed without receipt')
             queue.mark_scheduled(job.job_id, queue.get(job.job_id).youtube_video_id,
                                  'private', job.publish_at_utc, job.claim_token)
-            self._apply_thumbnail(queue, job.job_id, thumbnailer)
+            self._apply_thumbnail(queue, job.job_id, thumbnailer, now_utc=now_utc)
             return 'scheduled'
         except CredentialsUnavailable as exc:
             # No request was made. Wait for the owner to re-authorize instead of burning retries.
