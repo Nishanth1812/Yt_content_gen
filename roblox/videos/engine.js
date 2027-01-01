@@ -77,6 +77,20 @@ function bird(parent) {
   eyes(g, .25, .3, .62, .13); return g;
 }
 
+// ---- a phone battery that floats over a head, level 0..1, with its percent above it
+function battery() {
+  const g = prop(group(scene));
+  add(g, block(2.5, 1.2, .3, { r: .14 }), '#ffffff', 0, 0, 0); add(g, block(.22, .5, .3, { r: .07 }), '#ffffff', 1.36, 0, 0);
+  add(g, block(2.2, .9, .1, { r: .04 }), '#2a2a33', 0, 0, .16);
+  const red = add(g, block(2.0, .7, .1, { r: .02 }), '#f0382f', 0, 0, .22), green = add(g, block(2.0, .7, .1, { r: .02 }), '#3ccf5a', 0, 0, .22);
+  return { g, red, green };
+}
+function charge(c, b, x, y, z, level, label, s = 1) {
+  const bob = y + .12 * Math.sin(c.t * 3 + x), fill = level > .3 ? b.green : b.red, k = Math.max(level, .08);
+  show(b.g, x, bob, z, s); b.red.visible = b.green.visible = false; fill.visible = level > 0; fill.scale.x = k; fill.position.x = k - 1;
+  if (label) c.over(label, x, bob + 1.25 * s, z, { size: 84 });
+}
+
 // ---- a sign with chalk lettering (letters, digits and ! ? + - = only)
 function sign(parent, x, y, z, w, h, lines, bg = '#ffffff', ink = '#221b1d', frame = '#9a5f34') {
   const g = group(parent, x, y, z); add(g, block(w + .3, h + .3, .2, { r: .08 }), frame);
@@ -87,7 +101,7 @@ function sign(parent, x, y, z, w, h, lines, bg = '#ffffff', ink = '#221b1d', fra
 // ---- words on screen
 const clean = (w) => w.toLowerCase().replace(/[^a-z0-9']/g, '');
 const captions = [];
-const KEY = /\b(lie|lied|believed?|girlfriend|float|floating|blush|hamster|bear|courage|biscuit|rocks|zara('s)?|tyler('s)?|horse|tiger|ceiling|potato|name|poof|screamed|max('s)?|mia)\b/i;
+const KEY = /\b(lie|lied|believed?|girlfriend|float|floating|blush|hamster|bear|courage|percent|charger|cable|forgot|forgets|reset|boyfriend|biscuit|rocks|zara('s)?|tyler('s)?|horse|tiger|ceiling|potato|name|poof|screamed|max('s)?|mia|shadows?|flowers)\b/i;
 for (const [i, L] of LINES.entries()) {
   const W2 = L.words;
   for (let k = 0; k < W2.length;) {
@@ -102,6 +116,9 @@ for (const [i, L] of LINES.entries()) {
 }
 const tags = {};
 const tag = (text, opts) => (tags[text + JSON.stringify(opts)] ||= caption(text, { t0: 0, ...opts }));
+
+// the town rule, on screen from frame 0 (the loop shot replays it, so the last frame matches the first)
+const townRule = (c, ...rows) => { c.tag('IN THIS TOWN', { size: 62, y: 240 }); rows.forEach((r, i) => c.tag(r, { size: Math.min(82, Math.round(1350 / r.length)), y: 340 + i * 96 })); };
 
 // ---- shots
 const SHOTS = {};
@@ -144,7 +161,8 @@ function start(cover) {
     camera.position.x += .09 * Math.sin(t * 1.3); camera.position.y += .06 * Math.sin(t * 1.9);
     camera.lookAt(k[3], k[4], k[5]); camera.updateMatrixWorld();
     stage.render();
-    captions.forEach((f) => f(isCover ? -1 : t));
+    if (!isCover && L.id === 'loop' && !location.search.includes('bare')) wanted.push([tag("Follow for more",{ size: 96, y: 1420 }), {}]);
+    captions.forEach((f) => f(isCover || location.search.includes('bare') ? -1 : t));
     Object.values(tags).forEach((f) => f(-1));
     if (isCover) title.forEach((f) => f(100));
     else for (const [f, o] of wanted) { const [x, y] = o.at ? onScreen(camera, ...o.at) : [0, 0]; f(t + 100, x, y); }
