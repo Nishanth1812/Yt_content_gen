@@ -82,6 +82,7 @@ are not part of this repository (`~/.claude/skills/roblox` and
 
 ```powershell
 python -m pipeline.sideplot --script script.txt --dry-run
+python -m pipeline.roblox --script script.txt
 python -m pipeline.sideplot --package examples/sideplot_001.json
 ```
 

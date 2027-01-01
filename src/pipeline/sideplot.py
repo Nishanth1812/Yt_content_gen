@@ -84,6 +84,12 @@ def main(argv: list[str] | None = None) -> int:
         help="approved-script handoff folder or approval.json; verifies the narration hash before building",
     )
     source.add_argument("--package", type=Path, help="Sideplot JSON production package")
+    parser.add_argument(
+        "--lane",
+        choices=("auto", "roblox", "noir"),
+        default="auto",
+        help="auto sends a town-rule Roblox script to the animation pipeline; --lane noir keeps the older stock renderer",
+    )
     parser.add_argument("--topic", default="", help="Topic label; defaults to the script's own subject")
     parser.add_argument("--content-id", default="", help="Stable id for caches and output folders")
     parser.add_argument("--series", default="", help="Series name recorded in the package")
@@ -138,6 +144,26 @@ def main(argv: list[str] | None = None) -> int:
             from pipeline.sideplot_build import load_approved_script
 
             script_path = load_approved_script(args.approved_script)
+        lane = args.lane
+        if lane == "auto" and args.script:
+            preview = Path(args.script).read_text(encoding="utf-8").lstrip() if Path(args.script).is_file() else ""
+            lane = "roblox" if Path(args.script).suffix.lower() == ".json" or preview.startswith("In this town,") else "noir"
+        if args.script and lane == "roblox" and not args.package:
+            if args.fiction or args.factual:
+                parser.error("--fiction/--factual apply to --lane noir script builds")
+            from pipeline.roblox.build import build_from_script as build_roblox_from_script
+
+            output = build_roblox_from_script(
+                script_path,
+                topic=args.topic,
+                title=args.thumbnail_title,
+                output_root=args.output_root,
+                videos_root=args.videos_root,
+                dry_run=args.dry_run,
+                export=_wants_export(args),
+            )
+            print(output)
+            return 0
         if args.package:
             if args.fiction or args.factual:
                 parser.error("--fiction/--factual apply to --script builds; a package already carries its own copy")

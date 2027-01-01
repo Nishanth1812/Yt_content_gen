@@ -23,7 +23,8 @@ import wave
 from difflib import SequenceMatcher
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
+CODE_DIR = Path(__file__).resolve().parent
+HERE = Path(os.environ["ROBLOX_STORY_ROOT"]).resolve() if os.environ.get("ROBLOX_STORY_ROOT") else CODE_DIR
 SKILL = Path.home() / ".claude" / "skills" / "roblox"
 sys.path.insert(0, str(Path.home() / "claude-animation-skills" / "kit"))
 
@@ -169,7 +170,7 @@ def timing_fingerprint(slug):
         "lines": load(slug) if slug != "cards" else json.loads((HERE / "cards.json").read_text(encoding="utf-8")),
         "voice": VOICE,
         "rate": RATE,
-        "engine": _file_digest(HERE / "engine.js"),
+        "engine": _file_digest(CODE_DIR / "engine.js"),
         "scene": _file_digest(scene),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -361,7 +362,7 @@ def prepare(slug):
     kit = (SKILL / "template.html").read_text(encoding="utf-8")
     cut = kit.index("// #  SCENE")
     head = kit[: kit.rfind("\n// ####", 0, cut) + 1]
-    page = (head + (HERE / "engine.js").read_text(encoding="utf-8")
+    page = (head + (CODE_DIR / "engine.js").read_text(encoding="utf-8")
             + (HERE / f"{slug}.js").read_text(encoding="utf-8") + "\nstart(COVER);\n</script>\n</div>\n</body></html>\n")
     template = d / "template.html"
     template.write_text(page, encoding="utf-8")
@@ -375,7 +376,7 @@ def shoot(work, frames, *what):
     """render.cjs: parallel headless Chrome pages, much faster than the kit's snapshot and render"""
     for f in frames.glob("*.jpg") if frames.exists() else []:
         f.unlink()
-    subprocess.run(["node", str(HERE / "render.cjs"), str(work), str(frames), os.environ.get("PAGES", "4"), *what], check=True)
+    subprocess.run(["node", str(CODE_DIR / "render.cjs"), str(work), str(frames), os.environ.get("PAGES", "4"), *what], check=True)
 
 
 def cover(slug):
@@ -627,7 +628,7 @@ if __name__ == "__main__":
     elif sys.argv[2] == "snap":
         snap(sys.argv[1], [float(x) for x in sys.argv[3].split(",")] if len(sys.argv) > 3 else None)
     elif sys.argv[2] == "qa":
-        sys.path.insert(0, str(HERE.parents[1] / "src"))
+        sys.path.insert(0, str(CODE_DIR.parents[1] / "src"))
         qa_run(sys.argv[1], sys.argv[3])
     elif sys.argv[2] == "carousel":
         carousel(sys.argv[1], sys.argv[3].split(","))

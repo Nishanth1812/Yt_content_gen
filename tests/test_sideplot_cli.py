@@ -47,7 +47,7 @@ class SideplotCliIntentTests(unittest.TestCase):
             return_value=_CUES,
         ), patch("pipeline.sideplot.build_from_script", return_value=result) as build, \
                 patch("pipeline.sideplot._refresh_analytics", return_value=True):
-            code = main(["--script", "story.txt", "--dry-run", *extra])
+            code = main(["--lane", "noir", "--script", "story.txt", "--dry-run", *extra])
         return code, build.call_args.kwargs
 
     def test_default_leaves_intent_undeclared(self):
@@ -117,7 +117,7 @@ class SideplotCliIntentTests(unittest.TestCase):
             ), patch("pipeline.sideplot.build_from_script", return_value=result) as build, \
                     patch("pipeline.sideplot._refresh_analytics", return_value=True), \
                     redirect_stdout(StringIO()):
-                code = main(["--script", "story.txt", "--dry-run"])
+                code = main(["--lane", "noir", "--script", "story.txt", "--dry-run"])
             stored = json.loads(build_report.read_text(encoding="utf-8"))
 
         self.assertEqual(code, 0)
@@ -196,7 +196,7 @@ class SideplotCliExportTests(unittest.TestCase):
                 patch("pipeline.sideplot.publish_upload") as publish, \
                 patch("pipeline.sideplot._refresh_analytics", return_value=True), \
                 redirect_stdout(output):
-            code = main(["--script", "story.txt", *extra])
+            code = main(["--lane", "noir", "--script", "story.txt", *extra])
         return code, publish, output, output_dir
 
     def _package_run(self, *extra: str, write_report: bool = True):
@@ -284,7 +284,7 @@ class SideplotCliExportTests(unittest.TestCase):
                 patch("pipeline.sideplot.publish_upload") as publish, \
                 patch("pipeline.sideplot._refresh_analytics", return_value=True), \
                 redirect_stdout(StringIO()):
-            code = main(["--script", "story.txt"])
+            code = main(["--lane", "noir", "--script", "story.txt"])
         self.assertEqual(code, 1)
         publish.assert_not_called()
 
@@ -293,7 +293,7 @@ class SideplotCliExportTests(unittest.TestCase):
         with patch("pipeline.sideplot.refresh_planning_report", side_effect=RuntimeError("offline")), \
                 patch("pipeline.sideplot.build_from_script", return_value=result) as build, \
                 redirect_stdout(StringIO()):
-            code = main(["--script", "story.txt", "--dry-run"])
+            code = main(["--lane", "noir", "--script", "story.txt", "--dry-run"])
         self.assertEqual(code, 0)
         build.assert_called_once()
         self.assertEqual(build.call_args.kwargs["cues"].evidence.status, "unavailable")
@@ -302,7 +302,7 @@ class SideplotCliExportTests(unittest.TestCase):
         with patch("pipeline.sideplot.refresh_planning_report", side_effect=RuntimeError("offline")), \
                 patch("pipeline.sideplot.build_from_script") as build, \
                 redirect_stdout(StringIO()):
-            code = main(["--script", "story.txt"])
+            code = main(["--lane", "noir", "--script", "story.txt"])
         self.assertEqual(code, 1)
         build.assert_not_called()
 

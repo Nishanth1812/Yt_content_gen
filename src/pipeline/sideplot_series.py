@@ -48,7 +48,7 @@ def _overrides_for(script: Path, fiction: bool, folder: Path) -> Path | None:
 
 def _render(script: Path, series: str, part: int, total: int, retries: int, providers: str) -> Path:
     cmd = [
-        sys.executable, "-m", "pipeline.sideplot", "--script", str(script), "--topic", series,
+        sys.executable, "-m", "pipeline.sideplot", "--lane", "noir", "--script", str(script), "--topic", series,
         "--content-id", f"{slugify(series)}-part-{part:02d}", "--series", f"{series} {part}/{total}",
     ]
     with tempfile.TemporaryDirectory() as folder:

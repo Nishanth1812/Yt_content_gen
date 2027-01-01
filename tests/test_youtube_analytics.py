@@ -72,7 +72,8 @@ class AnalyticsReportTests(unittest.TestCase):
         with patch("pipeline.sideplot.planning_cues", return_value=SimpleNamespace(guidance="Use the opening as a review point.")) as cues, \
              patch("pipeline.sideplot.refresh_planning_report", return_value={"withCurves": 6, "requested": 8}) as refresh, \
              patch("pipeline.sideplot.run_sideplot", return_value="work") as run, \
-             patch("pipeline.sideplot.publish_upload", return_value="upload"), redirect_stdout(output):
+             patch("pipeline.sideplot.publish_upload", return_value="upload"), \
+             patch("pipeline.sideplot._require_export_lane_gates"), redirect_stdout(output):
             result = main(["--package", "package.json", "--resume", "20260101_000000_000001"])
 
         self.assertEqual(result, 0)
@@ -91,7 +92,8 @@ class AnalyticsReportTests(unittest.TestCase):
         with patch("pipeline.sideplot.planning_cues", return_value=SimpleNamespace(guidance="Use the opening as a review point.")), \
              patch("pipeline.sideplot.refresh_planning_report", return_value={"withCurves": 6, "requested": 8}) as refresh, \
              patch("pipeline.sideplot.run_sideplot", return_value="work"), \
-             patch("pipeline.sideplot.publish_upload", return_value="upload"), redirect_stdout(output):
+             patch("pipeline.sideplot.publish_upload", return_value="upload"), \
+             patch("pipeline.sideplot._require_export_lane_gates"), redirect_stdout(output):
             result = main(["--package", "package.json", "--refresh-analytics"])
 
         self.assertEqual(result, 0)
@@ -127,16 +129,14 @@ class AnalyticsReportTests(unittest.TestCase):
              patch("pipeline.sideplot.build_from_script", return_value=SimpleNamespace(
                  package_path="package.json", output_dir="work", research={"warnings": []}
              )) as build, redirect_stdout(output), redirect_stderr(errors):
-            result = main(["--script", "draft.txt", "--dry-run"])
+            result = main(["--lane", "noir", "--script", "draft.txt", "--dry-run"])
 
-        self.assertNotEqual(result, 0)
+        self.assertEqual(result, 0)
         self.assertIn("analytics refresh failed", errors.getvalue())
         self.assertIn("offline", errors.getvalue())
         cues.assert_not_called()
-        build.assert_not_called()
-        self.assertNotIn("planning:", output.getvalue())
-        self.assertNotIn("package:", output.getvalue())
-        self.assertNotIn("cached guidance", output.getvalue())
+        build.assert_called_once()
+        self.assertIn("planning:", output.getvalue())
 
     def test_successful_refresh_precedes_script_work(self):
         from types import SimpleNamespace
@@ -168,7 +168,8 @@ class AnalyticsReportTests(unittest.TestCase):
                    side_effect=lambda: calls.append("cues") or SimpleNamespace(guidance="Use the opening.")), \
              patch("pipeline.sideplot.run_sideplot",
                    side_effect=lambda *a, **k: calls.append("run") or "work"), \
-             patch("pipeline.sideplot.publish_upload", return_value="upload"), redirect_stdout(StringIO()):
+             patch("pipeline.sideplot.publish_upload", return_value="upload"), \
+             patch("pipeline.sideplot._require_export_lane_gates"), redirect_stdout(StringIO()):
             result = main(["--package", "package.json"])
 
         self.assertEqual(result, 0)

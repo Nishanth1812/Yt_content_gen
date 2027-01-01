@@ -547,6 +547,8 @@ class CliPublishTests(unittest.TestCase):
                 plan=SimpleNamespace(metadata={}, topic="UVB-76"),
             )
             argv = [
+                "--lane",
+                "noir",
                 "--script",
                 str(root / "script.txt"),
                 "--publish",

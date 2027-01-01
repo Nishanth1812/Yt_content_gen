@@ -413,10 +413,11 @@ def test_carousel_requires_six_line_ids_plus_the_question(story):
             make.slide_texts("s", bad)
 
 
-def test_prepare_refuses_timing_that_does_not_match_the_fingerprint(story):
+def test_prepare_refuses_timing_that_does_not_match_the_fingerprint(story, monkeypatch):
     write_story(story)
     d = write_voiced(story, [{"id": "a", "start": 0, "dur": 1, "words": [[0, "In", 0.2]]}])
     (story / "engine.js").write_text("// changed\n", encoding="utf-8")
+    monkeypatch.setattr(make, "CODE_DIR", story)
     with pytest.raises(AssertionError, match="timing.json"):
         make.read_timing("s")
     assert d.exists()
