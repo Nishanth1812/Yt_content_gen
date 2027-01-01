@@ -168,6 +168,7 @@ def run_editorial_workflow(
         agent = build_script(model, scope=scope)
 
         def generate(script_input: ScriptInput) -> VideoScript:
+            apply_deadline(model, "script")
             run_output = agent.run(script_input)
             status = getattr(run_output, "status", None)
             if str(getattr(status, "value", status)).upper() == "ERROR":

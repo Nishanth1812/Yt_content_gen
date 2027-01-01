@@ -17,7 +17,7 @@ from intelligence.services.policy import PolicyViolation
 from intelligence.services.tracing import TraceRecorder
 from intelligence.tools.safe import ToolAccessError, ToolScope
 from intelligence.workflows.foundation import foundation_lease_ttl_seconds, run_foundation_workflow
-from intelligence.services.checkpoints import CheckpointStore
+from intelligence.services.checkpoints import CheckpointCorrupt, CheckpointStore
 
 RESEARCH_REPORT_SCHEMA = "sideplot_research_job/v1"
 
@@ -76,6 +76,29 @@ def load_source_backed_trend_dossier(path: str | Path) -> ResearchDossier:
     raise ResearchReportError("research report has no source-backed trend_demand dossier")
 
 
+def _budget_for_run(
+    *,
+    run_id: str,
+    store: CheckpointStore,
+    budgets: BudgetController | None,
+) -> BudgetController:
+    """Use an explicit controller, otherwise restore the saved production budget.
+
+    CLI resume does not pass a controller, so foundation and editorial must keep
+    the checkpointed ceiling and charges. Tests and callers that inject a
+    controller keep that object unchanged.
+    """
+    if budgets is not None:
+        return budgets
+    snapshot = None
+    load = getattr(store, "load", None)
+    if callable(load):
+        state = load(run_id)
+        if state is not None:
+            snapshot = getattr(state, "budget_snapshot", None)
+    return BudgetController.from_snapshot(snapshot)
+
+
 def run_agentic_editorial_production(
     *,
     run_id: str,
@@ -113,7 +136,14 @@ def run_agentic_editorial_production(
                 "run_id": run_id,
             }
 
-    budget = budgets or BudgetController()
+    try:
+        budget = _budget_for_run(run_id=run_id, store=store, budgets=budgets)
+    except CheckpointCorrupt as exc:
+        return {
+            "status": "failed",
+            "error": f"corrupt checkpoint; refusing to overwrite: {exc}",
+            "run_id": run_id,
+        }
     foundation = run_foundation_workflow(
         run_id=run_id,
         production_id=production_id,

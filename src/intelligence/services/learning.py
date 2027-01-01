@@ -18,8 +18,14 @@ from pathlib import Path
 from statistics import median
 from typing import Iterable, Mapping
 
+from filelock import FileLock
+
 from core.atomic_io import atomic_write_json
 from intelligence.contracts import LearningProposal, MetricSnapshot
+
+
+class LearningsCorrupt(ValueError):
+    """Learnings history exists but cannot be read; existing bytes must stay."""
 
 MIN_COHORT_SIZE = 3
 MIN_DIRECTION_CONFIDENCE = 0.8
@@ -166,27 +172,56 @@ def _learnings_path(path: str | Path | None) -> Path:
 
 
 def _stored(path: Path) -> list[dict]:
+    """Lenient read for callers that treat unreadable history as empty."""
+    try:
+        return _stored_strict(path)
+    except LearningsCorrupt:
+        return []
+
+
+def _stored_strict(path: Path) -> list[dict]:
+    """Load learnings for a write. Missing files are empty; corrupt files raise."""
+    if not path.is_file():
+        if path.exists():
+            raise LearningsCorrupt(
+                f"learnings history is unreadable; refusing to overwrite: {path}"
+            )
+        return []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    rows = data.get("learnings") if isinstance(data, dict) else None
-    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise LearningsCorrupt(
+            f"learnings history is unreadable or invalid; refusing to overwrite: {path}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise LearningsCorrupt(
+            f"learnings history has an unexpected structure; refusing to overwrite: {path}"
+        )
+    rows = data.get("learnings")
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise LearningsCorrupt(
+            f"learnings history has an unexpected structure; refusing to overwrite: {path}"
+        )
+    return rows
 
 
 def store_learnings(proposals: Iterable[LearningProposal], *, path: str | Path | None = None) -> int:
     """Merge proposals into the learnings file by ``proposal_id``; returns how many are stored.
 
     Scope is ``"<lane>:<variable>"`` (for example ``sideplot:title_pattern``), which
-    :func:`active_learnings` matches on the lane prefix.
+    :func:`active_learnings` matches on the lane prefix. A present but unreadable
+    file is left untouched and ``LearningsCorrupt`` is raised. Concurrent writers
+    merge under a file lock so one run cannot drop another's proposals.
     """
     target = _learnings_path(path)
-    rows = {row.get("proposal_id"): row for row in _stored(target)}
-    for proposal in proposals:
-        rows[proposal.proposal_id] = proposal.model_dump()
+    incoming = list(proposals)
     target.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(target, {"schema": "learnings/v1", "learnings": list(rows.values())})
-    return len(rows)
+    with FileLock(str(target) + ".lock"):
+        rows = {row.get("proposal_id"): row for row in _stored_strict(target)}
+        for proposal in incoming:
+            rows[proposal.proposal_id] = proposal.model_dump()
+        atomic_write_json(target, {"schema": "learnings/v1", "learnings": list(rows.values())})
+        return len(rows)
 
 
 def active_learnings(

@@ -106,6 +106,125 @@ class ProductionWorkflowTest(unittest.TestCase):
         self.assertIs(editorial.call_args.kwargs["budgets"], budgets)
         self.assertEqual([call[0] for call in store.calls], ["acquire", "budget", "release"])
 
+    def test_resume_without_controller_restores_saved_budget_for_foundation_and_editorial(self):
+        data = dossier()
+        selected = brief()
+        snapshot = {
+            "tool_calls": 3,
+            "elapsed_seconds": 12.5,
+            "charges": 4,
+            "failures": 1,
+            "budget": {"max_tool_calls": 10, "max_elapsed_seconds": 60.0, "max_charges": 5},
+        }
+        state = SimpleNamespace(
+            completed_steps={
+                "research": SimpleNamespace(output=data.model_dump()),
+                "strategy": SimpleNamespace(output=selected.model_dump()),
+            },
+            budget_snapshot=snapshot,
+        )
+
+        class Store:
+            def load(self, run_id):
+                return state
+
+            def acquire_lease(self, run_id, owner, ttl_seconds):
+                return True
+
+            def release_lease(self, run_id, owner):
+                return None
+
+            def save_budget(self, run_id, saved):
+                self.saved = saved
+
+        store = Store()
+        script = VideoScript(
+            script_id="s1", version="v001",
+            hook_variants=[
+                HookVariant(hook_id="h1", mechanism="curiosity", opening_line="A hook"),
+                HookVariant(hook_id="h2", mechanism="tension", opening_line="Another hook"),
+                HookVariant(hook_id="h3", mechanism="surprise", opening_line="Final hook"),
+            ],
+            selected_hook_id="h1",
+            beats=[], full_narration="approved", duration_ms=20000,
+        )
+        expected = EditorialResult("approved", selected, data, script, handoff_path=Path("handoff/script.txt"))
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("intelligence.workflows.production.run_foundation_workflow", return_value={"status": "completed", "state": state}) as foundation, \
+                patch("intelligence.workflows.production.run_editorial_workflow", return_value=expected) as editorial:
+            scope = ToolScope(Path(folder) / "scope")
+            result = run_agentic_editorial_production(
+                run_id="run-1", production_id="prod-1", model_factory=lambda agent_id: object(),
+                store=store, scope=scope, output_root=Path(folder) / "handoff",
+                environ={"SIDEPLOT_MODE": "agentic"},
+            )
+
+        self.assertEqual(result["status"], "approved")
+        restored = foundation.call_args.kwargs["budgets"]
+        self.assertIs(editorial.call_args.kwargs["budgets"], restored)
+        self.assertEqual(restored.snapshot()["charges"], 4)
+        self.assertEqual(restored.snapshot()["tool_calls"], 3)
+        self.assertEqual(restored.snapshot()["budget"]["max_charges"], 5)
+        self.assertEqual(store.saved["charges"], 4)
+
+    def test_explicit_controller_is_preserved_on_resume(self):
+        data = dossier()
+        selected = brief()
+        state = SimpleNamespace(
+            completed_steps={
+                "research": SimpleNamespace(output=data.model_dump()),
+                "strategy": SimpleNamespace(output=selected.model_dump()),
+            },
+            budget_snapshot={
+                "tool_calls": 9,
+                "elapsed_seconds": 40.0,
+                "charges": 8,
+                "failures": 0,
+                "budget": {"max_tool_calls": 10, "max_elapsed_seconds": 60.0, "max_charges": 9},
+            },
+        )
+
+        class Store:
+            def load(self, run_id):
+                return state
+
+            def acquire_lease(self, run_id, owner, ttl_seconds):
+                return True
+
+            def release_lease(self, run_id, owner):
+                return None
+
+            def save_budget(self, run_id, saved):
+                return None
+
+        budgets = BudgetController(Budget(max_charges=2))
+        script = VideoScript(
+            script_id="s1", version="v001",
+            hook_variants=[
+                HookVariant(hook_id="h1", mechanism="curiosity", opening_line="A hook"),
+                HookVariant(hook_id="h2", mechanism="tension", opening_line="Another hook"),
+                HookVariant(hook_id="h3", mechanism="surprise", opening_line="Final hook"),
+            ],
+            selected_hook_id="h1",
+            beats=[], full_narration="approved", duration_ms=20000,
+        )
+        expected = EditorialResult("approved", selected, data, script, handoff_path=Path("handoff/script.txt"))
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("intelligence.workflows.production.run_foundation_workflow", return_value={"status": "completed", "state": state}) as foundation, \
+                patch("intelligence.workflows.production.run_editorial_workflow", return_value=expected) as editorial:
+            scope = ToolScope(Path(folder) / "scope")
+            result = run_agentic_editorial_production(
+                run_id="run-1", production_id="prod-1", model_factory=lambda agent_id: object(),
+                store=Store(), scope=scope, output_root=Path(folder) / "handoff",
+                budgets=budgets, environ={"SIDEPLOT_MODE": "agentic"},
+            )
+
+        self.assertEqual(result["status"], "approved")
+        self.assertIs(foundation.call_args.kwargs["budgets"], budgets)
+        self.assertIs(editorial.call_args.kwargs["budgets"], budgets)
+        self.assertEqual(budgets.snapshot()["charges"], 0)
+        self.assertEqual(budgets.snapshot()["budget"]["max_charges"], 2)
+
     def test_foundation_failure_never_builds_the_script_agent(self):
         with patch("intelligence.workflows.production.run_foundation_workflow", return_value={"status": "failed"}) as foundation, \
                 patch("intelligence.workflows.production.run_editorial_workflow") as editorial:

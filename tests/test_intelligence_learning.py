@@ -1,7 +1,16 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from intelligence.contracts import MetricSnapshot
-from intelligence.services.learning import MIN_COHORT_SIZE, propose_learnings
+from intelligence.contracts import LearningProposal, MetricSnapshot
+from intelligence.services.learning import (
+    MIN_COHORT_SIZE,
+    LearningsCorrupt,
+    active_learnings,
+    propose_learnings,
+    store_learnings,
+)
 
 
 def snapshot(video_id, value, *, age=86_400, availability="available"):
@@ -85,6 +94,38 @@ class LearningProposalTest(unittest.TestCase):
             "variant": [snapshot(f"v{i}", value) for i, value in enumerate((30, 32, 31))],
         }
         self.assertEqual(compare(cohorts), compare(cohorts))
+
+
+def _proposal(proposal_id, scope="sideplot:title_pattern"):
+    return LearningProposal(
+        proposal_id=proposal_id,
+        evidence_ids=["v1", "v2"],
+        cohort_size=2,
+        hypothesis="Descriptive only, not causal.",
+        confidence=0.9,
+        scope=scope,
+        expiry="2999-01-01T00:00:00Z",
+    )
+
+
+class LearningPersistenceTest(unittest.TestCase):
+    def test_store_learnings_merges_into_existing_history(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "learnings.json"
+            store_learnings([_proposal("learn-a")], path=path)
+            store_learnings([_proposal("learn-b")], path=path)
+            stored = json.loads(path.read_text(encoding="utf-8"))["learnings"]
+            self.assertEqual({row["proposal_id"] for row in stored}, {"learn-a", "learn-b"})
+            self.assertEqual(len(active_learnings("sideplot", path=path)), 2)
+
+    def test_corrupt_learnings_are_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "learnings.json"
+            original = b"{broken learnings"
+            path.write_bytes(original)
+            with self.assertRaises(LearningsCorrupt):
+                store_learnings([_proposal("learn-a")], path=path)
+            self.assertEqual(path.read_bytes(), original)
 
 
 if __name__ == "__main__":

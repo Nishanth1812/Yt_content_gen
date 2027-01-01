@@ -29,9 +29,15 @@ from backend.youtube_analytics import (  # noqa: E402
     import_studio_csv,
     snapshots_due,
 )
+from filelock import FileLock  # noqa: E402
+
 from core.atomic_io import atomic_write_json  # noqa: E402
 from intelligence.contracts import MetricSnapshot  # noqa: E402
-from intelligence.services.learning import propose_learnings, store_learnings  # noqa: E402
+from intelligence.services.learning import (  # noqa: E402
+    LearningsCorrupt,
+    propose_learnings,
+    store_learnings,
+)
 from pipeline.topic_ledger import TopicLedger  # noqa: E402
 
 LANES = ("sideplot",)
@@ -44,16 +50,38 @@ _METRIC_UNITS = {"views": "count", "impressions": "count", "averageViewDuration"
                  "likes": "count", "shares": "count"}
 
 
+class SnapshotHistoryCorrupt(ValueError):
+    """Snapshot history exists but cannot be read; existing bytes must stay."""
+
+
 def default_snapshot_path() -> Path:
     return REPO_ROOT / "output" / "state" / "analytics_snapshots.json"
 
 
 def _load(path: Path) -> list[dict[str, Any]]:
-    try:
-        rows = json.loads(path.read_text(encoding="utf-8")).get("snapshots")
-    except (OSError, ValueError, AttributeError):
+    """Load snapshot rows. Missing files are empty; corrupt files raise."""
+    if not path.is_file():
+        if path.exists():
+            raise SnapshotHistoryCorrupt(
+                f"analytics snapshot history is unreadable; refusing to overwrite: {path}"
+            )
         return []
-    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise SnapshotHistoryCorrupt(
+            f"analytics snapshot history is unreadable or invalid; refusing to overwrite: {path}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise SnapshotHistoryCorrupt(
+            f"analytics snapshot history has an unexpected structure; refusing to overwrite: {path}"
+        )
+    rows = data.get("snapshots")
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise SnapshotHistoryCorrupt(
+            f"analytics snapshot history has an unexpected structure; refusing to overwrite: {path}"
+        )
+    return rows
 
 
 def _as_dt(value: Any) -> datetime:
@@ -81,35 +109,36 @@ def take_snapshots(
     now = now or datetime.now(timezone.utc)
     ledger = ledger or TopicLedger()
     path = store_path or default_snapshot_path()
-    rows = _load(path)
-    taken: dict[str, set[int]] = {}
-    for row in rows:
-        taken.setdefault(row["snapshot"]["platform_video_id"], set()).add(row["age_hours"])
-    new: list[dict[str, Any]] = []
-    for entry in ledger.entries():
-        video_id, published = entry.get("video_id"), entry.get("published_at")
-        if entry.get("lane") not in LANES or not video_id or not published:
-            continue
-        for hours in snapshots_due(published, taken.get(video_id, ()), now):
-            values = _metrics_for(str(video_id), report, studio or {})
-            has_data = any(v is not None for v in values.values())
-            age = max(0, int((now - _as_dt(published)).total_seconds()))
-            snap = MetricSnapshot(
-                platform_video_id=str(video_id), measured_at=now.isoformat(), upload_age_seconds=age, values=values,
-                units={k: _METRIC_UNITS.get(k, "percent") for k in values},
-                source="youtube_analytics+studio_csv" if studio and video_id in studio else "youtube_analytics",
-                availability="available" if has_data else "missing",
-            )
-            if not has_data:  # nothing to record yet; stay due so a later run can retry inside the grace window
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path) + ".lock"):
+        rows = _load(path)
+        taken: dict[str, set[int]] = {}
+        for row in rows:
+            taken.setdefault(row["snapshot"]["platform_video_id"], set()).add(row["age_hours"])
+        new: list[dict[str, Any]] = []
+        for entry in ledger.entries():
+            video_id, published = entry.get("video_id"), entry.get("published_at")
+            if entry.get("lane") not in LANES or not video_id or not published:
                 continue
-            row = {"lane": entry["lane"], "entry_id": entry.get("id"), "age_hours": hours,
-                   "arm_labels": entry.get("arm_labels") or {}, "snapshot": snap.model_dump()}
-            new.append(row)
-            taken.setdefault(str(video_id), set()).add(hours)
-    if new:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(path, {"schema": "analytics_snapshots/v1", "snapshots": rows + new})
-    return new
+            for hours in snapshots_due(published, taken.get(video_id, ()), now):
+                values = _metrics_for(str(video_id), report, studio or {})
+                has_data = any(v is not None for v in values.values())
+                age = max(0, int((now - _as_dt(published)).total_seconds()))
+                snap = MetricSnapshot(
+                    platform_video_id=str(video_id), measured_at=now.isoformat(), upload_age_seconds=age, values=values,
+                    units={k: _METRIC_UNITS.get(k, "percent") for k in values},
+                    source="youtube_analytics+studio_csv" if studio and video_id in studio else "youtube_analytics",
+                    availability="available" if has_data else "missing",
+                )
+                if not has_data:  # nothing to record yet; stay due so a later run can retry inside the grace window
+                    continue
+                row = {"lane": entry["lane"], "entry_id": entry.get("id"), "age_hours": hours,
+                       "arm_labels": entry.get("arm_labels") or {}, "snapshot": snap.model_dump()}
+                new.append(row)
+                taken.setdefault(str(video_id), set()).add(hours)
+        if new:
+            atomic_write_json(path, {"schema": "analytics_snapshots/v1", "snapshots": rows + new})
+        return new
 
 
 def derive_learnings(lane: str, *, store_path: Path | None = None, now: datetime | None = None) -> list:
@@ -143,7 +172,11 @@ def derive_learnings(lane: str, *, store_path: Path | None = None, now: datetime
 
 
 def run(*, report=None, studio=None, ledger=None, snapshot_path=None, learnings_path=None, now=None) -> dict[str, Any]:
-    """Snapshot, derive and store learnings for both lanes. Never raises on missing data."""
+    """Snapshot, derive and store learnings for both lanes. Never raises on missing data.
+
+    Corrupt snapshot or learnings history is not treated as missing: the existing
+    file is left in place and the error is raised.
+    """
     new = take_snapshots(report=report, studio=studio, ledger=ledger, store_path=snapshot_path, now=now)
     summary: dict[str, Any] = {"new_snapshots": len(new), "learnings": {}}
     for lane in LANES:
@@ -179,7 +212,12 @@ def main(argv: list[str] | None = None) -> int:
     elif args.live:
         report = _live_report()
     studio = import_studio_csv(args.csv) if args.csv else {}
-    print(json.dumps(run(report=report, studio=studio), indent=2))
+    try:
+        summary = run(report=report, studio=studio)
+    except (SnapshotHistoryCorrupt, LearningsCorrupt) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(summary, indent=2))
     return 0
 
 
