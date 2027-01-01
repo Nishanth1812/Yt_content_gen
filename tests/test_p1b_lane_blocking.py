@@ -71,6 +71,8 @@ def _run(tmp_path, production_qa, *, strict=False, shared_gate=None, package_ove
         ],
         "captions": {"timing": "narration"},
         "metadata": {"youtube_description": "A story.", "instagram_caption": "A story."},
+        "intent": {"fiction": True},
+        "hook": {"overlay_text": "THE DOOR"},
         **(package_overrides or {}),
     }
     package_file.write_text(json.dumps(package), encoding="utf-8")
@@ -138,6 +140,15 @@ def _run(tmp_path, production_qa, *, strict=False, shared_gate=None, package_ove
             stack.enter_context(patch("pipeline.sideplot_runner._prune_outputs", side_effect=prune_error))
         if shared_gate is not None:
             stack.enter_context(patch("pipeline.sideplot_runner._shared_qa_gate", side_effect=shared_gate))
+
+        def fake_content(ctx):
+            path = Path(ctx.video_path)
+            return GateResult(
+                "content", Status.PASS, "content checks passed",
+                {"video_path": str(path), "sha256": file_hash(path), "checks": []}, True,
+            )
+
+        stack.enter_context(patch("pipeline.content_qa.content_gate", side_effect=fake_content))
         return run_sideplot(
             package_file, output_root=tmp_path / "out", resume_run_id=resume_run_id,
         )
@@ -269,6 +280,9 @@ def test_checker_exception_prevents_ready_for_review(tmp_path):
 def test_clean_render_is_ready_and_admissible(tmp_path):
     work = _run(tmp_path / "clean", _production())
     assert _status(work) == "READY_FOR_REVIEW"
+    present = {result.gate_id for result in _report(work).results}
+    assert {"content", "claims"} <= present
+    assert present & {"story_timing", "first_two_seconds"}
     assert require_admission(work, work / "master.mp4").run_id
 
 
@@ -485,6 +499,20 @@ def test_cli_reports_a_qa_refused_upload_clearly_and_exits_nonzero(tmp_path, cap
     package.write_text("{}", encoding="utf-8")
     work = tmp_path / "work"
     work.mkdir()
+    master = work / "master.mp4"
+    master.write_bytes(b"video")
+    digest = file_hash(master)
+    evidence = {"video_path": str(master), "sha256": digest}
+    QaReport(
+        "cli", "sideplot",
+        [
+            GateResult("production", Status.PASS, "ok", evidence, False),
+            GateResult("content", Status.PASS, "ok", evidence, False),
+            GateResult("claims", Status.PASS, "ok", {}, False),
+            GateResult("story_timing", Status.PASS, "ok", {}, False),
+        ],
+        "now",
+    ).write(work / "qa_report.json")
     with patch.object(cli, "refresh_planning_report", return_value={"withCurves": 6, "requested": 8}), \
             patch.object(cli, "planning_cues", return_value=SimpleNamespace(guidance="none")), \
             patch.object(cli, "run_sideplot", return_value=work), \

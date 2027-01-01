@@ -128,7 +128,10 @@ def _write_passing_qa_report(run: Path) -> None:
     QaReport(
         "fixture-run", "sideplot",
         [GateResult("deliverables", Status.PASS, "fixture deliverables", {"deliverables": deliverables}, False),
-         GateResult("production", Status.PASS, "fixture QA passed", evidence, False)],
+         GateResult("production", Status.PASS, "fixture QA passed", evidence, False),
+         GateResult("content", Status.PASS, "fixture content passed", evidence, False),
+         GateResult("claims", Status.PASS, "fixture claims passed", {}, False),
+         GateResult("story_timing", Status.PASS, "fixture opening timing passed", {}, False)],
         "2026-12-02T00:00:00+00:00",
     ).write(run / "qa_report.json")
     (run / "build_report.json").write_text(json.dumps({"status": "READY_FOR_REVIEW"}), encoding="utf-8")

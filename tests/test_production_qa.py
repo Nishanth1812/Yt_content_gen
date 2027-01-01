@@ -639,6 +639,23 @@ class TestOldCallerCompatibility(QaHarness):
         self.assertTrue(self.gate(report, "sync.hook_timing").passed)
         self.assertTrue(report.passed)
 
+    def test_production_gate_streams_the_digest(self):
+        import hashlib
+        import inspect
+        from pipeline.qa.gates import GateContext
+        from pipeline.qa.production_qa import production_gate
+
+        source = inspect.getsource(production_gate)
+        self.assertNotIn("read_bytes()", source)
+        digest = hashlib.sha256()
+        with Path(self.video).open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        result = production_gate(GateContext("r", "sideplot", Path(self.video).parent, Path(self.video), {
+            "production_context": self.base_context(),
+        }))
+        self.assertEqual(result.evidence["sha256"], digest.hexdigest())
+
 
 if __name__ == "__main__":
     unittest.main()

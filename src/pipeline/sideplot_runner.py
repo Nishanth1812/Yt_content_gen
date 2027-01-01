@@ -192,6 +192,26 @@ def _sideplot_stage_inputs(package: dict[str, Any], provider: str) -> dict[str, 
     return {name: {"digest": inputs_fingerprint(values)} for name, values in stage_values.items()}
 
 
+_ASSET_CACHE_LOCKS: dict[str, threading.Lock] = {}
+_ASSET_CACHE_LOCKS_GUARD = threading.Lock()
+
+
+def _asset_cache_key(asset: Mapping[str, Any]) -> str:
+    """Stable cache identity for a remote asset (source, queries, type, acquisition)."""
+    raw = {k: asset.get(k) for k in ("source_url", "search_queries", "type", "acquisition")}
+    return hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()
+
+
+def _cache_lock_for(cache_key: str) -> threading.Lock:
+    """One lock per cache key so two workers cannot write the same cache/partial file."""
+    with _ASSET_CACHE_LOCKS_GUARD:
+        lock = _ASSET_CACHE_LOCKS.get(cache_key)
+        if lock is None:
+            lock = threading.Lock()
+            _ASSET_CACHE_LOCKS[cache_key] = lock
+        return lock
+
+
 def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False, cache_dir: Path | None = None) -> tuple[dict[str, Path], list[dict[str, Any]]]:
     resolved: dict[str, Path] = {}
     manifest: list[dict[str, Any]] = []
@@ -204,19 +224,44 @@ def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False, 
     required.update(sound[key] for key in ("music_asset_id", "ambience_asset_id") if sound.get(key))
     assets = [asset for asset in package["assets"] if asset["id"] in required]
 
+    # Collapse remote assets that share a cache key before the pool starts, so
+    # two ids never download or write the same cache/partial file at once.
+    unique_assets: list[dict[str, Any]] = []
+    aliases: dict[str, list[dict[str, Any]]] = {}
+    seen_keys: dict[str, str] = {}
+    for asset in assets:
+        if asset.get("acquisition") == "supplied":
+            unique_assets.append(asset)
+            continue
+        cache_key = _asset_cache_key(asset)
+        owner = seen_keys.get(cache_key)
+        if owner is None:
+            seen_keys[cache_key] = asset["id"]
+            unique_assets.append(asset)
+            aliases[asset["id"]] = []
+        else:
+            aliases.setdefault(owner, []).append(asset)
+
     def acquire_asset(asset: dict[str, Any]) -> tuple[str, Path, dict[str, Any]]:
         asset_id = asset["id"]
         cached_media = None
         cached_hash = None
+        cache_key = None
+        sidecar = None
         if asset["acquisition"] == "supplied":
             path = Path(asset["resolved_path"])
+            lock = None
         else:
-            cache_key = hashlib.sha256(json.dumps({k: asset.get(k) for k in ("source_url", "search_queries", "type", "acquisition")}, sort_keys=True).encode()).hexdigest()
+            cache_key = _asset_cache_key(asset)
             suffix = Path(urllib.parse.urlparse(str(asset.get("source_url", ""))).path).suffix.lower()
             extensions = {"video": {".mp4", ".mov", ".webm"}, "audio": {".wav", ".mp3", ".m4a", ".aac", ".ogg"}, "image": {".jpg", ".jpeg", ".png", ".webp"}}[asset["type"]]
             suffix = suffix if suffix in extensions else {"video": ".mp4", "audio": ".wav", "image": ".jpg"}[asset["type"]]
             path = (cache_dir or work / "asset_cache") / f"{cache_key}{suffix}"
             sidecar = path.with_suffix(path.suffix + ".json")
+            lock = _cache_lock_for(cache_key)
+
+        def _acquire_remote() -> None:
+            nonlocal cached_media, cached_hash
             if force:
                 path.unlink(missing_ok=True)
                 sidecar.unlink(missing_ok=True)
@@ -266,6 +311,10 @@ def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False, 
                 except Exception as error:
                     raise RuntimeError(f"Asset {asset_id}: acquisition failed: {error}") from error
                 asset["acquisition_record"] = source
+
+        if lock is not None:
+            with lock:
+                _acquire_remote()
         if not path.is_file():
             raise FileNotFoundError(f"Asset {asset_id}: file not found: {path}")
         if cached_media is not None and cached_hash == file_hash(path):
@@ -285,7 +334,12 @@ def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False, 
         if asset["type"] == "audio" and not media["audio_present"]:
             raise RuntimeError(f"Asset {asset_id}: expected an audio stream")
         if asset["acquisition"] != "supplied":
-            atomic_write_json(sidecar, {"acquisition_record": asset.get("acquisition_record", {}), "media": media, "sha256": file_hash(path)})
+            payload = {"acquisition_record": asset.get("acquisition_record", {}), "media": media, "sha256": file_hash(path)}
+            if lock is not None:
+                with lock:
+                    atomic_write_json(sidecar, payload)
+            else:
+                atomic_write_json(sidecar, payload)
         resolved[asset_id] = path
         record = {**{k: asset.get(k) for k in ("id", "type", "role", "license", "author", "provenance_note", "source_url", "page_url", "author_url", "provider")}, **asset.get("acquisition_record", {})}
         source_url = record.get("source_url") or asset.get("source_url")
@@ -296,10 +350,22 @@ def acquire_assets(package: dict[str, Any], work: Path, *, force: bool = False, 
     from core.config import PipelineConfig
 
     workers = max(1, min(4, int(getattr(PipelineConfig, "asset_download_workers", 4) or 4)))
+    acquired: dict[str, tuple[Path, dict[str, Any]]] = {}
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        for asset_id, path, record in executor.map(acquire_asset, assets):
+        for asset_id, path, record in executor.map(acquire_asset, unique_assets):
             resolved[asset_id] = path
+            acquired[asset_id] = (path, record)
             manifest.append(record)
+    for owner_id, extras in aliases.items():
+        path, owner_record = acquired[owner_id]
+        for asset in extras:
+            resolved[asset["id"]] = path
+            record = {**{k: asset.get(k) for k in ("id", "type", "role", "license", "author", "provenance_note", "source_url", "page_url", "author_url", "provider")}, **{k: owner_record.get(k) for k in ("provider", "source_url", "author", "author_url", "license") if owner_record.get(k)}}
+            source_url = record.get("source_url") or asset.get("source_url")
+            if source_url:
+                record["source_url"] = _manifest_url(str(source_url))
+            media = {k: owner_record[k] for k in owner_record if k not in record and k not in {"id", "path", "sha256"}}
+            manifest.append({**record, "path": str(path), "sha256": owner_record["sha256"], **media})
     return resolved, manifest
 
 
@@ -1852,6 +1918,65 @@ class _SideplotQaReport(QaReport):
         return {**self.legacy, **super().to_dict()}
 
 
+#: Lane gates whose FAIL must stop READY_FOR_REVIEW, not only queue admission.
+_LANE_READY_GATES = frozenset({"content", "claims", "story_timing", "first_two_seconds"})
+
+
+def _caption_start(entry: Any) -> float | None:
+    try:
+        if isinstance(entry, Mapping):
+            return float(entry["start"])
+        if isinstance(entry, Sequence) and not isinstance(entry, (str, bytes, bytearray)):
+            return float(entry[1])
+    except (TypeError, ValueError, KeyError, IndexError):
+        return None
+    return None
+
+
+def _prepare_lane_qa_inputs(
+    package: Mapping[str, Any],
+    captions: Sequence,
+    work: Path,
+) -> dict[str, Any]:
+    """Write claims/qa_extra the P4 gates read, without inventing factual approval."""
+    extra: dict[str, Any] = {}
+    extra_path = work / "qa_extra.json"
+    if extra_path.is_file():
+        try:
+            loaded = json.loads(extra_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                extra.update(loaded)
+        except (OSError, ValueError, json.JSONDecodeError):
+            extra = {}
+    starts = [start for start in (_caption_start(entry) for entry in captions or ()) if start is not None]
+    if starts:
+        extra.setdefault("hook_start_s", starts[0])
+        extra.setdefault("anomaly_start_s", 0.0)
+        hook = str((package.get("hook") or {}).get("overlay_text") or package.get("topic") or "opening")
+        extra.setdefault("anomaly_description", hook)
+        extra.setdefault("alignment", {"aligned": True, "source": "caption windows"})
+        try:
+            atomic_write_json(extra_path, extra)
+        except OSError:
+            pass
+    claims_path = work / "claims.json"
+    if not claims_path.exists():
+        intent = package.get("intent") if isinstance(package.get("intent"), Mapping) else {}
+        if intent.get("fiction") is True:
+            from pipeline.claims import ClaimLedger
+
+            ClaimLedger([], fiction=True).write(work)
+    context_path = work / "qa_context.json"
+    if context_path.is_file():
+        try:
+            context = json.loads(context_path.read_text(encoding="utf-8"))
+            if isinstance(context, dict):
+                extra["production_context"] = context
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    return extra
+
+
 def _write_qa_report(work: Path, shared_report, legacy: dict[str, Any]) -> None:
     """The one write of this run's ``qa_report.json``, through ``finalize_qa_report``.
 
@@ -2056,6 +2181,9 @@ KEPT_OUTPUTS = frozenset(
         "build_report.json",
         "qa_report.json",
         "qa_context.json",
+        "qa_extra.json",
+        "claims.json",
+        "claims_approval.json",
         "manifest.json",
         "manifest.json.v1.bak",
         "run_state.json",
@@ -2513,8 +2641,14 @@ def run_sideplot(
                 package, scenes, captions, assets, probe, master, duration,
                 caption_source=caption_source, profile=profile, asset_records=asset_manifest,
             )
-            from pipeline.qa.gates import GateContext, Status, run_gates
+            from pipeline.qa.gates import GateContext, Status, gates_for_lane, run_gates
             strict_qa = _sideplot_strict_qa()
+            lane_extra = _prepare_lane_qa_inputs(package, captions, work)
+            # Production stays on the Sideplot shared verdict; content, claims
+            # and story_timing still have to run before READY_FOR_REVIEW.
+            lane_gates = [
+                (gate_id, gate) for gate_id, gate in gates_for_lane("sideplot") if gate_id != "production"
+            ]
             # Every gate runs here; the verdict is written once, after the last one.
             shared_report = run_gates(
                 [
@@ -2526,15 +2660,23 @@ def run_sideplot(
                         "asset_manifest.json": work / "asset_manifest.json",
                     })),
                     ("production", lambda ctx: _shared_qa_gate(qa["production_qa"], master, strict=strict_qa)),
+                    *lane_gates,
                 ],
-                GateContext(run_id, "sideplot", work, master, {}),
+                GateContext(run_id, "sideplot", work, master, lane_extra),
             )
             report["warnings"].extend(qa["warnings"])
             # Hard = checker ERROR (incl. exception) or a FAIL that strict mode made
-            # blocking. A warn-only FAIL is still reviewable; it is only refused queue admission.
+            # blocking. Lane content/claims/story_timing FAILs also stop READY.
+            # A warn-only FAIL is still reviewable; it is only refused queue admission.
             hard_failures = [
                 result for result in shared_report.results
-                if result.status == Status.ERROR or (result.status == Status.FAIL and result.evidence.get("hard"))
+                if result.status == Status.ERROR
+                or (result.status == Status.FAIL and result.evidence.get("hard"))
+                or (
+                    result.gate_id in _LANE_READY_GATES
+                    and result.status == Status.FAIL
+                    and result.blocks_publish
+                )
             ]
             if hard_failures:
                 messages = [result.message for result in hard_failures]

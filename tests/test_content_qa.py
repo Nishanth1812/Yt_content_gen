@@ -537,6 +537,18 @@ class TestTechnicalCheck(unittest.TestCase):
                 self.assertFalse(check["passed"])
                 self.assertIn("duration", check["detail"])
 
+    def test_sideplot_and_roblox_accept_a_31s_channel_cut(self):
+        probe = self._probe(duration=31.0)
+        fruit = _technical_check(Path("video.mp4"), probe)
+        self.assertFalse(fruit["passed"])
+        self.assertIn("duration", fruit["detail"])
+        for lane in ("sideplot", "roblox"):
+            with self.subTest(lane=lane):
+                check = _technical_check(Path("video.mp4"), probe, lane=lane)
+                self.assertTrue(check["passed"], check["detail"])
+        neutral = _technical_check(Path("video.mp4"), probe, lane_neutral=True)
+        self.assertTrue(neutral["passed"], neutral["detail"])
+
     def test_rejects_missing_audio(self):
         check = _technical_check(Path("video.mp4"), self._probe(has_audio=False))
         self.assertFalse(check["passed"])
@@ -546,6 +558,17 @@ class TestTechnicalCheck(unittest.TestCase):
         check = _technical_check(Path("video.mp4"), {"error": "ffprobe failed: moov atom not found"})
         self.assertFalse(check["passed"])
         self.assertIn("moov atom", check["detail"])
+
+    def test_ffprobe_timeout_fails_the_technical_gate(self):
+        from pipeline.content_qa import _probe_video
+
+        with patch("pipeline.content_qa._find_tool", return_value="ffprobe"), \
+                patch("pipeline.content_qa.subprocess.run", side_effect=subprocess.TimeoutExpired("ffprobe", 1)):
+            probe = _probe_video(Path("video.mp4"))
+        self.assertIn("timed out", probe.get("error", ""))
+        check = _technical_check(Path("video.mp4"), probe)
+        self.assertFalse(check["passed"])
+        self.assertIn("timed out", check["detail"])
 
     def test_reports_missing_video(self):
         check = _technical_check(None, None)

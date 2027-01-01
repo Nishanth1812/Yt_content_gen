@@ -12,21 +12,29 @@ from pipeline.qa.gates import PublishBlocked
 from pipeline.sideplot_build import build_from_script
 from pipeline.sideplot_feedback import planning_cues
 from pipeline.sideplot_runner import run_sideplot
-from pipeline.sideplot_upload import publish_upload
+from pipeline.sideplot_upload import publish_upload, require_lane_gates
 
 
 def _refresh_analytics(args) -> bool:
     """Refresh cached retention curves before any script or package work.
 
-    Refresh is mandatory for both script and package runs; ``--refresh-analytics``
+    Refresh is mandatory for production script and package runs; ``--refresh-analytics``
     is kept only for backwards compatibility as a no-op. A failed refresh blocks
-    the run: the caller stops before ``planning_cues``, ``build_from_script`` or
-    ``run_sideplot`` and returns a nonzero code, so no work is ever done against
-    stale or cached guidance.
+    a production run: the caller stops before ``planning_cues``, ``build_from_script``
+    or ``run_sideplot`` and returns a nonzero code, so no work is ever done against
+    stale or cached guidance. ``--dry-run`` logs the failure and continues with
+    unavailable cues instead of aborting solely because analytics refresh failed.
     """
     try:
         result = refresh_planning_report()
     except Exception as error:
+        if getattr(args, "dry_run", False):
+            print(
+                f"warning: analytics refresh failed; continuing dry-run with unavailable cues: {error}",
+                file=sys.stderr,
+            )
+            args.analytics_unavailable = True
+            return True
         print(
             f"error: analytics refresh failed; stopping before Sideplot work: {error}",
             file=sys.stderr,
@@ -36,6 +44,24 @@ def _refresh_analytics(args) -> bool:
         f"analytics: refreshed {result['withCurves']}/{result['requested']} selected curves (maximum 8 requests)"
     )
     return True
+
+
+def _planning_cues_for(args):
+    """Local planning cues, or an explicit unavailable record after a dry-run refresh miss."""
+    from pipeline.sideplot_feedback import unavailable
+
+    if getattr(args, "analytics_unavailable", False):
+        return unavailable("analytics refresh failed; dry-run continued without cues", status="unavailable")
+    return planning_cues()
+
+
+#: Lane gates that a slim render-only QA report is not allowed to skip at export.
+REQUIRED_EXPORT_GATES = ("content", "claims", "story_timing")
+
+
+def _require_export_lane_gates(run_dir: Path) -> None:
+    """Refuse export unless the QA report ran the full Sideplot lane gates."""
+    require_lane_gates(run_dir)
 
 
 def _wants_export(args) -> bool:
@@ -120,11 +146,12 @@ def main(argv: list[str] | None = None) -> int:
             # The runner writes the sanitized evidence into the build report on
             # every path, so the CLI only reads it once for the printed line and
             # passes the same cues through; it never writes a second copy.
-            cues = planning_cues()
+            cues = _planning_cues_for(args)
             print(f"planning: {cues.guidance}")
             output = run_sideplot(args.package, force_refresh=args.force_refresh, output_root=args.output_root, resume_run_id=args.resume, cues=cues)
             print(f"{output}")
             if _wants_export(args):
+                _require_export_lane_gates(Path(output))
                 print(f"upload: {publish_upload(output, args.videos_root)}")
             return 0
         overrides = json.loads(args.overrides.read_text(encoding="utf-8")) if args.overrides else {}
@@ -137,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         # One local read feeds both the printed guidance and the plan, so the
         # reviewer and plan.json can never disagree about the evidence.
-        cues = planning_cues()
+        cues = _planning_cues_for(args)
         print(f"planning: {cues.guidance}")
         # Only an explicit flag declares intent. An unset flag falls through to
         # the planner's existing genre inference, so old commands are unchanged.
@@ -165,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"thumbnail: {cover}")
         print(f"{result.output_dir}")
         if _wants_export(args):
+            _require_export_lane_gates(Path(result.output_dir))
             print(f"upload: {publish_upload(result.output_dir, args.videos_root)}")
         return 0
     except PublishBlocked as error:

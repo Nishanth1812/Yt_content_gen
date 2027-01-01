@@ -43,15 +43,19 @@ def apply_waivers(report: QaReport, waived: set[str]) -> tuple[QaReport, list[st
             results.append(result)
             continue
         names = _failures(result)
+        # A production/content checker ERROR is never downgraded: not when
+        # _failures() named nothing, and not when the operator waived every
+        # named check. An empty waiver set likewise leaves ERROR blocking.
+        if result.status == Status.ERROR:
+            raise ValueError(f"{result.gate_id} blocks publishing: {', '.join(names) or result.message}")
         allowed = waived - NEVER_WAIVE
         if result.gate_id not in {"production", "content"}:
             allowed = set()
         left = [n for n in names if n not in allowed]
-        # A blocking production gate with no blocking check is only the warning-level case.
-        if left or (not names and result.gate_id != "production"):
+        if left or not names:
             raise ValueError(f"{result.gate_id} blocks publishing: {', '.join(left) or result.message}")
         used += names
-        note = f"operator waiver: {', '.join(names)}" if names else "only warning-level findings"
+        note = f"operator waiver: {', '.join(names)}"
         results.append(replace(result, status=Status.WARN, message=f"{result.message}; {note}", blocks_publish=False))
     return replace(report, results=results), sorted(used)
 

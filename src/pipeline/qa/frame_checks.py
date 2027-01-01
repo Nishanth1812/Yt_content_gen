@@ -9,9 +9,12 @@ Three checks, all from real frames decoded with ffmpeg (numpy + PIL only):
 * ``pacing_report`` - shot-length variance from detected hard cuts; flags
   monotone pacing.
 
-shortcut: text is found as near-white pixels hugging near-black pixels (the
-caption/cover outline style); other text colours are not detected, and bright
-footage with dark edges can false-positive. Callers treat overlap as a warning.
+shortcut: text is found as near-white or Roblox keyword-yellow (#ffd93d) pixels
+hugging near-black pixels (the caption/cover outline style); other text colours
+are not detected, and bright footage with dark edges can false-positive.
+Callers treat overlap as a warning. ``text_box`` can crop to a caption band so
+top town-rule text and a lower Follow-for-more line are not treated as spoken
+captions; the default still scans the whole frame.
 """
 
 from __future__ import annotations
@@ -35,6 +38,12 @@ LONG_SINGLE_SHOT_SECONDS = 8.0
 TEXT_BOX_FRAME_SIZE = (270, 480)
 MIN_TEXT_PIXELS = 40
 OVERLAP_MIN_FRACTION = 0.02
+#: Roblox keyword highlight used on spoken captions.
+ROBLOX_KEYWORD_YELLOW = (255, 217, 61)  # #ffd93d
+YELLOW_CHANNEL_TOLERANCE = (28, 32, 36)
+#: Default spoken-caption band as fractions of frame height. Top town-rule
+#: text and the lower Follow-for-more line sit outside this window.
+DEFAULT_CAPTION_BAND = (0.28, 0.78)
 
 
 def overlay_zones(width: int, height: int) -> dict[str, tuple[float, float, float, float]]:
@@ -72,16 +81,45 @@ def _dilate(mask: np.ndarray, radius: int) -> np.ndarray:
     return out
 
 
-def text_box(rgb: np.ndarray) -> tuple[float, float, float, float] | None:
-    """Bounding box (x0, y0, x1, y1) in this array's pixels of outlined near-white text, or None."""
-    white = rgb.min(axis=2) >= 235
-    dark = rgb.max(axis=2) <= 60
-    ys, xs = np.nonzero(white & _dilate(dark, 2))
+def _keyword_yellow_mask(rgb: np.ndarray) -> np.ndarray:
+    """True where a pixel is close to the Roblox caption keyword yellow."""
+    target = np.array(ROBLOX_KEYWORD_YELLOW, dtype=np.int16)
+    delta = np.abs(rgb.astype(np.int16) - target)
+    tol = np.array(YELLOW_CHANNEL_TOLERANCE, dtype=np.int16)
+    return np.all(delta <= tol, axis=2)
+
+
+def text_box(
+    rgb: np.ndarray,
+    *,
+    caption_band: tuple[float, float] | None = None,
+) -> tuple[float, float, float, float] | None:
+    """Bounding box (x0, y0, x1, y1) of outlined caption text, or None.
+
+    Detects near-white glyphs and the Roblox keyword yellow ``#ffd93d``.
+    ``caption_band`` is an optional ``(y0, y1)`` pair of frame-height fractions;
+    pixels outside that band are ignored so top town-rule text and a lower
+    Follow-for-more line are not treated as spoken captions. ``None`` keeps the
+    previous full-frame scan so existing callers stay unchanged.
+    """
+    height = rgb.shape[0]
+    y_off = 0
+    region = rgb
+    if caption_band is not None:
+        y0_frac, y1_frac = caption_band
+        top = max(0, min(height, int(round(float(y0_frac) * height))))
+        bottom = max(top + 1, min(height, int(round(float(y1_frac) * height))))
+        region = rgb[top:bottom]
+        y_off = top
+    white = region.min(axis=2) >= 235
+    yellow = _keyword_yellow_mask(region)
+    dark = region.max(axis=2) <= 60
+    ys, xs = np.nonzero((white | yellow) & _dilate(dark, 2))
     if xs.size < MIN_TEXT_PIXELS:
         return None
     x0, x1 = np.percentile(xs, [1, 99])
     y0, y1 = np.percentile(ys, [1, 99])
-    return float(x0), float(y0), float(x1) + 1, float(y1) + 1
+    return float(x0), float(y0) + y_off, float(x1) + 1, float(y1) + 1 + y_off
 
 
 def _ffmpeg() -> str:
@@ -151,12 +189,21 @@ def pacing_report(durations: Sequence[float]) -> dict:
     return {"measured": True, "shots": n, "mean_seconds": round(mean, 2), "cv": round(cv, 3), "monotone": monotone}
 
 
-def caption_boxes(video: str | Path, times: Sequence[float], size: tuple[int, int] = TEXT_BOX_FRAME_SIZE) -> list[dict]:
-    """Detected text box per sample time, scaled to the sampled frame; each entry has its overlay hits."""
+def caption_boxes(
+    video: str | Path,
+    times: Sequence[float],
+    size: tuple[int, int] = TEXT_BOX_FRAME_SIZE,
+    caption_band: tuple[float, float] | None = None,
+) -> list[dict]:
+    """Detected text box per sample time, scaled to the sampled frame; each entry has its overlay hits.
+
+    ``caption_band`` is passed through to ``text_box`` so a caller can ignore
+    town-rule text and a Follow-for-more line. ``None`` keeps the full-frame scan.
+    """
     w, h = size
     out = []
     for at in times:
-        box = text_box(read_rgb_frame(video, at, size))
+        box = text_box(read_rgb_frame(video, at, size), caption_band=caption_band)
         out.append({"at": round(float(at), 2), "box": box, "hits": overlay_hits(box, w, h) if box else []})
     return out
 

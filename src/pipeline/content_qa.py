@@ -9,7 +9,8 @@ edge can therefore score a clean pass.
 This module adds the content-level gates that would have caught those cases:
 
 * ``text_fruit_match``  - title + narration name the archetype's fruit and no other.
-* ``technical_specs``   - 1080x1920, 12-30s, audio stream present.
+* ``technical_specs``   - 1080x1920, audio stream present; fruit 12-30s,
+                          Sideplot/Roblox 12-32s so a 28-32s channel cut passes.
 * ``character_colour``  - dominant hue of the main character region matches the fruit.
 * ``caption_fit``       - no near-white glyph-like band touching the 20px frame
                           edges. Sampled-pixel heuristic only: scene brightness
@@ -85,7 +86,14 @@ FRUIT_HUE_WINDOWS: dict[str, tuple[tuple[float, float], ...]] = {
 TARGET_SIZE = (1080, 1920)
 MIN_DURATION = 12.0
 MAX_DURATION = 30.0
+#: Sideplot noir stays under ~25s; Roblox shorts target 28-32s. Content QA for
+#: those lanes must accept the whole channel window, including a 31s master.
+SIDEPLOT_MIN_DURATION = 12.0
+SIDEPLOT_MAX_DURATION = 32.0
 SAMPLE_COUNT = 6
+#: Hard ceiling for ffprobe / frame-grab / freezedetect. A hung binary must
+#: fail the gate instead of stalling the publish lane.
+CONTENT_QA_TIMEOUT_SECONDS = 180.0
 
 #: A 20px band on a 1080x1920 frame, expressed as a fraction so small synthetic
 #: test videos get a proportionally small band instead of a quarter of the frame.
@@ -370,6 +378,20 @@ def _find_tool(name: str) -> str | None:
     return None
 
 
+def _run_media(command: list[str], *, timeout: float = CONTENT_QA_TIMEOUT_SECONDS, text: bool = False):
+    """Run ffmpeg/ffprobe with a hard timeout so a hung binary cannot stall QA."""
+    try:
+        return subprocess.run(
+            command,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+            text=text,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"{Path(command[0]).name} timed out after {timeout:g}s") from error
+
+
 def _probe_video(video_path: Path) -> dict:
     """ffprobe a finished video: size, duration and audio presence."""
     ffprobe = _find_tool("ffprobe")
@@ -386,7 +408,10 @@ def _probe_video(video_path: Path) -> dict:
         "json",
         str(video_path),
     ]
-    result = subprocess.run(command, capture_output=True, check=False)
+    try:
+        result = _run_media(command)
+    except RuntimeError as error:
+        return {"error": str(error)}
     if result.returncode != 0:
         message = result.stderr.decode("utf-8", errors="replace").strip()
         return {"error": f"ffprobe failed: {message or 'unreadable file'}"}
@@ -441,11 +466,12 @@ def _grab_frame(ffmpeg: str, video_path: Path, width: int, height: int, timestam
         "rgb24",
         "-",
     ]
-    result = subprocess.run(command, capture_output=True, check=False)
+    result = _run_media(command)
     expected = width * height * 3
-    if len(result.stdout) < expected:
+    stdout = result.stdout if isinstance(result.stdout, (bytes, bytearray)) else str(result.stdout).encode("utf-8", "replace")
+    if len(stdout) < expected:
         return None
-    return np.frombuffer(result.stdout[:expected], dtype=np.uint8).reshape(height, width, 3)
+    return np.frombuffer(stdout[:expected], dtype=np.uint8).reshape(height, width, 3)
 
 
 def _sample_frames(
@@ -589,7 +615,21 @@ def _character_hue(frame: np.ndarray) -> float | None:
 # ---------------------------------------------------------------------------
 
 
-def _technical_check(video_path: Path | None, probe: dict | None) -> dict:
+def duration_limits(*, lane: str | None = None, lane_neutral: bool = False) -> tuple[float, float]:
+    """Fruit stays 12-30s; Sideplot/Roblox content QA accepts the 28-32s channel cut."""
+    name = (lane or "").strip().lower()
+    if lane_neutral or name in {"sideplot", "roblox"}:
+        return SIDEPLOT_MIN_DURATION, SIDEPLOT_MAX_DURATION
+    return MIN_DURATION, MAX_DURATION
+
+
+def _technical_check(
+    video_path: Path | None,
+    probe: dict | None,
+    *,
+    lane: str | None = None,
+    lane_neutral: bool = False,
+) -> dict:
     name = "technical_specs"
     if video_path is None:
         return {"name": name, "passed": False, "detail": "no rendered .mp4 found in the run directory"}
@@ -601,12 +641,13 @@ def _technical_check(video_path: Path | None, probe: dict | None) -> dict:
     if (probe["width"], probe["height"]) != TARGET_SIZE:
         reasons.append(f"resolution {probe['width']}x{probe['height']} (want 1080x1920)")
 
+    min_duration, max_duration = duration_limits(lane=lane, lane_neutral=lane_neutral)
     duration = probe.get("duration")
     if duration is None:
         reasons.append("duration unknown")
-    elif not (MIN_DURATION <= duration <= MAX_DURATION):
+    elif not (min_duration <= duration <= max_duration):
         reasons.append(
-            f"duration {duration:.2f}s outside {MIN_DURATION:.0f}-{MAX_DURATION:.0f}s"
+            f"duration {duration:.2f}s outside {min_duration:.0f}-{max_duration:.0f}s"
         )
 
     if not probe.get("has_audio"):
@@ -819,7 +860,14 @@ def _motion_check(frames: list[tuple[float, np.ndarray]], error: str | None) -> 
 # ---------------------------------------------------------------------------
 
 
-def check_final_video(run_dir: str | Path, archetype_name: str | None, *, video_path: Path | None = None, raise_errors: bool = False) -> dict:
+def check_final_video(
+    run_dir: str | Path,
+    archetype_name: str | None,
+    *,
+    video_path: Path | None = None,
+    raise_errors: bool = False,
+    lane: str | None = None,
+) -> dict:
     """Run the content QA gates over one finished fruit video.
 
     Returns ``{"passed": bool, "checks": [{"name", "passed", "detail"}, ...]}``.
@@ -838,7 +886,7 @@ def check_final_video(run_dir: str | Path, archetype_name: str | None, *, video_
     checks: list[dict] = [] if neutral else [_text_check(run_path, archetype_name, fruit)]
 
     probe = _probe_video(video_path) if video_path is not None else None
-    checks.append(_technical_check(video_path, probe))
+    checks.append(_technical_check(video_path, probe, lane=lane, lane_neutral=neutral))
 
     frames: list[tuple[float, np.ndarray]] = []
     sample_error: str | None = None
@@ -901,9 +949,15 @@ def check_final_video(run_dir: str | Path, archetype_name: str | None, *, video_
     }
 
 
-def check_lane_neutral(run_dir: str | Path, *, video_path: Path | None = None, raise_errors: bool = False) -> dict:
-    """Content QA that makes no fruit assumptions (Sideplot)."""
-    return check_final_video(run_dir, None, video_path=video_path, raise_errors=raise_errors)
+def check_lane_neutral(
+    run_dir: str | Path,
+    *,
+    video_path: Path | None = None,
+    raise_errors: bool = False,
+    lane: str | None = "sideplot",
+) -> dict:
+    """Content QA that makes no fruit assumptions (Sideplot / Roblox)."""
+    return check_final_video(run_dir, None, video_path=video_path, raise_errors=raise_errors, lane=lane)
 
 
 def _freeze_intervals(video_path: Path) -> list[dict]:
@@ -914,9 +968,13 @@ def _freeze_intervals(video_path: Path) -> list[dict]:
     probe = _probe_video(video_path)
     if not probe or probe.get("error") or not probe.get("duration"):
         raise RuntimeError("cannot measure video duration")
-    result = subprocess.run([ffmpeg, "-nostdin", "-i", str(video_path), "-vf",
-                             "freezedetect=n=-60dB:d=2", "-an", "-f", "null", "-"],
-                            capture_output=True, text=True, check=True)
+    result = _run_media(
+        [ffmpeg, "-nostdin", "-i", str(video_path), "-vf",
+         "freezedetect=n=-60dB:d=2", "-an", "-f", "null", "-"],
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError("freezedetect failed")
     intervals = []
     start = None
     for line in result.stderr.splitlines():
@@ -960,7 +1018,7 @@ def content_gate(ctx: GateContext) -> GateResult:
     archetype = ctx.extra.get("archetype_name")
     if archetype is None and ctx.lane == "fruit":
         archetype = ""
-    report = check_final_video(ctx.run_dir, archetype, video_path=path, raise_errors=True)
+    report = check_final_video(ctx.run_dir, archetype, video_path=path, raise_errors=True, lane=ctx.lane)
     intervals = _freeze_intervals(path)
     def covered(interval):
         cursor = interval["start"]

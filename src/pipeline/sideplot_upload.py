@@ -53,6 +53,7 @@ __all__ = [
     "build_metadata_txt",
     "next_video_number",
     "publish_upload",
+    "require_lane_gates",
     "reserve_upload_dir",
 ]
 
@@ -513,6 +514,45 @@ def _load_asset_manifest(run_path: Path) -> list[Mapping[str, Any]] | None:
     return [asset for asset in assets if isinstance(asset, Mapping)]
 
 
+#: Lane gates a slim render-only QA report is not allowed to skip at admission.
+REQUIRED_LANE_GATES = ("content", "claims", "story_timing")
+_STORY_TIMING_IDS = frozenset({"story_timing", "first_two_seconds"})
+
+
+def require_lane_gates(run_dir: str | Path) -> None:
+    """Refuse admission unless the QA report ran the full Sideplot lane gates."""
+    from pipeline.qa.gates import PublishBlocked, QaReport, Status
+
+    try:
+        report = QaReport.load(Path(run_dir) / "qa_report.json")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise PublishBlocked("QA report missing or invalid") from exc
+    present = {result.gate_id for result in report.results}
+    missing = []
+    if "content" not in present:
+        missing.append("content")
+    if "claims" not in present:
+        missing.append("claims")
+    if not (present & _STORY_TIMING_IDS):
+        missing.append("story_timing")
+    if missing:
+        raise PublishBlocked(
+            "QA report is missing lane gates required for export: " + ", ".join(missing)
+        )
+    blocking = [
+        result.gate_id
+        for result in report.results
+        if result.gate_id in {"content", "claims", *_STORY_TIMING_IDS}
+        and (result.status == Status.ERROR or (result.status == Status.FAIL and result.blocks_publish))
+    ]
+    if blocking:
+        raise PublishBlocked("lane gates block export: " + ", ".join(blocking))
+
+
+def _require_lane_gates(run_path: Path) -> None:
+    require_lane_gates(run_path)
+
+
 def _require_ready_build(run_path: Path) -> None:
     """Refuse unless ``build_report.json`` says the run finished READY_FOR_REVIEW.
 
@@ -565,6 +605,7 @@ def publish_upload(
 
     _require_ready_build(run_path)
     require_admission(run_path, master)
+    _require_lane_gates(run_path)
     # Every file the upload ships or builds from is re-checked against its QA record before it is read or copied.
     master_record = require_deliverable(run_path, "master.mp4", master)
     cover_record = require_deliverable(run_path, "cover.jpg", cover)

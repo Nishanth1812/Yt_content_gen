@@ -61,6 +61,23 @@ def test_text_box_finds_outlined_text_and_ignores_plain_frames():
     assert 20 <= x0 < 60 and 395 <= y0 and y1 <= 435
 
 
+def test_text_box_detects_roblox_keyword_yellow_and_caption_band():
+    img = np.full((480, 270, 3), 40, np.uint8)
+    # Top town-rule line and lower Follow-for-more sit outside the spoken band.
+    img[8:28, 20:200] = 0
+    img[12:24, 25:195] = 255
+    img[430:460, 20:200] = 0
+    img[436:454, 25:195] = (255, 217, 61)
+    assert fc.text_box(img) is not None
+    assert fc.text_box(img, caption_band=fc.DEFAULT_CAPTION_BAND) is None
+    img[200:230, 20:200] = 0
+    img[206:224, 25:195] = (255, 217, 61)
+    box = fc.text_box(img, caption_band=fc.DEFAULT_CAPTION_BAND)
+    assert box is not None
+    _x0, y0, _x1, y1 = box
+    assert 190 <= y0 <= 230 and y1 <= 240
+
+
 def test_visual_change_and_shot_durations():
     still = np.zeros((16, 8, 8), np.uint8)
     assert not fc.visual_change_in_window(still)["changed"]

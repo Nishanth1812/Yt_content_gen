@@ -8,9 +8,9 @@ def report(*results: GateResult) -> QaReport:
     return QaReport("run", "sideplot", list(results), "2026-12-24T00:00:00+00:00")
 
 
-def production(*gates: tuple[str, str, str]) -> GateResult:
+def production(*gates: tuple[str, str, str], status: Status = Status.FAIL) -> GateResult:
     rows = [{"name": n, "status": s, "severity": sev, "passed": s == "pass"} for n, s, sev in gates]
-    return GateResult("production", Status.ERROR, "x", {"measurements": {"gates": rows}}, True)
+    return GateResult("production", status, "x", {"measurements": {"gates": rows}}, True)
 
 
 def content(*failed: str) -> GateResult:
@@ -45,9 +45,31 @@ class ApplyWaiversTest(unittest.TestCase):
             apply_waivers(report(production(("policy.rights", "fail", "error"))), {"policy.rights"})
 
     def test_warning_only_failures_need_no_waiver(self):
-        judged, waived = apply_waivers(report(production(("captions.ui_overlap", "fail", "warning"))), set())
+        judged, waived = apply_waivers(
+            report(production(("captions.ui_overlap", "fail", "warning"), status=Status.WARN)),
+            set(),
+        )
         self.assertFalse(judged.blocks_publish)
         self.assertEqual(waived, [])
+
+    def test_checker_error_with_no_named_failures_still_blocks(self):
+        crashed = GateResult("production", Status.ERROR, "checker raised", {"exception": "boom"}, True)
+        with self.assertRaisesRegex(ValueError, "production"):
+            apply_waivers(report(crashed), set())
+        with self.assertRaisesRegex(ValueError, "production"):
+            apply_waivers(report(crashed), {"captions.hook_present"})
+
+    def test_empty_waiver_set_leaves_error_blocking(self):
+        crashed = GateResult(
+            "content", Status.ERROR, "content checker raised", {"checks": []}, True
+        )
+        with self.assertRaisesRegex(ValueError, "content"):
+            apply_waivers(report(crashed), set())
+
+    def test_error_is_never_downgraded_even_when_named_failures_are_waived(self):
+        errored = production(("captions.hook_present", "fail", "error"), status=Status.ERROR)
+        with self.assertRaisesRegex(ValueError, "captions.hook_present"):
+            apply_waivers(report(errored), {"captions.hook_present"})
 
 
 if __name__ == "__main__":

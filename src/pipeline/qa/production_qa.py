@@ -1772,8 +1772,11 @@ def _gate_ui_overlap(inputs: _QaInputs) -> GateResult:
         return _not_measured(name, expected, "no captions or cover_path were supplied")
     hits: list[str] = []
     found = 0
+    style = inputs.context.caption_style or {}
+    band = style.get("caption_band") if isinstance(style, dict) else None
+    caption_band = tuple(band) if isinstance(band, (list, tuple)) and len(band) == 2 else None
     try:
-        for entry in fc.caption_boxes(inputs.video_path, times):
+        for entry in fc.caption_boxes(inputs.video_path, times, caption_band=caption_band):
             found += entry["box"] is not None
             hits += [f"caption@{entry['at']}s:{zone}" for zone in entry["hits"]]
         if cover:
@@ -1872,7 +1875,11 @@ def production_gate(ctx: GateContext) -> P1GateResult:
     from pipeline.qa.gates import GateResult as P1Result, Status
     try:
         path = Path(ctx.video_path)
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        digest = digest.hexdigest()
         supplied = ctx.extra.get("production_context")
         if supplied is None:
             supplied = QaContext(video_path=str(path))
