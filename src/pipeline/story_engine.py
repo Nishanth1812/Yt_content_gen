@@ -1613,6 +1613,8 @@ def generate_candidates(
     provider: str = "gemini",
     constraints: Any = None,
     used_concepts: Sequence[str] = (),
+    *,
+    allow_cache: bool = True,
 ) -> list[StoryCandidate]:
     """Generate up to ``count`` distinct, validated story candidates.
 
@@ -1638,8 +1640,9 @@ def generate_candidates(
     )
 
     # A single-candidate run may reuse the cache; multi-candidate runs must be
-    # fresh because variety is the whole point.
-    if total <= 1:
+    # fresh because variety is the whole point. Replacement draws pass
+    # ``allow_cache=False`` so a failed slot does not replay the same contract.
+    if total <= 1 and allow_cache:
         cached_raw = _read_cache(cache_identity)
         if cached_raw:
             cached_contract = parse_contract(cached_raw)
@@ -1737,7 +1740,7 @@ def generate_candidates(
             )
         )
         _remember_concept(contract.concept)
-        if total <= 1 and raw:
+        if total <= 1 and allow_cache and raw:
             _write_cache(cache_identity, raw)
 
     return candidates

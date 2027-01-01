@@ -44,6 +44,14 @@ from pipeline.viral_strategy import format_audit, select_best_story
 
 # Set just before a QA-driven SystemExit so main() can tell "QA failed, retry" from other failures.
 _QA_FAILED = False
+# Set when the QA block is a missing-input/config problem (e.g. rights), not a render defect.
+_QA_FAILURE_CONFIG = False
+
+# Production gates that fail deterministically when QA inputs were not supplied.
+QA_INPUT_FAILURE_GATES = frozenset({"policy.rights"})
+
+# Recorded on shot-plan QA: one licence string per visual asset used in the deliverable.
+IN_HOUSE_VISUAL_LICENSE = "Original in-house procedural animation"
 
 # Gates that measure only the delivered file; the legacy renderers have no measured plan or ASS track.
 LEGACY_QA_GATES = frozenset({
@@ -58,6 +66,14 @@ class _TrackValueAction(argparse.Action):
 
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, values)
+        setattr(namespace, f"_{self.dest}_explicit", True)
+
+
+class _StoreTrueExplicitAction(argparse.Action):
+    """``store_true`` that records whether the flag was explicitly supplied."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, True)
         setattr(namespace, f"_{self.dest}_explicit", True)
 
 
@@ -314,11 +330,8 @@ def on_screen_hook(story) -> str:
     return hook or " ".join(str(getattr(story, "hook_line", "") or "").split())
 
 
-#: How many research-engine slots to try for each candidate the caller asked
-#: for. The engine makes one LLM call per slot and the free models are
-#: stochastic, so a single draw often fails a hard gate for a reason another
-#: draw would not.
-RESEARCH_ENGINE_SLOT_MULTIPLIER = 3
+#: Cap on extra single-draw engine attempts used only to replace rejected slots.
+RESEARCH_ENGINE_OVERSAMPLE_FACTOR = 3
 
 
 def generate_story_engine_candidates(
@@ -337,76 +350,85 @@ def generate_story_engine_candidates(
     """
     from pipeline.story_engine import contract_to_story_output, generate_candidates
 
-    stories = []
+    target = max(int(count), 1)
+    stories: list = []
     rejected: list[dict] = []
-    # The engine makes one LLM call per candidate and the free models are
-    # stochastic: a single candidate often fails a hard gate for a reason
-    # that a different draw would not. Ask for more slots than the caller
-    # needs so a run has a real chance of landing one that passes.
-    slots = max(int(count), 1) * RESEARCH_ENGINE_SLOT_MULTIPLIER
-    candidates = generate_candidates(
-        archetype,
-        list(trends or ()),
-        count=slots,
-        provider=provider,
-        constraints=constraints,
-        used_concepts=list(used_concepts or ()),
+    trend_list = list(trends or ())
+
+    def absorb(candidates) -> None:
+        for candidate in candidates:
+            if len(stories) >= target:
+                return
+            contract = candidate.contract
+            rank = len(stories) + len(rejected) + 1
+            if not candidate.quality.passed:
+                rejected.append(
+                    {
+                        "rank": rank,
+                        "hook": contract.hook,
+                        "reason": "; ".join(candidate.quality.errors[:3])
+                        or "contract failed its hard gates",
+                        "source": "research-engine",
+                    }
+                )
+                continue
+            try:
+                story = contract_to_story_output(
+                    contract,
+                    archetype,
+                    constraints,
+                    trend_topic=(getattr(candidate, "trend", None) or None),
+                    contract_score=candidate.score,
+                )
+            except (TypeError, ValueError) as error:
+                rejected.append(
+                    {
+                        "rank": rank,
+                        "hook": contract.hook,
+                        "reason": f"contract conversion failed: {error}",
+                        "source": "research-engine",
+                    }
+                )
+                continue
+            result = validate_story_content(story, constraints)
+            if result.passed:
+                stories.append(story)
+            else:
+                rejected.append(
+                    {
+                        "rank": rank,
+                        "hook": contract.hook,
+                        "reason": result.reason,
+                        "source": "research-engine",
+                    }
+                )
+
+    absorb(
+        generate_candidates(
+            archetype,
+            trend_list,
+            count=target,
+            provider=provider,
+            constraints=constraints,
+            used_concepts=list(used_concepts or ()),
+            allow_cache=(target == 1),
+        )
     )
-    for candidate in candidates:
-        contract = candidate.contract
-        rank = len(stories) + len(rejected) + 1
-        if not candidate.quality.passed:
-            rejected.append(
-                {
-                    "rank": rank,
-                    "hook": contract.hook,
-                    "reason": "; ".join(candidate.quality.errors[:3])
-                    or "contract failed its hard gates",
-                    "source": "research-engine",
-                }
-            )
-            continue
-        try:
-            story = contract_to_story_output(
-                contract,
+    max_extra = target * max(1, RESEARCH_ENGINE_OVERSAMPLE_FACTOR - 1)
+    extras = 0
+    while len(stories) < target and extras < max_extra:
+        extras += 1
+        absorb(
+            generate_candidates(
                 archetype,
-                constraints,
-                # The plan's assigned topic rides on the candidate; without it
-                # the story would claim no trend and every later gate would
-                # fall back to the run's primary trend for all candidates.
-                # Pass None (not "") for a legacy candidate: contract_to_story_output
-                # treats None as "no topic supplied" and falls back to the
-                # documented constraints.trend_topic, whereas "" is an explicit
-                # empty topic that silently bypasses that fallback. StoryCandidate
-                # defaults .trend to "", so the empty value must be normalised.
-                trend_topic=(getattr(candidate, "trend", None) or None),
-                contract_score=candidate.score,
+                trend_list,
+                count=1,
+                provider=provider,
+                constraints=constraints,
+                used_concepts=list(used_concepts or ()),
+                allow_cache=False,
             )
-        except (TypeError, ValueError) as error:
-            rejected.append(
-                {
-                    "rank": rank,
-                    "hook": contract.hook,
-                    "reason": f"contract conversion failed: {error}",
-                    "source": "research-engine",
-                }
-            )
-            continue
-        result = validate_story_content(story, constraints)
-        if result.passed:
-            # The craft score is attached by the conversion bridge above. It
-            # is a last tie-breaker only (see _reselect_with_craft_tiebreak);
-            # stories from other lanes simply have no such attribute.
-            stories.append(story)
-        else:
-            rejected.append(
-                {
-                    "rank": rank,
-                    "hook": contract.hook,
-                    "reason": result.reason,
-                    "source": "research-engine",
-                }
-            )
+        )
     return stories, rejected
 
 
@@ -566,6 +588,59 @@ def asset_paths_from_visual_result(visual_result, is_multi_asset: bool) -> list[
     return paths
 
 
+def _stock_visual_license_by_filename() -> dict[str, str]:
+    """Map basename → licence string from the shared visual index (when recorded)."""
+    index_path = Path(PipelineConfig.visuals_dir) / "index.json"
+    if not index_path.is_file():
+        return {}
+    try:
+        payload = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        return {}
+    licenses: dict[str, str] = {}
+    for entry in payload.get("videos", ()) or ():
+        if not isinstance(entry, dict):
+            continue
+        filename = str(entry.get("filename", "") or "").strip()
+        if not filename:
+            continue
+        source = entry.get("source") if isinstance(entry.get("source"), dict) else {}
+        license_text = str(
+            source.get("license", "") if isinstance(source, dict) else entry.get("license", "")
+        ).strip()
+        if license_text:
+            licenses[filename] = license_text
+    return licenses
+
+
+def delivery_asset_licenses(story, visual_result, is_multi_asset: bool) -> list[str]:
+    """One licence string per visual asset used in the deliverable (production QA policy.rights)."""
+    paths = asset_paths_from_visual_result(visual_result, is_multi_asset)
+    if not paths:
+        return []
+    visual_mode = str(getattr(story, "visual_mode", "stock") or "stock")
+    if visual_mode in {"surreal_dreamscape", "animated_fruit"}:
+        return [IN_HOUSE_VISUAL_LICENSE] * len(paths)
+    by_name = _stock_visual_license_by_filename()
+    licences: list[str] = []
+    for path in paths:
+        recorded = by_name.get(Path(path).name, "").strip()
+        licences.append(recorded if recorded else "unknown")
+    return licences
+
+
+def production_qa_is_input_failure(report) -> bool:
+    """True when production QA failed for missing QA context, not a render defect."""
+    if report is None:
+        return False
+    blocking = [
+        gate
+        for gate in report.failures()
+        if getattr(gate, "severity", "error") == "error"
+    ]
+    return bool(blocking) and all(gate.name in QA_INPUT_FAILURE_GATES for gate in blocking)
+
+
 def build_production_shot_plan(
     story,
     alignment,
@@ -611,6 +686,8 @@ def run_delivery_qa(
     width,
     height,
     fps,
+    visual_result=None,
+    is_multi_asset: bool = False,
 ):
     """Run production QA against the delivered file and the exact artifacts.
 
@@ -645,6 +722,7 @@ def run_delivery_qa(
         width=int(width),
         height=int(height),
         caption_style=(caption_artifact or {}).get("caption_style"),
+        asset_licenses=delivery_asset_licenses(story, visual_result, is_multi_asset),
     )
     return run_production_qa(context)
 
@@ -758,7 +836,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--legacy-render",
-        action="store_true",
+        action=_StoreTrueExplicitAction,
+        nargs=0,
         help=(
             "Render with the legacy assemblers (captions baked by the visual "
             "assembler) instead of the measured shot-plan FFmpeg renderer"
@@ -1146,7 +1225,8 @@ def _mark_run_complete(state: RunState) -> None:
 
 
 def main():
-    global _QA_FAILED
+    global _QA_FAILED, _QA_FAILURE_CONFIG
+    _QA_FAILURE_CONFIG = False
     from core.ffmpeg import bootstrap_path
 
     bootstrap_path()  # raw ffmpeg/ffprobe callers find the WinGet install without a PATH edit
@@ -1180,6 +1260,7 @@ def main():
     config = PipelineConfig
     story_candidate_count = max(1, args.candidates or getattr(config, "story_candidate_count", 1))
     legacy_render = bool(args.legacy_render)
+    legacy_render_was_explicit = bool(getattr(args, "_legacy_render_explicit", False))
     qa_strict = bool(getattr(config, "qa_strict", True)) and not bool(args.qa_warn)
     from pipeline.design_system import card_block_height, get_theme
 
@@ -1249,6 +1330,18 @@ def main():
                 f"explicit --archetype '{args.archetype}'"
             )
             raise SystemExit(2)
+
+    if args.resume and "legacy_render" in persisted_inputs:
+        persisted_legacy_render = bool(persisted_inputs.get("legacy_render"))
+        if legacy_render_was_explicit and legacy_render != persisted_legacy_render:
+            print(
+                "❌ ERROR: Resume renderer "
+                f"{'legacy' if persisted_legacy_render else 'shot-plan'} conflicts with "
+                f"explicit --legacy-render ({'legacy' if legacy_render else 'shot-plan'})"
+            )
+            raise SystemExit(2)
+        if not legacy_render_was_explicit:
+            legacy_render = persisted_legacy_render
 
     requested_archetype = persisted_archetype if args.resume and persisted_archetype else args.archetype
     content_lane = persisted_lane if args.resume and persisted_lane else args.content_lane
@@ -1375,6 +1468,7 @@ def main():
             for key, value in (
                 ("content_lane", content_lane),
                 ("candidate_count", story_candidate_count),
+                ("legacy_render", legacy_render),
                 ("archetype_request", archetype_request),
                 ("libraries", libraries),
             ):
@@ -1679,7 +1773,7 @@ def main():
 
                 rejected_candidates.extend(engine_rejected)
                 if engine_stories:
-                    story_candidates = engine_stories
+                    story_candidates = list(engine_stories)
                     story_engine_mode = "research-engine"
                     print(
                         f"      Research engine: {len(engine_stories)} contract candidate(s) "
@@ -1687,6 +1781,42 @@ def main():
                     )
                     if engine_rejected:
                         print(f"      Research engine rejected {len(engine_rejected)} candidate(s)")
+                    if len(story_candidates) < story_candidate_count:
+                        shortfall = story_candidate_count - len(story_candidates)
+                        print(
+                            f"      Research engine: filling {shortfall} slot(s) from fallback writer"
+                        )
+                        from pipeline.ai_story_generator import batch_generate_stories
+
+                        filler = batch_generate_stories(
+                            archetype,
+                            constraints,
+                            provider=config.ai_provider,
+                            trending_topics=formatted_topics,
+                            count=shortfall,
+                            primary_trend=primary_trend,
+                            candidate_trends=candidate_trends,
+                        )
+                        if filler:
+                            story_candidates.extend(filler)
+                        if len(story_candidates) < story_candidate_count:
+                            from pipeline.dynamic_story_generator import generate_dynamic_story
+
+                            for index in range(story_candidate_count - len(story_candidates)):
+                                story_candidates.append(
+                                    generate_dynamic_story(
+                                        archetype,
+                                        constraints,
+                                        trend_topic=(
+                                            candidate_trends[
+                                                (len(story_candidates) + index)
+                                                % len(candidate_trends)
+                                            ]
+                                            if candidate_trends
+                                            else primary_trend
+                                        ),
+                                    )
+                                )
                 else:
                     reason = (
                         engine_rejected[0]["reason"]
@@ -2568,6 +2698,8 @@ def main():
                         width=width,
                         height=height,
                         fps=fps,
+                        visual_result=visual_result,
+                        is_multi_asset=is_multi_asset,
                     )
                 if production_report is not None:
                     for gate in production_report.gates:
@@ -2743,7 +2875,14 @@ def main():
                 print("      ❌ QA gate failed; upload queueing is disabled for this artifact: "
                       + ", ".join(blocking))
                 if qa_strict:
-                    _QA_FAILED = True
+                    if production_qa_is_input_failure(production_report):
+                        _QA_FAILURE_CONFIG = True
+                        print(
+                            "      ❌ QA blocked on missing or invalid QA inputs "
+                            "(fix configuration; will not retry with fresh story runs)"
+                        )
+                    else:
+                        _QA_FAILED = True
                     raise SystemExit(1)
                 print(
                     "      QA is warn-only (--qa-warn / qa_strict=False); "
@@ -2835,15 +2974,16 @@ def main():
 
 def run_with_qa_retries():
     """Entry point: run ``main()``; on a QA block retry with a fresh run (up to --qa-attempts), then alert."""
-    global _QA_FAILED
+    global _QA_FAILED, _QA_FAILURE_CONFIG
     args = build_argument_parser().parse_args()
     attempts = 1 if (args.resume or args.brief or args.mode != "shorts") else max(1, min(5, args.qa_attempts))
     for attempt in range(1, attempts + 1):
         _QA_FAILED = False
+        _QA_FAILURE_CONFIG = False
         try:
             return main()
         except SystemExit as exit_:
-            if not _QA_FAILED or exit_.code in (0, None):
+            if _QA_FAILURE_CONFIG or not _QA_FAILED or exit_.code in (0, None):
                 raise
             if attempt == attempts:
                 if attempts > 1:

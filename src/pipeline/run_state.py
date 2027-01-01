@@ -97,6 +97,19 @@ def serialize_story(story: StoryOutput) -> dict[str, Any]:
         "performance_plan": (
             story.performance_plan.to_dict() if story.performance_plan else None
         ),
+        **(
+            {
+                "on_screen_hook": str(getattr(story, "on_screen_hook", "") or "").strip(),
+            }
+            if hasattr(story, "on_screen_hook")
+            and str(getattr(story, "on_screen_hook", "") or "").strip()
+            else {}
+        ),
+        **(
+            {"contract_score": float(getattr(story, "contract_score"))}
+            if getattr(story, "contract_score", None) is not None
+            else {}
+        ),
     }
 
 
@@ -128,7 +141,7 @@ def _deserialize_blueprint(payload: Mapping[str, Any] | None) -> StoryBlueprint 
 def deserialize_story(payload: Mapping[str, Any]) -> StoryOutput:
     """Restore a StoryOutput written by ``serialize_story``."""
     subtitles = [tuple(item) for item in payload.get("subtitle_script", [])]
-    return StoryOutput(
+    story = StoryOutput(
         voice_script=str(payload.get("voice_script", "")),
         subtitle_script=subtitles,
         hook_line=str(payload.get("hook_line", "")),
@@ -152,6 +165,13 @@ def deserialize_story(payload: Mapping[str, Any]) -> StoryOutput:
         self_critique=dict(payload.get("self_critique", {})),
         performance_plan=PerformancePlan.from_dict(payload.get("performance_plan")),
     )
+    if "on_screen_hook" in payload:
+        overlay = str(payload.get("on_screen_hook", "") or "").strip()
+        if overlay:
+            setattr(story, "on_screen_hook", overlay)
+    if "contract_score" in payload:
+        setattr(story, "contract_score", float(payload.get("contract_score", 0.0)))
+    return story
 
 
 def serialize_audit(audit: ViralAudit) -> dict[str, Any]:

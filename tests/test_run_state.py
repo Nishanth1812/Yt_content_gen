@@ -58,6 +58,15 @@ class TestRunState(unittest.TestCase):
         self.assertEqual(restored.blueprint.reveal, "The camera had never stopped.")
         self.assertEqual(restored.visual_beats[0]["direction"], "show the frame")
 
+    def test_story_round_trip_preserves_overlay_and_contract_score(self):
+        story = make_story()
+        setattr(story, "on_screen_hook", "MISSING FRAME")
+        setattr(story, "contract_score", 88.0)
+        restored = deserialize_story(serialize_story(story))
+        self.assertEqual(getattr(restored, "on_screen_hook", ""), "MISSING FRAME")
+        self.assertNotEqual(restored.hook_line, "MISSING FRAME")
+        self.assertEqual(getattr(restored, "contract_score", None), 88.0)
+
     def test_audit_round_trip_preserves_score(self):
         audit = ViralAudit(
             score=81.5,
