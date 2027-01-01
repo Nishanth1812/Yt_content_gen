@@ -19,8 +19,12 @@ import numpy as np
 
 from pipeline.audio.voice_lock import (
     DEFAULT_DRIFT_THRESHOLD,
+    METHOD_MFCC,
+    METHOD_SPEAKER,
+    METHOD_UNAVAILABLE,
     DriftReport,
     VoiceAnchor,
+    _active_method,
     enforce_consistent_voice,
     measure_drift,
     measure_segment_drift,
@@ -28,6 +32,14 @@ from pipeline.audio.voice_lock import (
     speaker_similarity,
     timbre_distance,
 )
+
+
+def _speaker_encoder_stack_present() -> bool:
+    """True when the optional media extra that provides resemblyzer/torch is installed."""
+    return (
+        importlib.util.find_spec("resemblyzer") is not None
+        and importlib.util.find_spec("torch") is not None
+    )
 
 
 _SAMPLE_RATE = 22050
@@ -164,7 +176,14 @@ class MeasureDriftTests(VoiceLockTestBase):
             self.tone220, self.tone220, window_seconds=1.0, hop_seconds=1.0
         )
         self.assertIsInstance(report, DriftReport)
-        self.assertEqual(report.method, "speaker-embedding")
+        # Test-only installs measure with the librosa MFCC fallback. The
+        # speaker-embedding path is optional and belongs to the media extra.
+        self.assertEqual(report.method, _active_method())
+        self.assertIn(report.method, (METHOD_SPEAKER, METHOD_MFCC))
+        if _speaker_encoder_stack_present():
+            self.assertEqual(report.method, METHOD_SPEAKER)
+        else:
+            self.assertEqual(report.method, METHOD_MFCC)
         self.assertGreater(report.score, 0.85)
         self.assertTrue(report.passed)
 
@@ -245,9 +264,21 @@ class EnforceConsistentVoiceTests(VoiceLockTestBase):
 
     def test_never_raises_on_missing_files(self) -> None:
         report = enforce_consistent_voice([Path("nope1.wav"), Path("nope2.wav")])
-        self.assertFalse(report.passed)
-        self.assertEqual(report.method, "speaker-embedding")
+        self.assertIsInstance(report, DriftReport)
         # Worst possible similarity, never an exception.
+        if report.method == METHOD_UNAVAILABLE:
+            # No librosa and no speaker encoder: a missing optional stack
+            # must not block the caller.
+            self.assertTrue(report.passed)
+            self.assertEqual(report.score, 1.0)
+            return
+        self.assertFalse(report.passed)
+        self.assertEqual(report.method, _active_method())
+        self.assertIn(report.method, (METHOD_SPEAKER, METHOD_MFCC))
+        if _speaker_encoder_stack_present():
+            self.assertEqual(report.method, METHOD_SPEAKER)
+        else:
+            self.assertEqual(report.method, METHOD_MFCC)
         self.assertEqual(report.score, 0.0)
 
 

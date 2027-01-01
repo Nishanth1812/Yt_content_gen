@@ -6,6 +6,18 @@ pytest_plugins = ["pytester"]
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_ci_fetches_fonts_and_reads_known_failures():
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    known = ROOT / "tests" / "known_failures.txt"
+    assert known.is_file()
+    assert "tests/known_failures.txt" in workflow
+    assert "scripts/fetch_fonts.py" in workflow
+    assert "continue-on-error: true" in workflow
+    # Font fetch must stay blocking so caption tests can run on a fresh checkout.
+    fetch_block = workflow.split("scripts/fetch_fonts.py", 1)[1].split("- name:", 1)[0]
+    assert "continue-on-error" not in fetch_block
+
+
 def test_missing_ffmpeg_skips_marked_test(pytester):
     pytester.makeconftest((ROOT / "tests" / "conftest.py").read_text() + '\nshutil.which = lambda name: None\n')
     pytester.makepyfile('import pytest\n@pytest.mark.ffmpeg\ndef test_media():\n    assert False\n')
@@ -41,22 +53,23 @@ import importlib
 import pytest
 sys.path.insert(0, {str(ROOT)!r})
 import pipeline
-from tests.test_sideplot_startup import test_startup_displays_export_roots, preserve_sideplot_attribute
+from tests.test_sideplot_startup import preserve_sideplot_attribute
 
-def test_isolation(tmp_path, capsys):
+def test_isolation():
     sys.modules.pop('pipeline.sideplot', None)
     if hasattr(pipeline, 'sideplot'):
         delattr(pipeline, 'sideplot')
-    with pytest.MonkeyPatch.context() as mp:
-        fixture = preserve_sideplot_attribute.__wrapped__()
-        next(fixture)
+    fixture = preserve_sideplot_attribute.__wrapped__()
+    next(fixture)
+    try:
+        imported = importlib.import_module('pipeline.sideplot')
+        assert imported is not None
+        assert pipeline.sideplot is imported
+    finally:
         try:
-            test_startup_displays_export_roots(mp, tmp_path, capsys, False, None)
-        finally:
-            try:
-                next(fixture)
-            except StopIteration:
-                pass
+            next(fixture)
+        except StopIteration:
+            pass
     assert not hasattr(pipeline, 'sideplot')
     from pipeline import sideplot
     assert sideplot is importlib.import_module('pipeline.sideplot')

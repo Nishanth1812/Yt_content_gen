@@ -1,22 +1,3 @@
-# Drift gate assertion mismatch; dependency interaction remains unresolved.
-tests/test_audio_pipeline.py::TestAudioStageResult::test_failed_drift_is_reported_not_hidden
-# Mocked alignment drift differs from reported value; ffmpeg also affected earlier runs.
-tests/test_audio_pipeline.py::TestAudioStageResult::test_stage_result_exposes_alignment_drift_and_loudness
-# Voice-anchor synthesis adds a provider call and consumes mocked side effects.
-tests/test_audio_provider_integration.py::TestAudioProviderIntegration::test_openrouter_is_preferred_when_a_key_is_configured
-# Montserrat font assets absent in baseline; fetch_fonts.py can resolve this.
-tests/test_design_system.py::TestFonts::test_caption_family_is_montserrat
-# Montserrat font assets absent in baseline; fetch_fonts.py can resolve this.
-tests/test_design_system.py::TestFonts::test_project_fonts_are_present
-# Configured provider model differs from expected default, potentially environment dependent.
-tests/test_model_config.py::TestModelConfig::test_story_generator_uses_current_provider_defaults
-# Voice-anchor synthesis adds a provider call and consumes mocked side effects.
-tests/test_segmented_audio_processor.py::TestSegmentedAudioProcessor::test_processor_synthesizes_each_performance_segment
-# Voice-anchor synthesis adds a provider call and consumes mocked side effects.
-tests/test_segmented_audio_processor.py::TestSegmentedAudioProcessor::test_segmented_fallback_produces_timeline_and_alignment
-# Voice-anchor synthesis adds a provider call and consumes mocked side effects.
-tests/test_segmented_audio_processor.py::TestSegmentedAudioProcessor::test_single_call_wins_when_the_provider_succeeds
-# Expected speaker embedding falls back to MFCC without resemblyzer, torch and encoder; librosa is supplied by test extra.
-tests/test_voice_lock.py::MeasureDriftTests::test_matching_anchor_passes
-# Expected speaker embedding falls back to MFCC without resemblyzer, torch and encoder; librosa is supplied by test extra.
-tests/test_voice_lock.py::EnforceConsistentVoiceTests::test_never_raises_on_missing_files
+# No current known failures. Keep this file: CI deselects listed node ids from
+# the blocking suite and re-runs them in a separate non-blocking step.
+# Add a node id only with a comment that names the remaining owner and reason.

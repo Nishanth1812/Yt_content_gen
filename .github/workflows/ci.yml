@@ -18,9 +18,8 @@ jobs:
           python-version: '3.11'
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: uv sync --locked --extra test
-      # Font downloads require network; failures remain visible in the known-failure run.
+      # Fonts live in gitignored assets/; caption tests need the files present.
       - run: uv run python scripts/fetch_fonts.py
-        continue-on-error: true
       - name: Offline suite
         shell: bash
         run: |
@@ -35,6 +34,10 @@ jobs:
         run: |
           mapfile -t known < <(sed '/^#/d; /^$/d' tests/known_failures.txt)
           set -o pipefail
+          if [ "${#known[@]}" -eq 0 ]; then
+            echo "No known failures listed." | tee known-failures.log
+            exit 0
+          fi
           uv run python -m pytest -q -rs "${known[@]}" 2>&1 | tee known-failures.log
       - uses: actions/upload-artifact@v4
         if: always()

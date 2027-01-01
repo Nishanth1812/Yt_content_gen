@@ -317,10 +317,24 @@ class TestGeometry(unittest.TestCase):
 class TestFonts(unittest.TestCase):
     def test_project_fonts_are_present(self):
         resolved = ensure_fonts(auto_fetch=False)
-        self.assertIn("caption", resolved)
-        self.assertIn("hook", resolved)
+        self.assertIn(
+            "caption",
+            resolved,
+            "Montserrat caption font is missing; run scripts/fetch_fonts.py",
+        )
+        self.assertIn(
+            "hook",
+            resolved,
+            "Anton hook font is missing; run scripts/fetch_fonts.py",
+        )
 
     def test_caption_family_is_montserrat(self):
+        resolved = ensure_fonts(auto_fetch=False)
+        self.assertIn(
+            "caption",
+            resolved,
+            "Montserrat caption font is missing; run scripts/fetch_fonts.py",
+        )
         self.assertEqual(font_family_name(get_theme("default").caption), "Montserrat")
 
     @pytest.mark.media

@@ -111,7 +111,9 @@ class TestAudioProviderIntegration(unittest.TestCase):
             )
             processor, alignment = self._single_call_processor(directory, provider_instance)
 
-            with patch("pipeline.audio.processor.openrouter_keys", return_value=_FakeRing()), \
+            with patch("pipeline.audio.processor.resolve_voice_anchor", return_value=None), \
+                 patch.object(AudioProcessor, "_should_mint_anchor", return_value=False), \
+                 patch("pipeline.audio.processor.openrouter_keys", return_value=_FakeRing()), \
                  patch("pipeline.audio.processor.OpenRouterTTSProvider", return_value=provider_instance), \
                  patch("pipeline.audio.processor.align_narration", return_value=alignment), \
                  patch(

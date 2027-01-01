@@ -219,6 +219,10 @@ class TestAudioStageResult(unittest.TestCase):
             processor.enable_music = False
 
             with patch(
+                "pipeline.audio.processor.resolve_voice_anchor", return_value=None
+            ), patch.object(
+                AudioProcessor, "_should_mint_anchor", return_value=False
+            ), patch(
                 "pipeline.audio.processor.openrouter_keys",
                 return_value=SimpleNamespace(has_keys=True, current=lambda: "key"),
             ), patch(
@@ -280,6 +284,10 @@ class TestAudioStageResult(unittest.TestCase):
             processor.enable_music = False
 
             with patch(
+                "pipeline.audio.processor.resolve_voice_anchor", return_value=None
+            ), patch.object(
+                AudioProcessor, "_should_mint_anchor", return_value=False
+            ), patch(
                 "pipeline.audio.processor.openrouter_keys",
                 return_value=SimpleNamespace(has_keys=True, current=lambda: "key"),
             ), patch(
