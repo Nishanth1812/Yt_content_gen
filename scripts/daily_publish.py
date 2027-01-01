@@ -60,12 +60,80 @@ def run_with_watchdog(cmd, *, timeout_s: float, log_path: Path, env: dict) -> in
             return 124
 
 
-def _notify(event, message, level='warning'):
+def _notify(event, message, level='warning', *, enabled: bool = True):
+    if not enabled:
+        return
     try:
         from core.notify import notify
         notify(event, message, level=level)
     except Exception:
         pass
+
+
+def disk_anchor(path: Path) -> Path | None:
+    """First existing path used to measure free space for ``path`` (walks up; drive root on Windows)."""
+    probe = Path(path).expanduser()
+    if probe.is_file():
+        probe = probe.parent
+    while True:
+        if probe.exists():
+            return probe
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
+    if os.name == 'nt':
+        drive = Path(path).expanduser().drive
+        if drive:
+            root = Path(f'{drive}\\')
+            return root if root.exists() else None
+    return None
+
+
+def generation_disk_check_paths(*, repo_root: Path, status_dir: Path, db_path: Path) -> list[Path]:
+    """Configured/default roots whose drives must have room before spawning generators."""
+    from core.paths import output_root
+
+    content_root = Path(os.environ.get('CONTENT_ROOT', str(output_root() / 'Content'))).expanduser()
+    sideplot_root = Path(os.environ.get('SIDEPLOT_ROOT', str(content_root / 'Sideplot'))).expanduser()
+    return [
+        repo_root,
+        repo_root / 'output',
+        status_dir,
+        db_path.parent,
+        output_root(),
+        content_root,
+        sideplot_root,
+        content_root / 'Assets' / 'cache',
+    ]
+
+
+def evaluate_generation_disk(paths: list[Path], *, min_free_gb: float,
+                              usage_fn=None) -> dict:
+    """Min free GB across the drives touched by ``paths``; anchors missing dirs via :func:`disk_anchor`."""
+    usage_fn = usage_fn or shutil.disk_usage
+    by_drive: dict[str, tuple[float, str]] = {}
+    missing: list[str] = []
+    for raw in paths:
+        anchor = disk_anchor(raw)
+        if anchor is None:
+            missing.append(str(raw))
+            continue
+        drive = anchor.drive if os.name == 'nt' and anchor.drive else str(anchor.anchor)
+        free_gb = usage_fn(anchor).free / 1e9
+        prev = by_drive.get(drive)
+        if prev is None or free_gb < prev[0]:
+            by_drive[drive] = (free_gb, str(anchor))
+    if not by_drive:
+        free_gb = 0.0
+    else:
+        free_gb = min(v[0] for v in by_drive.values())
+    return {
+        'free_gb': round(free_gb, 1),
+        'low': free_gb < min_free_gb,
+        'drives': {d: {'free_gb': round(v[0], 1), 'anchor': v[1]} for d, v in by_drive.items()},
+        'missing': missing,
+    }
 
 
 def _write_status(path: Path, status: dict) -> None:
@@ -130,10 +198,11 @@ def main(argv=None, *, runner=run_with_watchdog, scheduler_factory=None, preflig
     args = parser.parse_args(argv)
     channels = args.channel or ['shorts']
 
-    os.environ.setdefault('PYTHONUNBUFFERED', '1')
-    os.environ['YT_NON_INTERACTIVE'] = '1'  # a scheduled task must never wait on a browser
-    os.environ['YT_ENABLE_QUEUE'] = '1'
-    os.environ['YT_DAILY_RUN'] = '1'  # generator children already run under this run's lock
+    if not args.dry_run:
+        os.environ.setdefault('PYTHONUNBUFFERED', '1')
+        os.environ['YT_NON_INTERACTIVE'] = '1'  # a scheduled task must never wait on a browser
+        os.environ['YT_ENABLE_QUEUE'] = '1'
+        os.environ['YT_DAILY_RUN'] = '1'  # generator children already run under this run's lock
     from core.ffmpeg import bootstrap_path, preflight
     from core.run_lock import GlobalLockHeld, global_lock
     from backend.publish_state import backup_db, default_publish_db, migrate_legacy_state, runway
@@ -144,19 +213,28 @@ def main(argv=None, *, runner=run_with_watchdog, scheduler_factory=None, preflig
     status = {'started': now.isoformat(), 'dry_run': args.dry_run, 'db': str(db), 'channels': {}, 'problems': []}
     problems = status['problems']
 
+    alerts = not args.dry_run
     try:
         with global_lock(db.parent / 'daily_publish.lock'):
+            ffmpeg_ok = True
             try:
                 preflight()
             except Exception as exc:
+                ffmpeg_ok = False
                 problems.append(f'ffmpeg: {exc}')
-                _notify('preflight_failed', str(exc), 'error')
-            free_gb = shutil.disk_usage(ROOT).free / 1e9
-            status['free_gb'] = round(free_gb, 1)
-            low_disk = free_gb < args.min_free_gb
+                _notify('preflight_failed', str(exc), 'error', enabled=alerts)
+            disk = evaluate_generation_disk(
+                generation_disk_check_paths(repo_root=ROOT, status_dir=args.status_dir, db_path=db),
+                min_free_gb=args.min_free_gb,
+            )
+            status['free_gb'] = disk['free_gb']
+            status['disk'] = disk
+            low_disk = disk['low']
             if low_disk:
-                problems.append(f'low disk: {free_gb:.1f} GB free')
-                _notify('low_disk', f'{free_gb:.1f} GB free (< {args.min_free_gb} GB); skipping generation')
+                problems.append(f'low disk: {disk["free_gb"]:.1f} GB free')
+                _notify('low_disk', f'{disk["free_gb"]:.1f} GB free (< {args.min_free_gb} GB); skipping generation',
+                        enabled=alerts)
+            skip_generation = args.dry_run or not ffmpeg_ok or low_disk
 
             scheduler = None
             auth_ok = True
@@ -192,32 +270,42 @@ def main(argv=None, *, runner=run_with_watchdog, scheduler_factory=None, preflig
                 if need and cmd is None:
                     problems.append(f'{channel}: runway low but no generator (set YT_GEN_CMD_{channel.upper()})')
                     need = 0
-                if args.dry_run or low_disk:
-                    info['skipped'] = 'dry-run' if args.dry_run else 'low disk'
-                    continue
-                failures = 0
-                for index in range(need):
-                    log = ROOT / 'output' / 'daily' / 'logs' / f'{now:%Y%m%d}_{channel}_{index}.log'
-                    started = time.monotonic()
-                    code = runner(cmd, timeout_s=args.video_timeout_min * 60, log_path=log, env=dict(os.environ))
-                    info.setdefault('runs', []).append({'exit': code, 'seconds': round(time.monotonic() - started), 'log': str(log)})
-                    if code == 0:
-                        info['generated'] += 1
-                        continue
-                    failures += 1
-                    info['failed'] += 1
-                    if code == 124:
-                        _notify('video_timeout', f'{channel}: generator exceeded {args.video_timeout_min:.0f} min and was killed', 'error')
-                    if failures >= 2:  # stop burning API budget on a systemic failure
-                        problems.append(f'{channel}: stopped after {failures} failed generations')
-                        break
-                if scheduler is not None and auth_ok:
+                if skip_generation:
+                    if args.dry_run:
+                        info['skipped'] = 'dry-run'
+                    elif not ffmpeg_ok:
+                        info['skipped'] = 'ffmpeg preflight'
+                    else:
+                        info['skipped'] = 'low disk'
+                else:
+                    failures = 0
+                    for index in range(need):
+                        log = ROOT / 'output' / 'daily' / 'logs' / f'{now:%Y%m%d}_{channel}_{index}.log'
+                        started = time.monotonic()
+                        code = runner(cmd, timeout_s=args.video_timeout_min * 60, log_path=log, env=dict(os.environ))
+                        info.setdefault('runs', []).append({'exit': code, 'seconds': round(time.monotonic() - started), 'log': str(log)})
+                        if code == 0:
+                            info['generated'] += 1
+                            continue
+                        failures += 1
+                        info['failed'] += 1
+                        if code == 124:
+                            _notify('video_timeout',
+                                    f'{channel}: generator exceeded {args.video_timeout_min:.0f} min and was killed',
+                                    'error', enabled=alerts)
+                        if failures >= 2:  # stop burning API budget on a systemic failure
+                            problems.append(f'{channel}: stopped after {failures} failed generations')
+                            break
+                if not args.dry_run and scheduler is not None and auth_ok:
                     info['drain'] = drain(scheduler, channel, cap=min(args.max_per_day, HARD_MAX_PER_DAY))
-                after = runway(db, channel, datetime.now(timezone.utc))
-                info['runway_after'] = after
-                if not args.dry_run and after['days'] < 2:
-                    problems.append(f"{channel}: runway {after['days']} days (< 2)")
-                    _notify('runway_low', f"{channel}: only {after['count']} scheduled, {after['days']} days of runway", 'error')
+                if not args.dry_run:
+                    after = runway(db, channel, datetime.now(timezone.utc))
+                    info['runway_after'] = after
+                    if after['days'] < 2:
+                        problems.append(f"{channel}: runway {after['days']} days (< 2)")
+                        _notify('runway_low',
+                                f"{channel}: only {after['count']} scheduled, {after['days']} days of runway",
+                                'error', enabled=alerts)
 
             if not args.dry_run:
                 run_extras(status)
@@ -236,9 +324,13 @@ def main(argv=None, *, runner=run_with_watchdog, scheduler_factory=None, preflig
     if not args.dry_run:
         _write_status(args.status_dir / 'status.json', status)
         if status['ok']:
-            _notify('daily_heartbeat', 'ok: ' + ', '.join(f"{c} runway {v.get('runway_after', {}).get('days', '?')}d" for c, v in status['channels'].items()), 'info')
+            _notify('daily_heartbeat',
+                    'ok: ' + ', '.join(f"{c} runway {v.get('runway_after', {}).get('days', '?')}d"
+                                       for c, v in status['channels'].items()),
+                    'info', enabled=alerts)
         else:
-            _notify('daily_problems', '; '.join(problems) or f"jobs need attention: {status.get('attention')}", 'error')
+            _notify('daily_problems', '; '.join(problems) or f"jobs need attention: {status.get('attention')}",
+                    'error', enabled=alerts)
     print(json.dumps(status, indent=2, default=str))
     return 0 if status['ok'] else 1
 
