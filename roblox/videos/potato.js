@@ -26,11 +26,10 @@ function potato(parent, who) {
   } else for (let i = -2; i <= 2; i++) add(g, once('spud', () => shaded(new THREE.ConeGeometry(.26, .9, 5), .1)), '#17120f', i * .33, 2.65 - Math.abs(i) * .08, 0, 0, 0, -i * 16);
   return g;
 }
-const spud = prop(potato(scene, 'zara')), tspud = prop(potato(scene, 'tyler')), rspud = prop(potato(scene, 'tyler'));
+const spud = prop(potato(scene, 'zara')), rspud = prop(potato(scene, 'tyler'));
 const desk = prop(PROPS.desk(scene, 0, 0, 0, { paper: false, pencil: null }));
 const phone = (w, h, lines, bg = '#ffffff', ink = '#221b1d') => prop(sign(scene, 0, 0, 0, w, h, lines, bg, ink, '#17120f'));
 const sent = phone(3.6, 4.6, ['I LIKE', 'YOU'], '#d9ecff'), reply = phone(4.2, 4.6, ['I LIKE', 'YOU TOO'], '#d9ffd9'), blank = phone(3.2, 4.4, ['I LIKE', 'YOU']);
-const mom = phone(2.6, 3.2, ['MOM', 'CALL ME'], '#fff4c2');
 const drafts = [['HEY'], ['HI!!'], ['DEAR', 'NOAH'], ['SO...'], ['OK SO']].map((l) => phone(2.2, 1.6, l, '#d9ecff'));
 const puffs = [...Array(10)].map(() => prop(add(scene, ball(.55), '#ffffff', 0, 0, 0)));
 const poof = (s, x, y, z) => { if (s < 0 || s > .5) return; puffs.forEach((p, i) => { const a = i / puffs.length * TAU, r = .6 + s * 6; show(p, x + Math.cos(a) * r, y + Math.sin(a) * r, z + .6, 1.3 * (1 - s / .5)); }); };
@@ -46,6 +45,7 @@ const COVER = { at: 1.0, lines: [['LEFT ON', 208, '#ffffff', 430, -3], ['READ', 
 
 // the first frame of the video, and the frame the last line returns to
 const opening = (c, el) => {
+  townRule(c, 'IGNORED CRUSHES', 'TURN POTATO');
   show(desk, 1.5, 0, 2.6); show(spud, 1.5, 2.36, 2.6, 1.15 + (el > 1.9 ? .12 * Math.exp(-(el - 1.9) * 5) * Math.sin(el * 30) : 0));
   put(noah, { ...POSES.panic(el * .8), x: -1.6, z: 1, yaw: 16, face: 'shock' }, 1.12);
   return { set: home, cam: glide(cam(0, 4.3, 1.5, 16, 0, 1.6), cam(0, 4.0, 1.5, 14.5, 0, 1.4), clamp(el / 3)) };
@@ -58,20 +58,10 @@ shot('rule', (c) => {
   else { show(rspud, 0, 0, 1, 1.5 * back(clamp(c.since('turn') / .35))); poof(c.since('turn'), 0, 2.2, 1); }
   return { set: room, cam: glide(cam(0, 2.8, 0, 22, 0, 3), cam(0, 2.6, 0, 18, 0, 2.4), c.u) };
 });
-shot('tyler', (c) => {
-  if (!c.said('He')) {
-    put(tyler, { ...POSES.shrug(), x: -1.2, z: 0, yaw: 10, face: 'sideeye' });
-    show(mom, 2.4, 4.4 + .2 * Math.sin(c.t * 24), 1, .9);
-  } else {
-    show(desk, 0, 0, 0); show(tspud, 0, 2.36, 0, 1.3); poof(c.since('He'), 0, 3.6, 0);
-    if (c.said('week.')) c.tag('DAY 7', { size: 140, y: 280, tilt: -5 });
-  }
-  return { set: room, cam: glide(cam(0, 3.8, 0, 17), cam(0, 3.6, 0, 14), c.u) };
-});
 shot('sent', (c) => {
   put(noah, { ...POSES.stand(c.t), x: -2.5, z: -.5, yaw: 26, armL: [75, 0, 80], armR: [75, 0, 80], head: [8, 14, 0], face: c.said('like') ? 'worry' : 'focus' });
   const at = c.said('I') ? back(clamp(c.since('I') / .3)) : 0;
-  if (c.since('sent') >= 0 && at > 0) show(sent, 1.9, 4.1, 1, at, -10);
+  if (c.since('texted,') >= 0 && at > 0) show(sent, 1.9, 4.1, 1, at, -10);
   return { set: home, cam: glide(cam(0, 3.8, 0, 19), cam(.3, 3.9, 0, 15.5), c.u) };
 });
 shot('read', (c) => {
@@ -92,7 +82,7 @@ shot('roll', (c) => {
   show(desk, 0, 0, 2); show(blank, 0, 2.5, 2.2, 1); blank.rotation.x = -Math.PI / 2; blank.scale.setScalar(.62);
   const k = smooth(.1, .8, c.u), x = lerp(-2.2, 1.6, k);
   show(spud, x, 2.7, 2.4, .7); spud.rotation.z = -k * TAU * 2;
-  put(noah, { ...POSES.stand(c.t), x: 0, z: -1.6, head: [22, lerp(-24, 18, k), 0], face: c.said('typed,') ? 'shock' : 'focus' });
+  put(noah, { ...POSES.stand(c.t), x: 0, z: -1.6, head: [22, lerp(-24, 18, k), 0], face: c.said('typing,') ? 'shock' : 'focus' });
   return { set: home, cam: glide(cam(0, 3.2, 2, 12.5, 0, 5), cam(0, 3.1, 2, 10.5, 0, 4.6), c.u) };
 });
 shot('like', (c) => {
@@ -114,7 +104,7 @@ shot('drafts', (c) => {
   return { set: home, cam: glide(cam(0, 4.6, 0, 20), cam(0, 4.6, 0, 18), c.u) };
 });
 shot('loop', (c) => {
-  if (c.said('started')) return opening(c, 0);
+  if (c.said('when')) return opening(c, 0);
   put(noah, { ...POSES.cheer(c.t), x: 1.9, z: 2, yaw: -18, face: 'happy' }); put(zara, { ...POSES.cheer(c.t + .4), x: -1.9, z: 2, yaw: 18, face: 'happy' });
   rain(c);
   return { set: home, cam: glide(cam(0, 3.8, 2, 17), cam(0, 4.0, 2, 15), c.u) };

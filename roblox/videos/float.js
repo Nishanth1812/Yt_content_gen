@@ -52,18 +52,14 @@ const opening = (c, el, hit, u) => {
   put(zara, { ...POSES.sit(c.t), x: 2.8, y: 0, z: -.6, head: [-30, -20, 0], face: 'shock' });
   show(desk, 0, 0, 1.4); desk.visible = true;
   put(noah, { ...POSES.flail(c.t * .5), x: -.4, y: 6.8 + .12 * Math.abs(Math.sin(el * 6)), z: 0, face: 'scared' });
+  c.tag('BLUSH = FLOAT', { size: 78, y: 300 });
   return { set: room, cam: glide(cam(.6, 8.9, 0, 18, 0, -5), cam(.2, 9.3, 0, 15.5, 0, -5.5), u), shake: hit ? .18 * Math.exp(-c.since('ceiling.') * 5) : 0 };
 };
 shot('hook', (c) => opening(c, c.el, c.said('ceiling.'), c.u));
 shot('rule', (c) => {
   crowd.slice(0, 3).forEach((K, i) => { const up = c.said('blush') ? easeOut((c.since('blush') - i * .2) / 1) * (2 + i * 1.3) : 0; put(K, { ...(up > .1 ? floaty(c.t, i) : POSES.stand(c.t, i)), x: (i - 1) * 3.8, y: up, z: -1.5, face: c.said('blush') ? 'happy' : 'smile' }); });
+  c.tag('BLUSH = FLOAT', { size: 78, y: 300 });
   return { set: room, cam: glide(cam(0, 4.8, -1.5, 19), cam(0, 5.6, -1.5, 18), c.u) };
-});
-shot('roof', (c) => {
-  put(mum, { ...POSES.stand(c.t), x: -3.4, z: -4, yaw: 30, armR: c.said('him.') ? [150, 30, 30] : [90, 10, 90], head: c.said("He's") ? [-30, 10, 0] : [0, 0, 0], face: 'happy' });
-  const up = smooth(0, 1.3, c.since('kissed'));
-  put(tyler, { ...(up < 1 ? floaty(c.t) : POSES.sit(c.t)), x: lerp(.6, 0, up), y: lerp(0, 12.6, up), z: lerp(-4, -12, up), face: up < 1 ? 'shock' : 'awkward' });
-  return { set: street, sky: '#7cc6ff', cam: glide(cam(0, 5, -5, 27, 0, 2), cam(0, 10.5, -11, 24, 0, 1), smooth(.25, .7, c.u)) };
 });
 const seated = (c, face) => { put(noah, { ...POSES.sit(c.t), x: 0, y: 0, z: 0, armL: [60, 10, 40], armR: [60, 10, 40], face }); show(chair, 0, 0, 0); };
 shot('ready', (c) => {
@@ -80,19 +76,11 @@ shot('pencil', (c) => {
   return { set: room, cam: glide(cam(1.3, 4, 0, 15), cam(1, 4.2, 0, 13), c.u) };
 });
 shot('off', (c) => {
-  const y = 9 * easeIn(c.el / (c.since('off.') + c.el + .9 || 1.5));
+  const y = 9 * easeIn(c.el / (c.since('off') + c.el + .9 || 1.5));
   put(noah, { ...POSES.flail(c.t), x: 0, y: .3 + y, z: 0 }); show(chair, 0, y, -.3); show(bowling, .9, 3 + y * .8, 1.2);
   show(gear, 0, y, 0); gear.children.forEach((m) => (m.visible = true));
   put(zara, { ...POSES.stand(c.t), x: 3.8, z: 0, yaw: -30, head: [-35, 0, 0], face: 'shock' });
   return { set: room, cam: glide(cam(.6, 4.5, 0, 19), cam(.6, 6.4, 0, 18), c.u), shake: .08 };
-});
-shot('window', (c) => {
-  drift(c, 4);
-  put(noah, { ...floaty(c.t * 2), x: -1, y: 1 + .6 * c.el, z: 0, face: c.said('bird.') ? 'awkward' : 'scared' });
-  show(flyer, lerp(9, 3.2, smooth(0, 1.4, c.el)), 4.6 + .6 * c.el + .3 * Math.sin(c.t * 9), 0, 1.3, -55);
-  flyer.userData.wings.forEach((w, i) => (w.rotation.z = (i ? -1 : 1) * .7 * Math.sin(c.t * 18)));
-  if (c.said('bird.')) c.over('!?', 3.2, 6.4 + .6 * c.el, 0, { size: 96 });
-  return { set: air, sky: '#7cc6ff', cam: glide(cam(.6, 4 + .6 * c.el, 0, 17), cam(.6, 4 + .6 * c.el, 0, 15), c.u) };
 });
 shot('grab', (c) => {
   drift(c);
@@ -102,20 +90,18 @@ shot('grab', (c) => {
   return { set: air, sky: '#8ecbff', cam: glide(cam(0, 5.6, 0, 16), cam(0, 5.6, 0, 13.5), c.u), shake: c.said('grabbed') ? .2 * Math.exp(-c.since('grabbed') * 5) : 0 };
 });
 shot('zara', (c) => { drift(c); couple(c, 2.2, 'shock', c.said('Floating.') ? 'happy' : 'smile'); return { set: air, sky: '#9ed0ff', cam: glide(cam(1.4, 4.8, 0, 13), cam(0, 4.4, 0, 18.5), smooth(0, .8, c.u)) }; });
-shot('cant', (c) => { drift(c); couple(c, 2.2, 'shock', 'smile'); return { set: air, sky: '#9ed0ff', cam: glide(cam(-.3, 5.4, 0, 17), cam(-.6, 5.5, 0, 15.5), c.u) }; });
 shot('shoes', (c) => {
   if (!c.said('Her')) { drift(c); couple(c, 2.2, 'shock', 'awkward'); put(zara, { ...floaty(c.t, 2), x: 2.1, y: 2.2, z: 0, yaw: -24, armL: [30, 10, 0], head: [30, 0, 0], face: 'awkward' }); return { set: air, sky: '#9ed0ff', cam: cam(0, 4.4, 0, 18.5) }; }
-  if (c.said('rocks.')) c.tag('ROCKS!', { size: 140, y: 420, tilt: -5 });
+  if (c.said('rocks.')) c.tag('ROCKS!', { size: 110, y: 340, tilt: -5 });
   return { set: yard, sky: '#8ecbff', cam: glide(cam(0, .9, 0, 11, 0, 4), cam(0, .9, 0, 8.5, 0, 3), c.u) };
 });
 shot('since', (c) => { drift(c); couple(c, 3, c.said('moved') ? 'shock' : 'smile', 'awkward'); return { set: air, sky: '#ffc6a8', cam: glide(cam(.3, 6, 0, 17), cam(.7, 6.2, 0, 14.5), c.u) }; });
 shot('red', (c) => {
   const rise = c.said('faster.') ? c.since('faster.') * 9 : 0;
-  drift(c, 2 + rise); couple(c, 3 + .8 * c.el + rise * .4, c.said('I') ? 'happy' : 'awkward', 'happy');
+  drift(c, 2 + rise); couple(c, 3 + .8 * c.el + rise * .4, c.said('both') ? 'happy' : 'awkward', 'happy');
   hearts.forEach((h, i) => show(h, ((i * 37) % 11) - 5, ((i * 53) % 9) + 2 + c.el * (1.5 + i % 3) - 2 + rise * .3, -1 - (i % 3), 1 + (i % 3) * .4));
   return { set: air, sky: '#ff9fc0', cam: glide(cam(0, 6.5 + .8 * c.el, 0, 19), cam(0, 7 + .8 * c.el, 0, 17), c.u), shake: rise ? .06 : 0 };
 });
-shot('cute', (c) => { drift(c, 1); couple(c, 4, 'focus', 'focus'); return { set: air, sky: '#4a6fd0', cam: glide(cam(0, 6.6, 0, 17), cam(0, 6.6, 0, 16), c.u) }; });
 shot('both', (c) => {
   drift(c, 1); couple(c, 2, 'blink', 'blink');
   if (c.said('Tyler.')) { show(bubble, 0, 11.6, -3.2, back(c.since('Tyler.') / .3)); put(tyler, { ...POSES.cheer(c.t), air: true, x: 0, y: 9.3, z: .4, armL: [0, 110, 90], armR: [0, 110, 90], face: 'grin' }, .75); }
@@ -125,13 +111,6 @@ shot('drop', (c) => {
   puffs_.forEach(([g, y], i) => (g.position.y = y - 12 + ((c.el * 34 + i * 7) % 40)));
   put(noah, { ...POSES.flail(c.t), x: -2.2, y: 2 - c.el * 2, z: 0 }); put(zara, { ...POSES.flail(c.t, 2), x: 2.2, y: 2.6 - c.el * 2, z: 0 });
   return { set: air, sky: '#7cc6ff', cam: cam(0, 4.5, 0, 17), shake: .2 };
-});
-shot('top', (c) => {
-  const hit = easeIn(c.el / .25);
-  put(tyler, { air: true, x: .9, y: -1.1, z: 1.2, side: 90, armL: [0, 150, 10], armR: [0, 150, 10], legL: [0, 14, 0], legR: [0, 14, 0], face: 'dizzy' }, 1.15);
-  put(noah, { ...POSES.sit(c.t), x: -1.6, y: lerp(9, 1.5, hit), z: .3, face: c.said('him.') ? 'awkward' : 'wince' });
-  put(zara, { ...POSES.sit(c.t, 1), x: 1.8, y: lerp(10, 1.5, hit), z: .3, face: c.said('him.') ? 'happy' : 'wince' });
-  return { set: yard, sky: '#8ecbff', cam: glide(cam(0, 2.6, 0, 17, 0, 3), cam(0, 2.8, 0, 14.5, 0, 2.5), c.u), shake: c.el > .2 ? .3 * Math.exp(-(c.el - .2) * 6) : 0 };
 });
 shot('gone', (c) => {
   put(crowd[0], { ...floaty(c.t), x: 1.6 + .4 * Math.sin(c.t * 2), y: 3 + c.el * 3.2, z: -3, face: 'scared' });
