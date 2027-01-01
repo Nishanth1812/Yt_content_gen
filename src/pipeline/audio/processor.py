@@ -20,10 +20,13 @@ import json
 import os
 import shutil
 import tempfile
+import uuid
 import wave
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+
+from filelock import FileLock
 
 from core.config import AUDIO_PRESETS, PipelineConfig
 from core.subprocess_runner import run_checked
@@ -66,6 +69,8 @@ from pipeline.background_music_mixer import BackgroundMusicMixer, add_background
 #: Bumped whenever the audio production path changes shape. A cache entry
 #: written by the old per-segment/estimated-timing code must never be reused.
 AUDIO_CACHE_VERSION = "voice-lock-v1"
+#: Cross-process lock while validating or publishing a shared cache WAV (mirrors ElevenLabs).
+AUDIO_CACHE_LOCK_TIMEOUT_SECONDS = 900.0
 
 DEFAULT_TARGET_LUFS = -14.0
 DEFAULT_TRUE_PEAK_DB = -1.0
@@ -470,8 +475,8 @@ class AudioProcessor:
             getattr(self.config, "cache_dir", Path(self.config.assets_dir) / "cache")
         )
         cache_path = cache_root / "audio" / f"{cache_key}.wav"
-        if getattr(self.config, "cache_enabled", True) and cache_path.exists():
-            return self._reuse_cached_audio(
+        if getattr(self.config, "cache_enabled", True):
+            cached = self._try_reuse_audio_cache(
                 cache_path,
                 target_dir,
                 duration,
@@ -479,6 +484,8 @@ class AudioProcessor:
                 required_tts_model,
                 provider_name,
             )
+            if cached is not None:
+                return cached
 
         # Step 1: TTS Generation (one voice)
         audio_path = None
@@ -540,6 +547,33 @@ class AudioProcessor:
         if getattr(self.config, "cache_enabled", True):
             self._write_cache_entry(cache_path, audio_path, duration, stages)
         return audio_path, duration, stages
+
+    def _try_reuse_audio_cache(
+        self,
+        cache_path: Path,
+        target_dir: Path,
+        duration: float,
+        stages: Dict[str, Any],
+        required_tts_model: str | None,
+        provider_name: str = "",
+    ) -> Tuple[str, float, Dict[str, Any]] | None:
+        """Reuse a complete cache entry; ignore partial or poisoned files."""
+        lock_path = audio_cache_lock_path(cache_path)
+        try:
+            with FileLock(str(lock_path), timeout=AUDIO_CACHE_LOCK_TIMEOUT_SECONDS):
+                if not is_audio_cache_entry_valid(cache_path):
+                    return None
+                return self._reuse_cached_audio(
+                    cache_path,
+                    target_dir,
+                    duration,
+                    stages,
+                    required_tts_model,
+                    provider_name,
+                )
+        except Exception as error:  # noqa: BLE001 - fall through to a fresh render
+            print(f"      Audio cache read warning: {error}")
+            return None
 
     # -- state -------------------------------------------------------------
 
@@ -805,36 +839,28 @@ class AudioProcessor:
         duration: float,
         stages: Dict[str, Any],
     ) -> None:
+        meta = {
+            key: stages.get(key)
+            for key in (
+                "alignment",
+                "alignment_method",
+                "script_ratio",
+                "drift",
+                "tts_calls",
+                "tts_mode",
+                "loudness",
+                "tts_provider",
+                "tts_model",
+                "fallback_used",
+            )
+        }
         try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            if not cache_path.exists():
-                shutil.copy2(audio_path, cache_path)
-                atomic_write_json(
-                    cache_path.with_suffix(".json"),
-                    {"duration_seconds": _read_audio_duration(audio_path, duration)},
-                )
-                if self._audio_timeline is not None:
-                    atomic_write_json(
-                        cache_path.with_suffix(".timeline.json"),
-                        self._audio_timeline.to_dict(),
-                    )
-            atomic_write_json(
-                cache_path.with_suffix(".meta.json"),
-                {
-                    key: stages.get(key)
-                    for key in (
-                        "alignment",
-                        "alignment_method",
-                        "script_ratio",
-                        "drift",
-                        "tts_calls",
-                        "tts_mode",
-                        "loudness",
-                        "tts_provider",
-                        "tts_model",
-                        "fallback_used",
-                    )
-                },
+            commit_audio_cache_entry(
+                cache_path,
+                audio_path,
+                duration,
+                timeline=self._audio_timeline,
+                meta=meta,
             )
         except Exception as error:  # noqa: BLE001 - a cache miss must not fail a run
             print(f"      Audio cache warning: {error}")
@@ -1546,6 +1572,113 @@ def process_audio(
         tts_config=tts_config,
         tts_provider=tts_provider,
     )
+
+
+def audio_cache_lock_path(cache_wav_path: Path) -> Path:
+    """Path to the file lock beside a cached ``{key}.wav`` (same pattern as ElevenLabs)."""
+    return cache_wav_path.with_suffix(".lock")
+
+
+def is_audio_cache_entry_valid(cache_path: Path) -> bool:
+    """True only when WAV and duration sidecar are complete and readable."""
+    try:
+        if not cache_path.is_file() or cache_path.stat().st_size <= 0:
+            return False
+        sidecar = cache_path.with_suffix(".json")
+        if not sidecar.is_file() or sidecar.stat().st_size <= 0:
+            return False
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return False
+        cached_duration = float(payload["duration_seconds"])
+        if cached_duration <= 0.0:
+            return False
+        measured = _read_audio_duration(cache_path, 0.0)
+        if measured <= 0.0:
+            return False
+        return True
+    except (OSError, TypeError, ValueError, json.JSONDecodeError, KeyError):
+        return False
+
+
+def _atomic_copy_audio(src: str | Path, dst: Path) -> None:
+    """Copy narration audio into the cache directory with temp-then-replace."""
+    source = Path(src)
+    destination = Path(dst)
+    if not source.is_file() or source.stat().st_size <= 0:
+        raise ValueError(f"Cannot cache missing or empty audio: {source}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    partial = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.part")
+    try:
+        shutil.copy2(source, partial)
+        if partial.stat().st_size <= 0:
+            raise RuntimeError(f"Audio cache copy produced no bytes for {source}")
+        os.replace(partial, destination)
+    except BaseException:
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    finally:
+        try:
+            if partial.exists():
+                partial.unlink()
+        except OSError:
+            pass
+
+
+def _discard_incomplete_audio_cache_entry(cache_path: Path) -> None:
+    """Remove a partial cache publish so the next writer never reuses poisoned media."""
+    for candidate in (
+        cache_path,
+        cache_path.with_suffix(".json"),
+        cache_path.with_suffix(".timeline.json"),
+        cache_path.with_suffix(".meta.json"),
+    ):
+        try:
+            candidate.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def commit_audio_cache_entry(
+    cache_path: Path,
+    audio_path: str | Path,
+    duration: float,
+    *,
+    timeline: AudioTimeline | None = None,
+    meta: Mapping[str, Any] | None = None,
+) -> bool:
+    """Publish WAV + JSON sidecars under a per-key lock. Returns True if this call wrote."""
+    lock_path = audio_cache_lock_path(cache_path)
+    with FileLock(str(lock_path), timeout=AUDIO_CACHE_LOCK_TIMEOUT_SECONDS):
+        if is_audio_cache_entry_valid(cache_path):
+            return False
+
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        duration_seconds = _read_audio_duration(audio_path, duration)
+        if duration_seconds <= 0.0:
+            raise ValueError(f"Cannot cache audio with no duration: {audio_path}")
+
+        try:
+            _atomic_copy_audio(audio_path, cache_path)
+            atomic_write_json(
+                cache_path.with_suffix(".json"),
+                {"duration_seconds": duration_seconds},
+            )
+            if timeline is not None:
+                atomic_write_json(
+                    cache_path.with_suffix(".timeline.json"),
+                    timeline.to_dict(),
+                )
+
+            if meta is not None:
+                atomic_write_json(cache_path.with_suffix(".meta.json"), dict(meta))
+        except BaseException:
+            _discard_incomplete_audio_cache_entry(cache_path)
+            raise
+        return True
 
 
 def audio_cache_key(

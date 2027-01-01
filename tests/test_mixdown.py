@@ -11,6 +11,7 @@ import unittest
 import wave
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 
@@ -127,6 +128,20 @@ class TestNormalizeLoudness(unittest.TestCase):
 
         self.assertEqual(rate, 48000)
         self.assertEqual(channels, 2)
+
+    @pytest.mark.ffmpeg
+    def test_no_separate_preflight_measure_on_source(self):
+        with TemporaryDirectory() as directory:
+            tone = _write_wav(Path(directory) / "tone.wav", _tone(1.0))
+            out = Path(directory) / "normalized.wav"
+            with patch(
+                "pipeline.audio.mixdown.measure_loudness", wraps=measure_loudness
+            ) as measure_mock:
+                normalize_loudness(tone, out, apply_voice_chain=False)
+                self.assertTrue(out.is_file())
+                self.assertEqual(measure_mock.call_count, 1)
+                measured_path = Path(measure_mock.call_args.args[0]).resolve()
+                self.assertNotEqual(measured_path, tone.resolve())
 
     @pytest.mark.ffmpeg
     def test_near_silent_source_is_skipped_not_amplified(self):

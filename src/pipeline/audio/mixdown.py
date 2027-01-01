@@ -211,6 +211,31 @@ def _to_float(value: object, default: float) -> float:
     return number
 
 
+def _measurement_from_loudnorm(payload: dict[str, object]) -> LoudnessMeasurement:
+    """Build a :class:`LoudnessMeasurement` from a loudnorm JSON object."""
+    return LoudnessMeasurement(
+        integrated_lufs=_to_float(payload.get("input_i"), SILENT_LUFS),
+        true_peak_db=_to_float(payload.get("input_tp"), SILENT_LUFS),
+        loudness_range=_to_float(payload.get("input_lra"), 0.0),
+        lra_target=_to_float(payload.get("target_offset"), 0.0),
+        normalization_type=str(payload.get("normalization_type") or ""),
+    )
+
+
+def _output_measurement_from_loudnorm(payload: dict[str, object]) -> LoudnessMeasurement:
+    """Prefer loudnorm pass-2 ``output_*`` fields when present."""
+    integrated = payload.get("output_i", payload.get("input_i"))
+    true_peak = payload.get("output_tp", payload.get("input_tp"))
+    lra = payload.get("output_lra", payload.get("input_lra"))
+    return LoudnessMeasurement(
+        integrated_lufs=_to_float(integrated, SILENT_LUFS),
+        true_peak_db=_to_float(true_peak, SILENT_LUFS),
+        loudness_range=_to_float(lra, 0.0),
+        lra_target=_to_float(payload.get("target_offset"), 0.0),
+        normalization_type=str(payload.get("normalization_type") or ""),
+    )
+
+
 def _last_loudnorm_json(stderr: str) -> dict[str, object]:
     """Return the last loudnorm JSON object printed on stderr.
 
@@ -347,18 +372,8 @@ def normalize_loudness(
     if not source.is_file():
         raise FileNotFoundError(f"Audio file not found: {source}")
 
-    original = measure_loudness(source)
-    if original.integrated_lufs <= SILENT_SKIP_THRESHOLD:
-        temp = _atomic_target(destination)
-        try:
-            shutil.copyfile(source, temp)
-            _publish(temp, destination)
-        except BaseException:
-            _discard(temp)
-            raise
-        return replace(original, normalization_type="skipped-silent")
-
-    # Pass 1: measure after the voice chain (never the raw source).
+    # Pass 1: measure after the voice chain (never the raw source). Reuse this
+    # pass for the near-silent skip so we never decode the file twice up front.
     chain = f"{VOICE_CHAIN}," if apply_voice_chain else ""
     pass1_cmd = [
         _ffmpeg_binary(),
@@ -373,6 +388,16 @@ def normalize_loudness(
         "-",
     ]
     measured = _last_loudnorm_json(_run_capture_stderr(pass1_cmd, "loudnorm pass 1"))
+    pass1_level = _measurement_from_loudnorm(measured)
+    if pass1_level.integrated_lufs <= SILENT_SKIP_THRESHOLD:
+        temp = _atomic_target(destination)
+        try:
+            shutil.copyfile(source, temp)
+            _publish(temp, destination)
+        except BaseException:
+            _discard(temp)
+            raise
+        return replace(pass1_level, normalization_type="skipped-silent")
 
     temp = _atomic_target(destination)
     try:
@@ -406,12 +431,16 @@ def normalize_loudness(
         except RuntimeError:
             applied = measured
 
-        final = measure_loudness(temp)
+        applied_level = _output_measurement_from_loudnorm(applied)
+        verified = measure_loudness(temp)
         normalization_type = str(
-            applied.get("normalization_type") or final.normalization_type or ""
+            applied.get("normalization_type")
+            or applied_level.normalization_type
+            or verified.normalization_type
+            or ""
         )
         result = replace(
-            final,
+            verified,
             lra_target=_to_float(measured.get("target_offset"), 0.0),
             normalization_type=normalization_type,
         )
@@ -613,6 +642,10 @@ def mix_master(
         _run(cmd, label="master mix")
         mix_duration = _probe_duration(mix_temp)
 
+        voice_measure = measure_loudness(voice_path)
+        music_measure = measure_loudness(music_path) if music_path else None
+        sfx_measure = measure_loudness(sfx_path) if sfx_path else None
+
         # Two-pass loudnorm on the MIXED result produces the final master.
         loudness = normalize_loudness(
             mix_temp,
@@ -620,13 +653,10 @@ def mix_master(
             target_lufs=target_lufs,
             true_peak_db=true_peak_db,
             lra=lra,
+            apply_voice_chain=False,
         )
     finally:
         _discard(mix_temp)
-
-    voice_measure = measure_loudness(voice_path)
-    music_measure = measure_loudness(music_path) if music_path else None
-    sfx_measure = measure_loudness(sfx_path) if sfx_path else None
 
     duration = _probe_duration(destination)
     if duration <= 0.0:
