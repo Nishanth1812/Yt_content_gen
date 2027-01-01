@@ -28,9 +28,15 @@ def test_startup_displays_export_roots(monkeypatch, tmp_path, capsys, explicit, 
     modules = {
         'backend.youtube_analytics': {'refresh_planning_report': lambda: {"withCurves": 6, "requested": 8}},
         'pipeline.sideplot_build': {'build_from_script': lambda *a, **kw: None},
-        'pipeline.sideplot_feedback': {'planning_cues': lambda: SimpleNamespace(guidance='ready')},
+        'pipeline.sideplot_feedback': {
+            'planning_cues': lambda: SimpleNamespace(guidance='ready'),
+            'unavailable': lambda *a, **kw: SimpleNamespace(guidance='unavailable'),
+        },
         'pipeline.sideplot_runner': {'run_sideplot': lambda *a, **kw: tmp_path / 'run'},
-        'pipeline.sideplot_upload': {'publish_upload': lambda *a, **kw: None},
+        'pipeline.sideplot_upload': {
+            'publish_upload': lambda *a, **kw: None,
+            'require_lane_gates': lambda *a, **kw: None,
+        },
     }
     for name, attrs in modules.items():
         module = ModuleType(name)
